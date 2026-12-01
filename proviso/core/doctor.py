@@ -1,0 +1,347 @@
+"""Read-only environment, storage, key, binary, and health diagnostics (`doctor`).
+
+Strictly read-only: never leaks secret values (booleans only) and never creates
+`store.db`, archive directories, or config files when inspecting an uninitialized
+profile.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from .. import __version__, build_commit
+from ..engines import web as _web
+from .archive import default_archive_path
+from . import archive as _archive
+from . import gates as _gates
+from .browser import CDP_ENV, load_user_hosts
+from .bulk import bulk_root
+from .limits import LimitsConfigError, load_overrides
+from .registry import all_specs, available_optional_plugins, plugin_load_errors, plugins_dir
+from .store import Store, default_db_path
+
+_KNOWN_KEY_VARS = (
+    "BRAVE_API_KEY",
+    "SERPER_API_KEY",
+    "TAVILY_API_KEY",
+    "COURTLISTENER_TOKEN",
+    "SAM_API_KEY",
+    "DATA_GOV_API_KEY",
+    "CONGRESS_API_KEY",
+    "NCBI_API_KEY",
+)
+
+_BULK_SOURCES = (
+    ("fara", ("PROVISO_FARA_DIR",)),
+    ("fec", ("PROVISO_FEC_CACHE", "PROVISO_FEC_DIR")),
+    ("sanctions", ("PROVISO_SANCTIONS_CACHE", "PROVISO_SANCTIONS_DIR")),
+    ("icij", ("PROVISO_ICIJ_DIR",)),
+    ("brokers", ("PROVISO_BROKERS_DIR",)),
+)
+
+
+def _env_set(name: str) -> bool:
+    return bool((os.environ.get(name) or "").strip())
+
+
+def _read_db_summary_ro(db_path: Path, store: Store | None) -> tuple[list[dict], list[dict]]:
+    """Return `(open_gates, active_blocks)` without creating or writing `db_path`."""
+    now = time.time()
+    open_gates: list[dict] = []
+    active_blocks: list[dict] = []
+
+    if store is not None and store.conn is not None:
+        for job in _gates.list_gates(store):
+            payload = job.get("payload") or {}
+            open_gates.append({
+                "token": job.get("token"),
+                "source": job.get("source"),
+                "gate_type": payload.get("gate_type"),
+                "url": payload.get("url"),
+                "created_at": job.get("created_at"),
+            })
+        rows = store.conn.execute(
+            "SELECT source, until, reason FROM blocks WHERE until > ? ORDER BY until",
+            (now,),
+        ).fetchall()
+        for src, until, reason in rows:
+            active_blocks.append({
+                "source": src,
+                "remaining_s": max(0, int(float(until) - now)),
+                "reason": reason or "",
+            })
+        return open_gates, active_blocks
+
+    if not db_path.exists():
+        return open_gates, active_blocks
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        job_rows = conn.execute(
+            "SELECT token, source, payload, created_at FROM jobs "
+            "WHERE state='awaiting_human' ORDER BY created_at"
+        ).fetchall()
+        for token, src, payload_raw, created_at in job_rows:
+            try:
+                payload = json.loads(payload_raw)
+            except Exception:
+                payload = {}
+            open_gates.append({
+                "token": token,
+                "source": src,
+                "gate_type": payload.get("gate_type"),
+                "url": payload.get("url"),
+                "created_at": created_at,
+            })
+        block_rows = conn.execute(
+            "SELECT source, until, reason FROM blocks WHERE until > ? ORDER BY until",
+            (now,),
+        ).fetchall()
+        for src, until, reason in block_rows:
+            active_blocks.append({
+                "source": src,
+                "remaining_s": max(0, int(float(until) - now)),
+                "reason": reason or "",
+            })
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return open_gates, active_blocks
+
+
+def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
+    """Collect read-only environment, configuration, storage, and health diagnostics."""
+    specs = all_specs()
+    load_errs = plugin_load_errors()
+    opt_available = [
+        {"name": item["name"], "pack": item["pack"], "driver": item["driver"]}
+        for item in available_optional_plugins()
+        if not item.get("enabled")
+    ]
+
+    db_path = (
+        Path(store.path)
+        if store is not None and str(store.path) != ":memory:"
+        else default_db_path()
+    )
+    archive_dir = default_archive_path()
+    plug_dir = plugins_dir()
+
+    db_exists = db_path.exists()
+    db_bytes = db_path.stat().st_size if db_exists and db_path.is_file() else 0
+
+    key_vars: list[str] = list(_KNOWN_KEY_VARS)
+    for sp in specs:
+        if sp.requires_key:
+            for tok in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", sp.requires_key):
+                if "_" in tok and tok != "SEARXNG_URL" and tok not in key_vars:
+                    key_vars.append(tok)
+    source_keys = {var: _env_set(var) for var in sorted(key_vars)}
+
+    active_provider = _web.resolve_provider("auto")
+    web_info = {
+        "active_provider": active_provider,
+        "searxng_url_set": _env_set("SEARXNG_URL"),
+        "keys": {
+            "BRAVE_API_KEY": _env_set("BRAVE_API_KEY"),
+            "SERPER_API_KEY": _env_set("SERPER_API_KEY"),
+            "TAVILY_API_KEY": _env_set("TAVILY_API_KEY"),
+        },
+    }
+
+    bulk_dirs = {}
+    for src, env_vars in _BULK_SOURCES:
+        chosen = env_vars[0]
+        for ev in env_vars:
+            if (os.environ.get(ev) or "").strip():
+                chosen = ev
+                break
+        root = bulk_root(src, chosen)
+        bulk_dirs[src] = {
+            "path": str(root),
+            "exists": root.exists(),
+            "index_db_exists": (root / "index.db").exists(),
+        }
+
+    binaries = {
+        cmd: shutil.which(cmd)
+        for cmd in ("pdftotext", "pdftoppm", "tesseract", "curl")
+    }
+
+    browser_info = {
+        "playwright_installed": importlib.util.find_spec("playwright") is not None,
+        "cdp_url_set": _env_set(CDP_ENV),
+        "user_hosts_count": len(load_user_hosts()),
+    }
+
+    override_error: str | None = None
+    overrides_loaded: list[str] = []
+    try:
+        overrides_loaded = sorted(load_overrides().keys())
+    except LimitsConfigError as exc:
+        override_error = str(exc)
+
+    open_gates, active_blocks = _read_db_summary_ro(db_path, store)
+
+    if archive_dir.exists():
+        archive_health = {"exists": True, **_archive.verify(archive_dir)}
+    else:
+        archive_health = {
+            "exists": False,
+            "archive": str(archive_dir),
+            "entries": 0,
+            "ok": 0,
+            "malformed": 0,
+            "missing": [],
+            "mismatched": [],
+            "unrecorded": [],
+        }
+
+    notes: list[str] = []
+    if load_errs:
+        notes.append(
+            f"{len(load_errs)} plugin manifest/entry-point load error(s); "
+            "run `proviso plugin check` or check JSON syntax."
+        )
+    if override_error:
+        notes.append(f"Limits override error: {override_error}")
+    if archive_health["missing"] or archive_health["mismatched"]:
+        notes.append(
+            f"Archive issues detected ({len(archive_health['missing'])} missing, "
+            f"{len(archive_health['mismatched'])} hash-mismatched); inspect with `proviso archive verify`."
+        )
+    if not binaries["pdftotext"]:
+        notes.append("pdftotext not found; install poppler (`brew install poppler`) for PDF text extraction.")
+    if not binaries["tesseract"]:
+        notes.append("tesseract not found; install tesseract (`brew install tesseract`) for scanned PDF OCR.")
+    if active_provider == "mwmbl":
+        notes.append("Web backend is keyless Mwmbl; set BRAVE_API_KEY, SERPER_API_KEY, or TAVILY_API_KEY for commercial breadth.")
+    if open_gates:
+        notes.append(f"{len(open_gates)} human gate(s) awaiting review (`proviso gate list`).")
+    if active_blocks:
+        notes.append(f"{len(active_blocks)} source(s) currently in 429 cooldown (`proviso limits`).")
+    if db_bytes > 100 * 1024 * 1024:
+        notes.append(
+            f"SQLite store is {db_bytes // (1024 * 1024)} MB; run `proviso store prune` to reclaim expired cache and call rows."
+        )
+    if not _env_set("PROVISO_CONTACT_EMAIL") and not _env_set("PROVISO_SEC_UA"):
+        notes.append(
+            "Set PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA) to your own contact address "
+            "before heavy SEC EDGAR, Crossref, or OpenAlex runs (currently using bob@example.com)."
+        )
+
+    status = (
+        "warn"
+        if (load_errs or override_error or archive_health["missing"] or archive_health["mismatched"])
+        else "ok"
+    )
+
+    return {
+        "status": status,
+        "version": __version__,
+        "commit": build_commit(),
+        "package_dir": str(Path(__file__).resolve().parent.parent),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "sources": {
+            "total": len(specs),
+            "builtin": sum(1 for s in specs if s.origin == "builtin"),
+            "plugins": sum(1 for s in specs if s.origin != "builtin"),
+            "optional_available": opt_available,
+            "load_errors": load_errs,
+        },
+        "web": web_info,
+        "source_keys": source_keys,
+        "storage": {
+            "db_path": str(db_path),
+            "db_exists": db_exists,
+            "db_bytes": db_bytes,
+            "archive_dir": str(archive_dir),
+            "archive_exists": archive_dir.exists(),
+            "plugins_dir": str(plug_dir),
+            "plugins_dir_exists": plug_dir.exists(),
+            "bulk_dirs": bulk_dirs,
+        },
+        "binaries": binaries,
+        "browser": browser_info,
+        "limits": {
+            "overrides_loaded": overrides_loaded,
+            "override_error": override_error,
+            "open_gates": open_gates,
+            "active_blocks": active_blocks,
+        },
+        "archive_health": archive_health,
+        "notes": notes,
+    }
+
+
+def format_doctor_report(report: dict[str, Any]) -> str:
+    """Format diagnostics dictionary for human terminal output."""
+    commit_tag = f" ({report['commit']})" if report.get("commit") else ""
+    lines = [
+        f"== proviso doctor ({report['status'].upper()}) ==",
+        f"version:  {report['version']}{commit_tag}  (Python {report['python']})",
+        f"sources:  {report['sources']['total']} registered "
+        f"({report['sources']['builtin']} built-in, {report['sources']['plugins']} plugins)",
+    ]
+    for err in report["sources"].get("load_errors") or []:
+        lines.append(f"  PLUGIN ERROR [{err['origin']}]: {err['error']}")
+    opt_avail = report["sources"].get("optional_available") or []
+    if opt_avail:
+        lines.append(
+            f"optional: {len(opt_avail)} opt-in source-pack source(s) available "
+            "(`proviso plugin list --available`)"
+        )
+    w = report["web"]
+    set_keys = [k for k, v in report["source_keys"].items() if v]
+    lines.append(
+        f"web:      active={w['active_provider']} | searxng_url_set={w['searxng_url_set']}"
+    )
+    lines.append(
+        "keys set: " + (", ".join(set_keys) if set_keys else "(none — keyless sources ready)")
+    )
+    st = report["storage"]
+    lines.append(
+        f"db:       {st['db_path']} "
+        + (f"({st['db_bytes']} bytes)" if st["db_exists"] else "(not yet initialized)")
+    )
+    ah = report["archive_health"]
+    lines.append(
+        f"archive:  {st['archive_dir']} "
+        + (
+            f"({ah['ok']}/{ah['entries']} ok, {len(ah['missing'])} missing, "
+            f"{len(ah['mismatched'])} mismatched)"
+            if ah.get("exists")
+            else "(not yet created)"
+        )
+    )
+    bins = ", ".join(
+        f"{k}={'ok' if v else 'missing'}" for k, v in report["binaries"].items()
+    )
+    lines.append(f"binaries: {bins}")
+    br = report["browser"]
+    lines.append(
+        f"browser:  playwright={'installed' if br['playwright_installed'] else 'not installed'}, "
+        f"cdp_set={br['cdp_url_set']}, user_hosts={br['user_hosts_count']}"
+    )
+    lim = report["limits"]
+    lines.append(
+        f"limits:   overrides={len(lim['overrides_loaded'])}, "
+        f"open_gates={len(lim['open_gates'])}, active_blocks={len(lim['active_blocks'])}"
+    )
+    if lim.get("override_error"):
+        lines.append(f"  ERROR:  {lim['override_error']}")
+    if report["notes"]:
+        lines.append("\nNotes:")
+        for note in report["notes"]:
+            lines.append(f"  - {note}")
+    return "\n".join(lines)

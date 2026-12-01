@@ -1,0 +1,49 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.pyrite-wiki/proviso",
+  "description": "Federated public-records research & verbatim document extraction MCP server returning typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, and AwaitingHuman outcomes.",
+  "repository": {
+    "url": "https://github.com/pyrite-wiki/proviso",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "proviso",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "isRequired": true,
+          "default": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "PROVISO_CONTACT_EMAIL",
+          "description": "Polite contact email sent in User-Agent / mailto parameters to SEC EDGAR, Crossref, and OpenAlex.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "BRAVE_API_KEY",
+          "description": "Optional Brave Web Search API key for broader general-web coverage.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "COURTLISTENER_TOKEN",
+          "description": "Optional CourtListener API token for higher RECAP rate limits.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

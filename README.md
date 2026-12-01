@@ -1,0 +1,206 @@
+# Proviso *(v0.1.0-alpha)*
+
+**Verifiable primary-record search, verbatim document extraction, and typed epistemic outcomes for researchers and AI agents.**
+
+Bare search APIs return `[]` whether **nothing exists**, **your request was blocked (403/WAF)**, or **you hit a rate limit**. Writing up an empty array from a broken query produces a false negative. `proviso` replaces ambiguous empty lists with five typed outcomes (`Hit`, `VerifiedAbsence`, `AccessBlocker`, `RateLimited`, `AwaitingHuman`) enforced structurally in Python, CLI exit codes (`10`–`14`), and MCP JSON responses — so every positive finding carries its source hash and every negative states the exact proviso (`ASKED`, `not_searched`, and `caveats`) under which it holds.
+
+```text
+$ proviso usaspending "CoreCivic" --count
+== Hit ==
+query:    CoreCivic
+coverage: 1/1 responsive | 1 distinct index(es)
+results:  1 of 52 total_matches  (this page only -- cite 52, not 1)
+
+  1. CORECIVIC, INC. | $42,150,000 | ICE (DHS) *UNIQUE*
+     https://www.usaspending.gov/award/CONT_AWD_70CDCR20FR000001
+     PIID: 70CDCR20FR000001 | Awarding: U.S. Immigration and Customs Enforcement
+
+$ proviso fedreg "NoSuchAgencyDirective999"
+== VerifiedAbsence ==
+query:    NoSuchAgencyDirective999
+coverage: 1/1 responsive | 1 distinct index(es)
+ASKED:
+  'NoSuchAgencyDirective999'   via fedreg   (FUZZY -- endpoint does not honour exact-phrase matching)
+  ^ this is an absence OF THESE STRINGS. A variant spelling,
+    married name, or transliteration is a DIFFERENT question.
+
+searched: Federal Register API v1 for 'NoSuchAgencyDirective999'
+  probe:  fedreg: 'NoSuchAgencyDirective999' -> 0 results [FUZZY: endpoint does not honour exact-phrase matching]
+          corpus: Federal Register API v1
+NOT searched: agency actions never published in the Federal Register, regulations.gov comment dockets
+  !! HTTP 404 or empty array indicates 0 Federal Register publications matching the query.
+
+BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
+  Not found in 1 searched corpus/corpora; NOT searched: agency actions never published in the Federal Register, regulations.gov comment dockets. Caveats: HTTP 404 or empty array indicates 0 Federal Register publications matching the query.
+```
+
+## Who Uses Proviso
+
+- **Due Diligence & Compliance:** Screen counterparties, officers, PACs, lobbying ties, and sanctions lists across `sec`, `sanctions` (OFAC + EU), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
+- **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `oscn`, `fedreg`, `usaspending`, `samgov`, and `nonprofit`.
+- **Academic & Regulatory Research:** Cross-check retracted literature, grants, environmental citations, and safety recalls via `openalex`, `crossref`, `epa`, `openfda`, and `cfpb`.
+- **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
+
+---
+
+## Quickstart (Alpha — Install from Git)
+
+> [!NOTE]
+> **Alpha status:** `proviso` is currently distributed from Git for CLI users and terminal coding agents (`Claude Code`, `Codex`, `Cursor`, `Antigravity`). Install directly with `uv` (recommended) or `pip` (Python `>=3.10`, zero API keys required for most sources):
+
+```bash
+uv tool install git+https://github.com/pyrite-wiki/proviso.git
+# or from a local clone:
+git clone https://github.com/pyrite-wiki/proviso.git && cd proviso && pip install -e .
+```
+
+Verify your environment and run your first keyless queries:
+
+```bash
+proviso doctor
+proviso --wait web "detention contract"
+proviso usaspending "GEO Group" --agency ICE --count
+proviso courtlistener '"CoreCivic"' --type r
+proviso sec '"CoreCivic"' --forms 10-K,10-Q,8-K
+proviso investigate "CoreCivic" --domain corecivic.com
+proviso extract https://example.gov/report.pdf --grep "INDEMNIFY|PENALTY" --ids
+```
+
+State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved files in `~/.proviso/archive` (`$PROVISO_ARCHIVE`). Zero telemetry is ever sent.
+
+---
+
+## Agent Integration (MCP + Skills)
+
+### 1. MCP Server (`proviso-mcp`)
+
+Add `proviso-mcp` as a stdio MCP server in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 10 read-annotated/safe tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`):
+
+```json
+{
+  "mcpServers": {
+    "proviso": {
+      "command": "proviso-mcp",
+      "args": [],
+      "env": {
+        "PROVISO_CONTACT_EMAIL": "you@example.org"
+      }
+    }
+  }
+}
+```
+
+### 2. Install the Agent Skill (`SKILL.md` + `references/`)
+
+Install the bundled `proviso-usage` skill (teaching agents how to read `ASKED`, `counts`, `total_matches`, and `extract` provenance) directly into your client:
+
+```bash
+proviso skill install --target claude
+proviso skill install --target codex
+proviso skill install --target cursor
+proviso skill install --target antigravity
+```
+
+---
+
+## Outcomes & Exit Codes
+
+Shell callers branch directly on exit code without parsing output:
+
+| Outcome | Exit | Meaning |
+| --- | --- | --- |
+| `Hit` | `10` | Matches found (`total_matches` reported when source is countable) |
+| `VerifiedAbsence` | `11` | Clean sweep (`coverage.is_clean == True`), citable **as scoped by `ASKED` / `NOT SEARCHED`** |
+| `AccessBlocker` | `12` | Blocked (403, Cloudflare, Turnstile, JS-only SPA, bad option/ID) — **never an absence** |
+| `RateLimited` | `13` | Shared budget, spacing, 429 block, or dirty coverage — retry later |
+| `AwaitingHuman` | `14` | Public-records gate queued with `resume_token` (`proviso gate ui`) |
+| Tool error | `< 10` | `1` exception, `2` usage error, `3` no local record, `70` internal error |
+
+---
+
+## CLI Cheat Sheet & Sources
+
+**27 built-in sources** ship enabled by default, spanning procurement, courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+
+| Domain | Built-in Sources |
+| --- | --- |
+| **Contracts & Ethics** | `usaspending`, `samgov`, `propublica` |
+| **Courts & Rulemaking** | `courtlistener`, `oscn`, `fedreg` |
+| **Corporate, Lobbying & Finance** | `sec`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
+| **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
+| **Web, News & Scholarly** | `web` (keyless Mwmbl + Brave/Serper/Tavily/SearXNG), `news`, `gdelt`, `crossref`, `openalex`, `wayback` |
+| **Open Data Drivers** | `socrata`, `arcgis` |
+
+```bash
+proviso sources --brief
+proviso sources usaspending
+proviso oscn --county caddo --lname Mercer --year 2013
+proviso samgov "detention" --active-only
+proviso lda --client "Purdue Pharma" --year 2008
+proviso fec --committee "Purdue" --cycles 2006,2008
+proviso nonprofit --ein 52-2166327 --year 2024
+proviso sanctions "Intellexa" --exact
+proviso fara --country "El Salvador"
+proviso openalex --author "0000-0002-1234-5678" --retracted-only
+proviso socrata "detention" --domain data.cityofnewyork.us --dataset abcd-1234
+proviso arcgis "Holdings LLC" --layer-url https://.../FeatureServer/0 --field OwnerName
+proviso kev "Ivanti" --ransomware-only
+proviso crtsh "%.contractor.gov" --active-only
+proviso epa "Exxon" --state TX --violators-only
+proviso openfda "infusion pump" --endpoint recall
+proviso cfpb "fees" --company "SECURUS TECHNOLOGIES"
+proviso icij "Holdings" --type entity
+proviso brokers "LiveRamp" --state CA
+proviso gdelt "border surveillance" --country US
+proviso crossref 10.1177/10986111251357498
+PROVISO_ENABLED_PACKS=vendor-docs proviso docs "prompt caching" --site claude-api
+proviso wayback "https://vendor.example.com/contracts" --collapse-digest
+proviso record --list --source courtlistener
+proviso limits
+proviso hosts
+proviso archive verify
+proviso store prune --calls-older-than 7d --vacuum
+```
+
+### Opt-In Source Packs & Custom Plugins
+
+Five optional curated sources (`us-state-local`: `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
+
+```bash
+proviso plugin list --available
+proviso plugin enable us-state-local
+proviso plugin enable vendor-docs
+proviso plugin init tx_contracts --driver socrata --domain data.texas.gov --dataset abcd-1234 --discover
+proviso plugin check --all-optional
+```
+
+---
+
+## Configuration & Optional Dependencies
+
+- **Polite Contact Email (`PROVISO_CONTACT_EMAIL`):** Sent in `User-Agent` / `mailto=` headers to SEC EDGAR, Crossref, and OpenAlex (defaults to `bob@example.com`; set your own email for heavy runs, or override SEC specifically with `PROVISO_SEC_UA`).
+- **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `COURTLISTENER_TOKEN` (higher RECAP limits), `SOCRATA_APP_TOKEN`.
+- **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `icij`, and `brokers` download official bulk CSV/ZIP feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
+- **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
+- **Optional Browser Escalation:** `pip install 'proviso[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
+
+---
+
+## When to Use `proviso` (vs. General Search / Scrapers)
+
+| Need | General Web Search / Scraper MCP | `proviso` |
+| --- | --- | --- |
+| **Claims of non-existence** | Returns `[]` cleanly even when 403/WAF/429 happened | Enforces `VerifiedAbsence` vs `AccessBlocker` / `RateLimited` with `ASKED`, `not_searched`, and `caveats` |
+| **Multi-agent rate limits** | Each shell call/subagent fires uncoordinated requests | Shared SQLite ledger (`store.db`) enforces spacing and process-wide 429 cooldowns |
+| **Exact filing / PDF / table proof** | Truncated snippets or LLM-paraphrased web text | Verbatim `extract` (`--grep`, `--ids`, `--tables`), SHA-256 archive provenance, and local bulk SQLite indexes |
+
+---
+
+## Documentation & Quality
+
+- **[docs/architecture.md](docs/architecture.md):** Epistemic contract, `ASKED`/`counts` guarantees, SQLite atomic rate limiter, SSRF/DNS-rebinding transport, `extract` internals, and human-in-the-loop gates.
+- **[docs/adding-a-source.md](docs/adding-a-source.md):** Declarative Socrata/ArcGIS/REST plugins, `--discover`, Python entry points (`proviso.plugin_api`), and 6-point conformance testing.
+- **[SECURITY.md](SECURITY.md):** Vulnerability reporting and SSRF/sandbox threat model.
+- **[CHANGELOG.md](CHANGELOG.md):** Release history.
+
+Tested offline across Python 3.10–3.15 (**1,213 offline unit & contract tests passing**, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).

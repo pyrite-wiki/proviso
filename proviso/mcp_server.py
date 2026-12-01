@@ -1,0 +1,652 @@
+"""Zero-dependency MCP JSON-RPC 2.0 server over `proviso`.
+
+Exposes `proviso_sources`, `proviso_search`, `proviso_investigate`,
+`proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`,
+`proviso_gate_cancel`, `proviso_archive_verify`, and `proviso_doctor` as
+standard Model Context Protocol (MCP) tools returning structured JSON payloads.
+
+Run as stdio server via `proviso mcp` or `proviso-mcp`.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, TextIO
+
+from . import __version__
+from .core import archive as _archive
+from .core.archive import default_archive_path
+from .core import doctor as _doctor
+from .core import extract as _extract
+from .core import gates as _gates
+from .core import http as _http
+from .core import investigate as _investigate
+from .core import pdf as _pdf
+from .core.limits import Limiter, POLICIES
+from .core.registry import (
+    all_specs,
+    available_optional_plugins,
+    get_spec,
+    include_optional_plugins,
+    known_packs,
+)
+from .core.results import Hit, RateLimited
+from .core.store import Store
+
+_MCP_SENSITIVE_PARTS = frozenset({
+    ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
+})
+_MCP_SENSITIVE_NAMES = frozenset({
+    "id_rsa", "id_ed25519", "id_ecdsa", "credentials", "store.db", "store.db-wal",
+})
+
+
+def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
+    """Restrict MCP local file extraction to safe roots and non-credential files."""
+    try:
+        resolved = Path(target).expanduser().resolve()
+    except OSError as e:
+        return False, f"Invalid local path: {e}"
+    parts_low = {part.lower() for part in resolved.parts}
+    if parts_low & _MCP_SENSITIVE_PARTS or resolved.name.lower() in _MCP_SENSITIVE_NAMES or resolved.name.lower().startswith(".env."):
+        return False, f"Refused: {target!r} points to a sensitive credential or ledger file."
+    roots = [
+        Path.cwd().resolve(),
+        default_archive_path().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    extra_roots = (os.environ.get("PROVISO_MCP_EXTRACT_ROOTS") or "").strip()
+    if extra_roots:
+        for raw_r in extra_roots.split(os.pathsep):
+            if raw_r.strip():
+                roots.append(Path(raw_r.strip()).expanduser().resolve())
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+            return True, ""
+        except ValueError:
+            continue
+    return (
+        False,
+        "Refused: MCP proviso_extract only reads HTTP(S) URLs or local files inside "
+        "the workspace, archive, or temp directory (extend via PROVISO_MCP_EXTRACT_ROOTS).",
+    )
+
+PROTOCOL_VERSION = "2025-03-26"
+
+
+def list_mcp_tools() -> list[dict[str, Any]]:
+    """Return MCP tool definitions exposing proviso capabilities."""
+    source_names = [s.name for s in all_specs()]
+    return [
+        {
+            "name": "proviso_sources",
+            "description": "List registered proviso sources/plugins with corpus, counts, and epistemic caveats.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Optional single source/plugin name."},
+                    "pack": {"type": "string", "description": "Optional pack slug filter (e.g. us-state-local, corporate-finance, courts-legal)."},
+                    "list_packs": {"type": "boolean", "default": False, "description": "Return available pack slugs, descriptions, and source counts (including optional_available)."},
+                    "brief": {"type": "boolean", "description": "Compact summary mode (default: true when listing all sources, false when inspecting one source)."},
+                    "include_optional": {"type": "boolean", "default": False, "description": "Temporarily include opt-in source-pack sources when inspecting sources."},
+                },
+            },
+        },
+        {
+            "name": "proviso_search",
+            "description": "Search one registered source or plugin and return a typed Outcome (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman).",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
+            "inputSchema": {
+                "type": "object",
+                "required": ["source"],
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        **({"enum": source_names} if source_names else {}),
+                        "description": "Source or plugin name (call proviso_sources(source=...) to inspect valid options keys).",
+                    },
+                    "query": {"type": "string", "default": "", "description": "Search query string (optional when options specifies detail, ein, company, idv, case, committee, etc.)."},
+                    "limit": {"type": "integer", "default": 10},
+                    "use_cache": {"type": "boolean", "default": True},
+                    "wait_max_s": {"type": "number", "default": 5.0, "description": "Max seconds to wait for politeness spacing / short minute windows (default: 5.0)."},
+                    "options": {"type": "object", "description": "Source-specific flags validated fail-closed against `proviso_sources(source=...)`."},
+                },
+            },
+        },
+        {
+            "name": "proviso_investigate",
+            "description": "Run a coordinated cross-source sweep and automatic secondary identifier pivots (CIK, EIN, UEI, domains).",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
+            "inputSchema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "description": "Target entity, contractor, or organization name."},
+                    "sources": {"type": "array", "items": {"type": "string"}},
+                    "domain": {"type": "string", "description": "Optional domain to run crtsh + wayback + TLS pivots."},
+                    "limit": {"type": "integer", "default": 5},
+                    "use_cache": {"type": "boolean", "default": True},
+                    "compact": {"type": "boolean", "default": True, "description": "Return compact digest (top-3 hits + asked + caveats per source) instead of full raw tree."},
+                    "wait_max_s": {"type": "number", "default": 5.0},
+                },
+            },
+        },
+        {
+            "name": "proviso_extract",
+            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
+            "inputSchema": {
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": {"type": "string", "description": "HTTP(S) URL or allowed local file path."},
+                    "grep": {"type": "array", "items": {"type": "string"}},
+                    "ids": {"type": "boolean", "default": False},
+                    "tables": {"type": "boolean", "default": False},
+                    "text": {"type": "boolean", "default": False},
+                    "max_chars": {"type": "integer", "default": 12000, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
+                    "browser": {"type": "boolean", "default": False},
+                    "no_ocr": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "proviso_record",
+            "description": "List or inspect full raw upstream records stored automatically in SQLite by searches.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string"},
+                    "source": {"type": "string"},
+                    "query": {"type": "string"},
+                    "fields": {"type": "string", "description": "Comma-separated payload fields to keep."},
+                },
+            },
+        },
+        {
+            "name": "proviso_limits",
+            "description": "Inspect shared SQLite rate-limit usage, active 429 blocks, and backoff timers.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Optional source name filter."},
+                },
+            },
+        },
+        {
+            "name": "proviso_gate_list",
+            "description": "List open awaiting_human CAPTCHA/login gates with tokens, sources, and URLs.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+        {
+            "name": "proviso_gate_cancel",
+            "description": "Dismiss one open gate by token, or bulk-cancel gates by age (`older_than`, e.g. '24h', '30d') or `source`.",
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string", "description": "Gate token to cancel."},
+                    "older_than": {"type": "string", "description": "Duration threshold for bulk cancel (e.g. '24h', '30d')."},
+                    "source": {"type": "string", "description": "Filter bulk cancel by source name."},
+                    "reason": {"type": "string", "description": "Optional audit reason recorded in the ledger."},
+                },
+            },
+        },
+        {
+            "name": "proviso_archive_verify",
+            "description": "Verify archived evidence files and SHA-256 checksums against the archive manifest.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "archive_dir": {"type": "string", "description": "Optional archive directory override."},
+                },
+            },
+        },
+        {
+            "name": "proviso_doctor",
+            "description": "Run read-only diagnostics covering API keys (booleans only), web backend, binaries, storage, limits, gates, and archive health.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    ]
+
+
+def _text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"), default=str)}],
+        "isError": is_error,
+    }
+
+
+def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Summarize nested investigate outcomes to save agent context tokens while keeping provenance."""
+    compact_outcomes: dict[str, Any] = {}
+    for bucket in ("outcomes", "pivot_outcomes"):
+        for src, out_d in (report.get(bucket) or {}).items():
+            entry: dict[str, Any] = {
+                "outcome": out_d.get("outcome"),
+                "coverage": (out_d.get("coverage") or {}).get("summary"),
+            }
+            if out_d.get("asked"):
+                entry["asked"] = out_d["asked"]
+            if out_d.get("total_matches") is not None:
+                entry["total_matches"] = out_d["total_matches"]
+            if out_d.get("outcome") == "Hit":
+                rows = out_d.get("results") or []
+                entry["result_count"] = len(rows)
+                if out_d.get("caveats"):
+                    entry["search_caveats"] = out_d["caveats"]
+                top_rows = []
+                for r in rows[:3]:
+                    rmeta = r.get("meta") or {}
+                    item: dict[str, Any] = {
+                        "title": r.get("title"),
+                        "url": r.get("url"),
+                        "snippet": str(r.get("snippet") or "")[:180],
+                    }
+                    if rmeta.get("record_id"):
+                        item["record_id"] = rmeta["record_id"]
+                    if rmeta.get("entity_caveat"):
+                        item["entity_caveat"] = rmeta["entity_caveat"]
+                    top_rows.append(item)
+                entry["top_results"] = top_rows
+            elif out_d.get("outcome") == "VerifiedAbsence":
+                entry["not_searched"] = out_d.get("not_searched") or []
+                entry["caveats"] = out_d.get("caveats") or []
+                if out_d.get("entity_caveat"):
+                    entry["entity_caveat"] = out_d["entity_caveat"]
+            else:
+                for key_field in (
+                    "detail",
+                    "mechanism",
+                    "source",
+                    "retry_after_s",
+                    "gate_type",
+                    "url",
+                    "resume_token",
+                    "instructions",
+                ):
+                    if out_d.get(key_field) not in (None, ""):
+                        entry[key_field] = out_d[key_field]
+            compact_outcomes[src] = entry
+    return {
+        "query": report.get("query"),
+        "domain": report.get("domain"),
+        "sources_queried": report.get("sources_queried"),
+        "pivots": report.get("pivots"),
+        "summary": report.get("summary"),
+        "results_by_source": compact_outcomes,
+    }
+
+
+def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
+    include_optional = bool(args.get("include_optional", False))
+    if args.get("list_packs"):
+        opt_rows = available_optional_plugins()
+        if include_optional:
+            with include_optional_plugins():
+                packs = known_packs()
+                counts = {b: len(all_specs(pack=b, include_optional=True)) for b in packs}
+        else:
+            packs = known_packs()
+            counts = {b: len(all_specs(pack=b)) for b in packs}
+        out_packs = []
+        for b, desc in sorted(packs.items()):
+            opt_for_pack = [r["name"] for r in opt_rows if r.get("pack") == b and not r.get("enabled")]
+            item_b: dict[str, Any] = {
+                "pack": b,
+                "description": desc,
+                "count": counts[b],
+                "optional_available": len(opt_for_pack),
+            }
+            if opt_for_pack:
+                item_b["optional_sources"] = opt_for_pack
+            out_packs.append(item_b)
+        return _text_result(out_packs)
+
+    def _inspect_sources() -> dict[str, Any]:
+        src = args.get("source")
+        pack = args.get("pack")
+        if src:
+            brief = bool(args.get("brief", False))
+            sp = get_spec(str(src))
+            if sp is None:
+                return _text_result({"error": f"Unknown source {src!r}"}, is_error=True)
+            return _text_result(sp.to_brief_dict() if brief else sp.to_dict())
+        brief = bool(args.get("brief", True))
+        if pack and str(pack).strip().lower() not in known_packs():
+            valid = ", ".join(sorted(known_packs()))
+            return _text_result({"error": f"Unknown pack {pack!r} (valid: {valid})"}, is_error=True)
+        specs = all_specs(pack=str(pack) if pack else None, include_optional=include_optional)
+        return _text_result([s.to_brief_dict() if brief else s.to_dict() for s in specs])
+
+    if include_optional:
+        with include_optional_plugins():
+            return _inspect_sources()
+    return _inspect_sources()
+
+
+def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dict[str, Any]:
+    source = str(args.get("source") or "").strip()
+    query = str(args.get("query") or "")
+    extra = dict(args["options"]) if isinstance(args.get("options"), dict) else None
+    if extra is not None and isinstance(extra.get("goggles"), str):
+        extra["goggles"] = [extra["goggles"]]
+    if not source or (not query and not extra):
+        return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
+    limit = max(1, int(args.get("limit") or 10))
+    use_cache = bool(args.get("use_cache", True))
+    out = _investigate.run_single_source(
+        source,
+        query,
+        limit=limit,
+        store=store,
+        limiter=limiter,
+        use_cache=use_cache,
+        extra=extra,
+        allow_goggle_files=False,
+    )
+    if isinstance(out, Hit):
+        out.results = out.results[:limit]
+    return _text_result(out.to_dict())
+
+
+def _tool_investigate(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dict[str, Any]:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return _text_result({"error": "'query' is required"}, is_error=True)
+    report = _investigate.run_investigation(
+        query,
+        sources=args.get("sources"),
+        domain=args.get("domain"),
+        limit=int(args.get("limit") or 5),
+        store=store,
+        limiter=limiter,
+        use_cache=bool(args.get("use_cache", True)),
+    )
+    if bool(args.get("compact", True)):
+        return _text_result(_compact_investigation_report(report))
+    return _text_result(report)
+
+
+def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dict[str, Any]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return _text_result({"error": "'target' is required"}, is_error=True)
+
+    if not target.startswith(("http://", "https://")):
+        ok_path, path_err = _mcp_local_path_allowed(target)
+        if not ok_path:
+            return _text_result({"error": path_err}, is_error=True)
+
+    raw_max_chars = args.get("max_chars")
+    max_chars = 12000 if raw_max_chars is None else max(0, int(raw_max_chars))
+
+    res = _extract.extract_target(
+        target,
+        store=store,
+        limiter=limiter,
+        grep_patterns=list(args["grep"]) if args.get("grep") else None,
+        want_ids=bool(args.get("ids")),
+        want_tables=bool(args.get("tables")),
+        want_text=bool(args.get("text")),
+        max_chars=max_chars,
+        use_browser=bool(args.get("browser", False)),
+        allow_ocr=not bool(args.get("no_ocr", False)),
+        ocr_pages=int(args.get("ocr_pages") or 50),
+        http_fetch=_http.fetch,
+        read_pdf_fn=_pdf.read_with_outcome,
+    )
+    if res.get("file_not_found"):
+        return _text_result({"error": f"File not found: {target}"}, is_error=True)
+    out = res.get("outcome")
+    if out is not None:
+        if isinstance(out, RateLimited):
+            return _text_result(
+                {"error": "rate_limited", "source": out.source, "retry_after_s": out.retry_after_s, "detail": out.detail},
+                is_error=True,
+            )
+        return _text_result(out.to_dict(), is_error=True)
+    out_payload = {"target": target, **res["payload"], "savings": res["stats"]}
+    if res.get("archived"):
+        out_payload["archived"] = res["archived"]
+    return _text_result(out_payload)
+
+
+def _tool_record(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
+    rec_id = args.get("record_id")
+    if rec_id:
+        rec = store.get_record(str(rec_id))
+        if not rec:
+            return _text_result({"error": f"No record {rec_id!r}"}, is_error=True)
+        if args.get("fields"):
+            want = {f.strip() for f in str(args["fields"]).split(",") if f.strip()}
+            rec = {**rec, "payload": {k: v for k, v in rec["payload"].items() if k in want}}
+        return _text_result(rec)
+    rows = store.find_records(source=args.get("source"), query=args.get("query"))
+    return _text_result({"records": rows, "count": len(rows)})
+
+
+def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
+    from .core.limits import effective_policy
+
+    names = [str(args["source"])] if args.get("source") else sorted(POLICIES)
+    rows = []
+    for name in names:
+        if name not in POLICIES:
+            return _text_result({"error": f"Unknown policy source {name!r}"}, is_error=True)
+        pol, _ = effective_policy(name)
+        st = limiter.status(name)
+        rows.append({"source": name, "cacheable": pol.cacheable, **st})
+    return _text_result({"limits": rows})
+
+
+def _tool_gate_list(*, store: Store) -> dict[str, Any]:
+    return _text_result({"gates": _gates.list_gates(store)})
+
+
+def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
+    token = args.get("token")
+    older_than_raw = args.get("older_than")
+    source = args.get("source")
+    reason = str(args.get("reason") or "")
+    older_than_s: float | None = None
+    if older_than_raw is not None and str(older_than_raw).strip():
+        try:
+            older_than_s = _gates.parse_duration(str(older_than_raw))
+        except ValueError as e:
+            return _text_result({"error": str(e)}, is_error=True)
+    cancelled, err = _gates.cancel(
+        store,
+        token=str(token) if token else None,
+        older_than_s=older_than_s,
+        source=str(source) if source else None,
+        reason=reason,
+    )
+    if err:
+        return _text_result({"error": err, "cancelled": cancelled}, is_error=True)
+    return _text_result({"cancelled": cancelled, "count": len(cancelled)})
+
+
+def _tool_archive_verify(args: dict[str, Any]) -> dict[str, Any]:
+    raw_dir = args.get("archive_dir")
+    target = Path(str(raw_dir)) if raw_dir else default_archive_path()
+    rep = _archive.verify(target)
+    return _text_result({**rep, "clean": not rep["missing"] and not rep["mismatched"]})
+
+
+def _tool_doctor(*, store: Store | None = None) -> dict[str, Any]:
+    return _text_result(_doctor.collect_diagnostics(store=store))
+
+
+def call_mcp_tool(
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+) -> dict[str, Any]:
+    """Execute one named MCP tool synchronously against core proviso modules."""
+    args = dict(arguments or {})
+
+    readonly_no_store = {
+        "proviso_sources": lambda: _tool_sources(args),
+        "proviso_archive_verify": lambda: _tool_archive_verify(args),
+        "proviso_doctor": lambda: _tool_doctor(store=store),
+    }
+    if name in readonly_no_store:
+        try:
+            return readonly_no_store[name]()
+        except Exception as e:
+            return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
+
+    owns_store = store is None
+    store = store or Store()
+    if limiter is None:
+        call_limiter = Limiter(store)
+        call_limiter.wait_for_spacing = True
+        if args.get("wait_max_s") is not None:
+            call_limiter.wait_max_s = max(0.0, float(args["wait_max_s"]))
+        elif name in ("proviso_search", "proviso_investigate", "proviso_extract"):
+            call_limiter.wait_max_s = 5.0
+    elif args.get("wait_max_s") is not None:
+        req_wait = max(0.0, float(args["wait_max_s"]))
+        call_limiter = copy.copy(limiter)
+        call_limiter.wait_for_spacing = True if req_wait > 0 else limiter.wait_for_spacing
+        call_limiter.wait_max_s = req_wait
+    else:
+        call_limiter = limiter
+
+    handlers = {
+        "proviso_search": lambda: _tool_search(args, store=store, limiter=call_limiter),
+        "proviso_investigate": lambda: _tool_investigate(args, store=store, limiter=call_limiter),
+        "proviso_extract": lambda: _tool_extract(args, store=store, limiter=call_limiter),
+        "proviso_record": lambda: _tool_record(args, store=store),
+        "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
+        "proviso_gate_list": lambda: _tool_gate_list(store=store),
+        "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=store),
+    }
+    fn = handlers.get(name)
+    if fn is None:
+        if owns_store:
+            store.close()
+        return _text_result({"error": f"Unknown tool {name!r}"}, is_error=True)
+    try:
+        return fn()
+    except Exception as e:
+        return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
+    finally:
+        if owns_store:
+            store.close()
+
+
+def handle_jsonrpc_message(
+    message: dict[str, Any],
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 MCP message and return response dict (None for notifications)."""
+    method = str(message.get("method") or "")
+    msg_id = message.get("id")
+
+    if method == "notifications/initialized" or msg_id is None:
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "proviso", "version": __version__},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": list_mcp_tools()}}
+    if method == "tools/call":
+        params = message.get("params") or {}
+        tool_name = str(params.get("name") or "")
+        tool_args = params.get("arguments") or {}
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": call_mcp_tool(tool_name, tool_args, store=store, limiter=limiter),
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio(
+    in_stream: TextIO | None = None,
+    out_stream: TextIO | None = None,
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+) -> int:
+    """Serve newline-delimited JSON-RPC 2.0 MCP requests over stdio."""
+    reader = in_stream or sys.stdin
+    writer = out_stream or sys.stdout
+    owns_store = store is None
+    store = store or Store()
+    if limiter is None:
+        limiter = Limiter(store)
+        limiter.wait_for_spacing = True
+        limiter.wait_max_s = 5.0
+
+    try:
+        for line in reader:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError as e:
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {e}"},
+                }
+                writer.write(json.dumps(err) + "\n")
+                writer.flush()
+                continue
+
+            resp = handle_jsonrpc_message(msg, store=store, limiter=limiter)
+            if resp is not None:
+                writer.write(json.dumps(resp, default=str) + "\n")
+                writer.flush()
+        return 0
+    finally:
+        if owns_store:
+            store.close()
+
+
+def main() -> int:
+    """Console entry point for `proviso-mcp`."""
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

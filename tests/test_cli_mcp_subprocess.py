@@ -1,0 +1,158 @@
+"""Real subprocess boundary tests for CLI flags and stdio MCP server pipes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from proviso.core.archive import archive as archive_bytes
+
+
+def _sub_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["PROVISO_DB"] = str(tmp_path / "sub_store.db")
+    env["PROVISO_ARCHIVE"] = str(tmp_path / "sub_archive")
+    env["PROVISO_PLUGINS_DIR"] = str(tmp_path / "plugins")
+    env["PROVISO_LIMITS_FILE"] = str(tmp_path / "limits.conf")
+    env.pop("SEARXNG_URL", None)
+    env.pop("BRAVE_API_KEY", None)
+    env.pop("SERPER_API_KEY", None)
+    env.pop("TAVILY_API_KEY", None)
+    env.update(extra)
+    return env
+
+
+def test_cli_subprocess_doctor_sources_and_archive_verify(tmp_path):
+    secret = "sk-live-secret-value-never-print"
+    env = _sub_env(tmp_path, BRAVE_API_KEY=secret)
+
+    # 1. `doctor --json` is read-only and never leaks secret strings or creates DBs
+    doc_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "--json", "doctor"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert doc_proc.returncode == 0, doc_proc.stderr
+    assert secret not in doc_proc.stdout
+    assert secret not in doc_proc.stderr
+    doc = json.loads(doc_proc.stdout)
+    assert doc["status"] == "ok"
+    assert doc["web"]["active_provider"] == "brave"
+    assert doc["web"]["keys"]["BRAVE_API_KEY"] is True
+    assert doc["storage"]["db_exists"] is False
+    assert not Path(env["PROVISO_DB"]).exists()
+    assert not Path(env["PROVISO_ARCHIVE"]).exists()
+
+    # 2. `sources --brief --json` and `sources web --json`
+    brief_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "--json", "sources", "--brief"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert brief_proc.returncode == 0, brief_proc.stderr
+    brief_items = json.loads(brief_proc.stdout)
+    assert len(brief_items) == 27
+    assert "not_searched" not in brief_items[0]
+    assert "options" not in brief_items[0]
+
+    web_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "--json", "sources", "web"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert web_proc.returncode == 0, web_proc.stderr
+    web_spec = json.loads(web_proc.stdout)
+    assert "provider" in web_spec["options"]
+
+    # 3. `archive verify --json`: clean -> exit 0, tampered -> exit 1
+    arch_dir = Path(env["PROVISO_ARCHIVE"])
+    rec = archive_bytes(b"clean evidence payload", "sample.txt", "https://example.org/doc", "test", archive_dir=arch_dir)
+
+    clean_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "--json", "archive", "verify"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stderr
+    clean_rep = json.loads(clean_proc.stdout)
+    assert clean_rep["entries"] == 1
+    assert clean_rep["ok"] == 1
+    assert clean_rep["mismatched"] == []
+
+    Path(rec["path"]).write_bytes(b"tampered payload")
+    bad_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "--json", "archive", "verify"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert bad_proc.returncode == 1
+    bad_rep = json.loads(bad_proc.stdout)
+    assert len(bad_rep["mismatched"]) == 1
+
+    # 4. `mcp --list-tools` exposes all 10 tools
+    tools_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "mcp", "--list-tools"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert tools_proc.returncode == 0
+    assert len(json.loads(tools_proc.stdout)) == 10
+
+
+def test_mcp_server_subprocess_stdio_pipes(tmp_path):
+    secret = "mcp-secret-token-xyz"
+    env = _sub_env(tmp_path, SAM_API_KEY=secret)
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "proviso_sources", "arguments": {"source": "web", "brief": True}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "proviso_doctor", "arguments": {}},
+        },
+    ]
+    stdin_payload = "\n".join(json.dumps(m) for m in messages) + "\n"
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "proviso.mcp_server"],
+        input=stdin_payload,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert secret not in proc.stdout
+
+    responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert [r["id"] for r in responses] == [1, 2, 3, 4]
+    assert len(responses[1]["result"]["tools"]) == 10
+
+    web_brief = json.loads(responses[2]["result"]["content"][0]["text"])
+    assert web_brief["name"] == "web"
+    assert "not_searched" not in web_brief
+
+    doc = json.loads(responses[3]["result"]["content"][0]["text"])
+    assert doc["source_keys"]["SAM_API_KEY"] is True

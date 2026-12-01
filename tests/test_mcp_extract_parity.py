@@ -1,0 +1,190 @@
+"""Parity tests for shared `extract_target`, MCP error containment, and `Store` lifecycle."""
+from __future__ import annotations
+
+import gc
+import json
+import sys
+import types
+import warnings
+
+import pytest
+
+from proviso import mcp_server
+from proviso.cli import main
+from proviso.core import browser as core_browser
+from proviso.core import http as core_http
+from proviso.core.limits import Limiter
+from proviso.core.store import Store
+
+
+def test_store_context_manager_and_cli_close(tmp_path):
+    """Store closes deterministically under `with Store()` and after `cli.main` without ResourceWarning."""
+    db_path = tmp_path / "cm.db"
+    gc.collect()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", ResourceWarning)
+        with Store(db_path) as st:
+            st.put("k1", "web", [{"url": "https://example.org", "title": "T"}])
+        assert st.conn is None
+        rc = main(["sources", "web"])
+        assert rc == 0
+        gc.collect()
+    assert not [w for w in seen if issubclass(w.category, ResourceWarning)]
+
+
+def test_mcp_proviso_forwards_brave_options_and_returns_blocker_on_invalid(tmp_path, monkeypatch):
+    """MCP `proviso_search` forwards `freshness`/`goggles` to Brave and never crashes on bad options."""
+    from urllib.parse import parse_qs, urlparse
+    from proviso.engines import web
+
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-mcp-key")
+    seen_urls: list[str] = []
+
+    def _brave(url, *, source, query="", headers=None, **kw):
+        seen_urls.append(url)
+        return json.dumps({
+            "type": "search",
+            "query": {"original": query},
+            "web": {"results": [{"url": "https://ex.gov/1", "title": "One", "description": "d"}]},
+        }), None
+
+    monkeypatch.setattr(web, "fetch", _brave)
+    s = Store(tmp_path / "mcp.db")
+    try:
+        res = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {
+                "source": "web",
+                "query": "detention audit",
+                "limit": 3,
+                "use_cache": False,
+                "options": {
+                    "provider": "brave",
+                    "freshness": "pw",
+                    "goggles": ["$boost=3,site=courtlistener.com"],
+                },
+            },
+            store=s,
+            limiter=Limiter(s),
+        )
+        assert res["isError"] is False
+        q = parse_qs(urlparse(seen_urls[0]).query)
+        assert q["freshness"] == ["pw"]
+        assert q["goggles"] == ["$boost=3,site=courtlistener.com"]
+
+        bad = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {
+                "source": "web",
+                "query": "detention audit",
+                "use_cache": False,
+                "options": {"provider": "mwmbl", "freshness": "pw"},
+            },
+            store=s,
+            limiter=Limiter(s),
+        )
+        assert bad["isError"] is False
+        payload = json.loads(bad["content"][0]["text"])
+        assert payload["outcome"] == "AccessBlocker"
+        assert payload["mechanism"] == "wrong-identifier-type"
+    finally:
+        s.close()
+
+
+def test_mcp_extract_parity_cdp_script_grep_and_browser_flag(tmp_path, monkeypatch):
+    """MCP `proviso_extract` exposes `browser`/`no_ocr` and matches CLI's `<script>` zero-grep CDP fallback."""
+    schemas = {t["name"]: t["inputSchema"] for t in mcp_server.list_mcp_tools()}
+    ex_props = schemas["proviso_extract"]["properties"]
+    assert "browser" in ex_props and ex_props["browser"]["type"] == "boolean"
+    assert "no_ocr" in ex_props and ex_props["no_ocr"]["type"] == "boolean"
+
+    ssr_shell = (
+        "<html><head><script src='/app.js'></script></head><body><nav>"
+        + "Procurement Portal Navigation Menu Items " * 8
+        + "</nav><div id='__next'></div></body></html>"
+    )
+    monkeypatch.setattr(core_http, "fetch", lambda url, **kw: (ssr_shell, None))
+    monkeypatch.setenv("PROVISO_BROWSER_CDP", "ws://127.0.0.1:9222/devtools/browser/test")
+
+    class _FakePage:
+        def goto(self, url, **kw):
+            pass
+        def wait_for_selector(self, *a, **kw):
+            pass
+        def wait_for_timeout(self, ms):
+            pass
+        def content(self):
+            return (
+                "<html><body><main><h1>70CDCR26FR0000001</h1><p>"
+                + "Hydrated contract details visible after CDP render. " * 10
+                + "</p></main></body></html>"
+            )
+        def title(self):
+            return "Rendered Page"
+        def close(self):
+            pass
+
+    class _FakeBrowser:
+        contexts = []
+        def new_context(self, **kw):
+            class _Ctx:
+                def new_page(self):
+                    return _FakePage()
+            return _Ctx()
+        def close(self):
+            pass
+
+    class _FakePW:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            pass
+        @property
+        def chromium(self):
+            class _C:
+                def connect_over_cdp(self, url):
+                    return _FakeBrowser()
+            return _C()
+
+    fake_sync = types.SimpleNamespace(sync_playwright=lambda: _FakePW(), TimeoutError=TimeoutError)
+    monkeypatch.setitem(sys.modules, "playwright", types.SimpleNamespace(sync_api=fake_sync))
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+
+    s = Store(tmp_path / "cdp.db")
+    try:
+        res = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://www.highergov.com/contract/70CDCR26FR0000001/", "grep": ["70CDCR26FR0000001"]},
+            store=s,
+            limiter=Limiter(s),
+        )
+        assert res["isError"] is False
+        data = json.loads(res["content"][0]["text"])
+        assert data["render_backend"].startswith("cdp:")
+        assert any("70CDCR26FR0000001" in m["match"] for m in data["matches"])
+
+        # Explicit browser=True respects ALLOWED_HOSTS when CDP is unset
+        monkeypatch.delenv("PROVISO_BROWSER_CDP", raising=False)
+        blocked = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://not-allowed.example.com/page", "browser": True},
+            store=s,
+            limiter=Limiter(s),
+        )
+        assert blocked["isError"] is True
+        assert json.loads(blocked["content"][0]["text"])["mechanism"] == "http-403"
+    finally:
+        s.close()
+
+
+def test_mcp_call_tool_contains_unexpected_exceptions(tmp_path, monkeypatch):
+    """Unexpected exceptions in a tool handler return isError=True rather than crashing serve_stdio."""
+    monkeypatch.setattr(mcp_server, "_tool_sources", lambda args: (_ for _ in ()).throw(RuntimeError("boom")))
+    s = Store(tmp_path / "err.db")
+    try:
+        res = mcp_server.call_mcp_tool("proviso_sources", {}, store=s, limiter=Limiter(s))
+        assert res["isError"] is True
+        body = json.loads(res["content"][0]["text"])
+        assert "RuntimeError: boom" in body["error"]
+    finally:
+        s.close()

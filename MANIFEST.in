@@ -1,0 +1,4 @@
+include LICENSE NOTICE README.md SECURITY.md CHANGELOG.md server.json
+recursive-include proviso py.typed *.json *.md
+recursive-include skills *.md
+recursive-include docs *.md

@@ -1,0 +1,127 @@
+"""Phase 4 (Tier 2 packaging, skill install, plugin --discover, ecosystem manifests) tests."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from proviso.cli import EXIT_USAGE, main
+from proviso.core import conformance, http as core_http, registry
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_skill_install_copies_bundled_skill_without_creating_store_db(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "never_created.db"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+    dest = tmp_path / "agent-skills" / "proviso-usage"
+
+    rc = main(["--json", "skill", "install", "--dir", str(dest)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert Path(payload["destination"]) == dest
+    assert (dest / "SKILL.md").is_file()
+    assert (dest / "references" / "sources.md").is_file()
+    assert not (dest / "references" / "feedback-protocol.md").exists()
+    assert not db_path.exists()
+
+    # Refuses overwrite without --force
+    rc_dup = main(["skill", "install", "--dir", str(dest)])
+    assert rc_dup == EXIT_USAGE
+    assert main(["skill", "install", "--dir", str(dest), "--force"]) == 0
+    _ = capsys.readouterr()
+
+
+def test_bundled_package_skill_stays_in_sync_with_repo_skills_dir():
+    repo_dir = ROOT / "skills" / "proviso-usage"
+    pkg_dir = ROOT / "proviso" / "_skills" / "proviso-usage"
+    for rel in ("SKILL.md", "references/sources.md"):
+        assert (pkg_dir / rel).is_file(), f"Missing bundled wheel copy: {rel}"
+        assert (pkg_dir / rel).read_text(encoding="utf-8") == (repo_dir / rel).read_text(encoding="utf-8")
+
+
+def test_plugin_init_discover_socrata_and_arcgis(tmp_path, monkeypatch, capsys):
+    pdir = tmp_path / "discovered_plugins"
+    monkeypatch.setenv("PROVISO_PLUGINS_DIR", str(pdir))
+
+    # 1. Socrata schema introspection
+    socrata_view = json.dumps({
+        "name": "City Vendor Payments",
+        "description": "Payments issued to municipal contractors since 2020.",
+        "columns": [
+            {"fieldName": ":id", "dataTypeName": "meta_data"},
+            {"fieldName": "payment_date", "dataTypeName": "calendar_date"},
+            {"fieldName": "vendor_name", "dataTypeName": "text"},
+            {"fieldName": "contract_id", "dataTypeName": "text"},
+            {"fieldName": "amount", "dataTypeName": "number"},
+        ],
+    })
+    monkeypatch.setattr(core_http, "fetch", lambda *a, **k: (socrata_view, None))
+    try:
+        rc = main([
+            "--json",
+            "plugin", "init", "disc_city_pay",
+            "--driver", "socrata",
+            "--domain", "data.example.gov",
+            "--dataset", "abcd-9876",
+            "--discover",
+        ])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["discovered"]["search_field"] == "vendor_name"
+        assert out["discovered"]["date_field"] == "payment_date"
+        manifest = json.loads((pdir / "disc_city_pay.json").read_text())
+        assert manifest["search_field"] == "vendor_name"
+        assert "vendor_name" in manifest["title_fields"]
+        assert "City Vendor Payments" in manifest["summary"]
+        assert conformance.check_source("disc_city_pay")["passed"] is True
+
+        # 2. ArcGIS schema introspection skipping OID / Geometry / GlobalID / Shape_* noise
+        arc_layer = json.dumps({
+            "name": "County Business Parcels",
+            "description": "Parcel ownership and situs registry.",
+            "fields": [
+                {"name": "OBJECTID", "type": "esriFieldTypeOID"},
+                {"name": "Shape", "type": "esriFieldTypeGeometry"},
+                {"name": "Shape_Area", "type": "esriFieldTypeDouble"},
+                {"name": "GlobalID", "type": "esriFieldTypeGlobalID"},
+                {"name": "PARCEL_PIN", "type": "esriFieldTypeString"},
+                {"name": "OWNER_NAME", "type": "esriFieldTypeString"},
+                {"name": "SITE_ADDRESS", "type": "esriFieldTypeString"},
+            ],
+        })
+        monkeypatch.setattr(core_http, "fetch", lambda *a, **k: (arc_layer, None))
+        rc_arc = main([
+            "--json",
+            "plugin", "init", "disc_parcels",
+            "--driver", "arcgis",
+            "--layer-url", "https://gis.example.gov/arcgis/rest/services/Parcels/FeatureServer/0",
+            "--discover",
+        ])
+        assert rc_arc == 0
+        arc_out = json.loads(capsys.readouterr().out)
+        assert arc_out["discovered"]["search_field"] == "OWNER_NAME"
+        arc_manifest = json.loads((pdir / "disc_parcels.json").read_text())
+        assert "OBJECTID" not in (arc_manifest.get("out_fields") or "")
+        assert "Shape_Area" not in (arc_manifest.get("out_fields") or "")
+        assert "OWNER_NAME" in (arc_manifest.get("out_fields") or "")
+        assert conformance.check_source("disc_parcels")["passed"] is True
+    finally:
+        registry.REGISTRY.pop("disc_city_pay", None)
+        registry.REGISTRY.pop("disc_parcels", None)
+
+
+def test_ecosystem_manifests_and_oss_docs_exist_and_parse():
+    plugin_json = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+    assert plugin_json["name"] == "proviso"
+    assert "./skills/proviso-usage" in plugin_json["skills"]
+    assert "proviso" in plugin_json["mcpServers"]
+
+    market_json = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    assert market_json["plugins"][0]["name"] == "proviso"
+
+    server_json = json.loads((ROOT / "server.json").read_text())
+    assert server_json["packages"][0]["identifier"] == "proviso"
+    assert server_json["packages"][0]["transport"]["type"] == "stdio"
+
+    for doc in ("SECURITY.md", "CHANGELOG.md", "docs/architecture.md", "docs/adding-a-source.md"):
+        assert (ROOT / doc).is_file(), f"Missing OSS file {doc}"

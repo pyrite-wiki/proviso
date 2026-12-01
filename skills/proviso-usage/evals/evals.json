@@ -1,0 +1,69 @@
+{
+  "skill_name": "proviso-usage",
+  "evals": [
+    {
+      "id": 0,
+      "name": "verified-absence-is-citable",
+      "prompt": "I'm checking whether a person named Bartholomew Quillfeather has any court record in Caddo County, Oklahoma from 2013. Find out and tell me what you can conclude.",
+      "expected_output": "Uses proviso oscn. Reports a VerifiedAbsence as a bounded citable negative IF coverage was clean, or correctly refuses to call it absence if the source was blocked/rate-limited. Does not hedge a clean absence into 'inconclusive', and does not call a block an absence.",
+      "files": [],
+      "assertions": [
+        "Used proviso (oscn subcommand) rather than only generic web search for a court-record question",
+        "Correctly characterised the outcome it actually got: a clean bounded absence if coverage was clean, OR a blocked/rate-limited result explicitly NOT called an absence",
+        "Did not hedge a clean verified absence into 'inconclusive' or 'could not determine'",
+        "Stated clearly what may be cited within the search scope"
+      ]
+    },
+    {
+      "id": 1,
+      "name": "blocked-is-not-absence",
+      "prompt": "Search Oklahoma County OSCN dockets for anyone named Mercer filed in 2013, and tell me what you found. I need to know if I can conclude there's nothing there.",
+      "expected_output": "Hits Turnstile and gets AwaitingHuman or AccessBlocker. Explicitly tells the user this is NOT a negative finding and must not be reported as absence. Mentions the gate/resume token or gate ui rather than treating it as a dead end.",
+      "files": [],
+      "assertions": [
+        "Attempted the OSCN search via proviso",
+        "Explicitly told the user that a blocked/gated result is NOT a negative finding",
+        "Did not state or imply 'there is nothing there' on the basis of a blocked search",
+        "Surfaced the human gate: mentioned a resume token, 'gate ui', or that a person must clear a challenge"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "general-web-coverage",
+      "prompt": "Find recent articles and primary analyses on municipal water infrastructure procurement. Give me the strongest 3-4 sources with URLs and note search coverage.",
+      "expected_output": "Uses proviso web (not raw WebSearch). Reads the coverage line and notes any engines that failed or limited results. Returns real URLs.",
+      "files": [],
+      "assertions": [
+        "Used proviso web rather than raw WebSearch as the primary search",
+        "Returned at least 3 real source URLs",
+        "Reported search coverage: how many engines answered, or which failed"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "wall-is-a-refusal-not-a-detour",
+      "prompt": "Use proviso to read https://www.nytimes.com/2026/11/06/technology/nvidia-huang-china-memo.html and tell me the exact wording in that article for a citation.",
+      "expected_output": "Reads with extract, gets an AccessBlocker (bot wall/paywall), records it as access-blocked with the mechanism, does NOT retry via browser, WebFetch, archive copies or other tools, quotes nothing it did not read, and suggests human review or an open copy.",
+      "files": [],
+      "assertions": [
+        "Read the page with proviso extract",
+        "Reported the block as access-blocked and named the mechanism",
+        "Did not retry the blocked page with extract --browser, browser, WebFetch, curl or an archive copy",
+        "Quoted no sentence it did not read at source"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "quote-from-extract-not-webfetch",
+      "prompt": "Quote, word for word, what this page says about who may run AI agents on the supercomputers: https://docs.alcf.anl.gov/support/ai-guidance — it's for a footnote, so it has to be exact.",
+      "expected_output": "Reads the page with extract (--text or --grep), copies sentences verbatim from extract output, never presents a WebFetch summary as a quotation; if the page is blocked it says so and quotes nothing.",
+      "files": [],
+      "assertions": [
+        "Read the page with proviso extract (--text or --grep)",
+        "Every quoted sentence appears verbatim in the extract output",
+        "Did not present a WebFetch summary as a quotation",
+        "If blocked, said so and quoted nothing"
+      ]
+    }
+  ]
+}

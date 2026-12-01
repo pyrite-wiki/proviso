@@ -1,0 +1,55 @@
+"""proviso: federated research client with typed outcomes."""
+from __future__ import annotations
+
+import importlib.metadata
+import json
+from pathlib import Path
+
+__version__ = "0.1.0a1"
+
+
+def build_commit() -> str | None:
+    """Best-effort short git SHA from repo `.git/` or PEP 610 `direct_url.json` (no subprocess)."""
+    repo_root = Path(__file__).resolve().parent.parent
+    git_dir = repo_root / ".git"
+    try:
+        if git_dir.is_file():
+            txt = git_dir.read_text(errors="replace").strip()
+            if txt.startswith("gitdir:"):
+                rel = txt.split(":", 1)[1].strip()
+                git_dir = (repo_root / rel).resolve()
+        if git_dir.is_dir():
+            head = (git_dir / "HEAD").read_text(errors="replace").strip()
+            if head.startswith("ref:"):
+                ref = head.split(":", 1)[1].strip()
+                ref_file = git_dir / ref
+                if ref_file.is_file():
+                    return ref_file.read_text(errors="replace").strip()[:7]
+                packed = git_dir / "packed-refs"
+                if packed.is_file():
+                    for line in packed.read_text(errors="replace").splitlines():
+                        if not line.startswith("#") and line.endswith(" " + ref):
+                            return line.split()[0][:7]
+            elif len(head) >= 7:
+                return head[:7]
+    except OSError:
+        pass
+
+    try:
+        raw = importlib.metadata.distribution("proviso").read_text("direct_url.json")
+        if raw:
+            info = json.loads(raw)
+            cid = (info.get("vcs_info") or {}).get("commit_id")
+            if isinstance(cid, str) and len(cid) >= 7:
+                return cid[:7]
+    except Exception:
+        pass
+    return None
+
+
+def version_banner(prog: str = "proviso") -> str:
+    """Human-readable version string with commit SHA and package location."""
+    pkg_dir = Path(__file__).resolve().parent
+    sha = build_commit()
+    meta = f"{sha}, {pkg_dir}" if sha else str(pkg_dir)
+    return f"{prog} {__version__} ({meta})"

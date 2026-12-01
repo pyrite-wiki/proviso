@@ -1,0 +1,22 @@
+name: Live Canary
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+jobs:
+  live-canary:
+    runs-on: ubuntu-latest
+    env:
+      PROVISO_CONTACT_EMAIL: ci-canary@example.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package
+        run: python -m pip install -e .
+      - name: Run live conformance canary
+        continue-on-error: true
+        run: python -m proviso.cli plugin check --all-optional --live

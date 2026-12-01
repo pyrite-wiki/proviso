@@ -1,0 +1,19 @@
+{
+  "name": "proviso",
+  "version": "0.1.0",
+  "description": "Verifiable public-records search and verbatim document extraction with typed epistemic outcomes (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman) across 28+ federal, court, corporate, sanctions, and open-data sources.",
+  "author": {
+    "name": "Mark Ramm"
+  },
+  "repository": "https://github.com/pyrite-wiki/proviso",
+  "license": "Apache-2.0",
+  "skills": [
+    "./skills/proviso-usage"
+  ],
+  "mcpServers": {
+    "proviso": {
+      "command": "proviso-mcp",
+      "args": []
+    }
+  }
+}

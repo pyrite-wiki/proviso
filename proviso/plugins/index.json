@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "packs": {
+    "discovery": {
+      "description": "General web, news RSS/artlist, web archives, and scholarly literature",
+      "directory": null,
+      "export_prefix": "proviso/plugins/discovery"
+    },
+    "vendor-docs": {
+      "description": "Optional llms.txt vendor documentation indexes (e.g. Claude Code, Claude API)",
+      "directory": "vendor-docs",
+      "export_prefix": "proviso/plugins/vendor-docs"
+    },
+    "federal-procurement": {
+      "description": "U.S. federal contracts, IDVs, modifications, and SAM.gov pre-award notices",
+      "directory": null,
+      "export_prefix": "proviso/plugins/federal-procurement"
+    },
+    "federal-open-data": {
+      "description": "Federal open-data catalogs, CKAN portals, and cross-agency dataset indices",
+      "directory": "federal-open-data",
+      "export_prefix": "proviso/plugins/federal-open-data"
+    },
+    "corporate-finance": {
+      "description": "SEC filings, IRS Form 990 nonprofits, sanctions screening, and offshore leaks",
+      "directory": null,
+      "export_prefix": "proviso/plugins/corporate-finance"
+    },
+    "politics-influence": {
+      "description": "FEC campaign finance, Senate lobbying, DOJ FARA, and executive disclosures",
+      "directory": null,
+      "export_prefix": "proviso/plugins/politics-influence"
+    },
+    "courts-legal": {
+      "description": "Federal/state court dockets and Federal Register rules, notices, and executive orders",
+      "directory": null,
+      "export_prefix": "proviso/plugins/courts-legal"
+    },
+    "us-state-local": {
+      "description": "State/municipal Socrata & ArcGIS portals, cadastral parcels, and data-broker registries",
+      "directory": "us-state-local",
+      "export_prefix": "proviso/plugins/us-state-local"
+    },
+    "environment-health": {
+      "description": "EPA ECHO environmental compliance and FDA medical-device/drug recalls",
+      "directory": null,
+      "export_prefix": "proviso/plugins/environment-health"
+    },
+    "consumer-cyber": {
+      "description": "CFPB consumer complaints, CISA KEV advisories, and Certificate Transparency logs",
+      "directory": null,
+      "export_prefix": "proviso/plugins/consumer-cyber"
+    }
+  },
+  "plugins": [
+    {
+      "name": "chicago_contracts",
+      "pack": "us-state-local",
+      "driver": "socrata",
+      "path": "us-state-local/chicago_contracts.json",
+      "summary": "City of Chicago Department of Procurement Services Contracts (Socrata)",
+      "tier": 1,
+      "requires_key": null,
+      "distribution": "optional"
+    },
+    {
+      "name": "datagov_catalog",
+      "pack": "federal-open-data",
+      "driver": "rest",
+      "path": "federal-open-data/datagov_catalog.json",
+      "summary": "Data.gov U.S. federal open-data dataset catalog (v1 REST API plugin)",
+      "tier": 1,
+      "requires_key": null,
+      "distribution": "optional"
+    },
+    {
+      "name": "docs",
+      "pack": "vendor-docs",
+      "driver": "rest",
+      "path": null,
+      "summary": "Optional vendor documentation via llms.txt indexes (claude-code, claude-api)",
+      "tier": 1,
+      "requires_key": null,
+      "distribution": "optional"
+    },
+    {
+      "name": "montana_cadastral",
+      "pack": "us-state-local",
+      "driver": "arcgis",
+      "path": "us-state-local/montana_cadastral.json",
+      "summary": "Montana Statewide Cadastral Parcel Registry (ArcGIS MSDI Parcels)",
+      "tier": 1,
+      "requires_key": null,
+      "distribution": "optional"
+    },
+    {
+      "name": "nyc_contracts",
+      "pack": "us-state-local",
+      "driver": "socrata",
+      "path": "us-state-local/nyc_contracts.json",
+      "summary": "New York City Open Data procurement & contracts portal (Socrata)",
+      "tier": 1,
+      "requires_key": null,
+      "distribution": "optional"
+    }
+  ]
+}

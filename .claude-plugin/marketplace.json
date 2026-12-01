@@ -1,0 +1,14 @@
+{
+  "name": "proviso-marketplace",
+  "owner": {
+    "name": "Mark Ramm"
+  },
+  "plugins": [
+    {
+      "name": "proviso",
+      "source": "./",
+      "description": "Verifiable public-records search, verbatim document extraction, and MCP/skill workflow for investigative research.",
+      "version": "0.1.0"
+    }
+  ]
+}

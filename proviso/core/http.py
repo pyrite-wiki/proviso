@@ -1,0 +1,958 @@
+"""HTTP with blocker detection.
+
+Recognising *which* wall you hit is the difference between a retryable event, a
+browser-escalation candidate, and a genuine absence.
+"""
+from __future__ import annotations
+
+import atexit
+from dataclasses import dataclass, field
+import ipaddress
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+import httpcore
+import httpx
+import httpx._api as _httpx_api
+
+from .results import AccessBlocker, Blocker, RateLimited
+
+_ORIG_HTTPX_GET = _httpx_api.get
+_ORIG_HTTPX_POST = _httpx_api.post
+_ORIG_HTTPX_STREAM = _httpx_api.stream
+
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+CONTACT_EMAIL_ENV = "PROVISO_CONTACT_EMAIL"
+DEFAULT_CONTACT_EMAIL = "bob@example.com"
+SEC_DEFAULT_UA = f"proviso/0.1 (mailto:{DEFAULT_CONTACT_EMAIL})"
+
+MAX_FETCH_BYTES = 50 * 1024 * 1024
+_PRIVATE_ENV = "PROVISO_ALLOW_PRIVATE_HOSTS"
+
+
+def contact_email() -> str:
+    """Return configured polite contact email (`PROVISO_CONTACT_EMAIL` or ``bob@example.com``)."""
+    return (os.environ.get(CONTACT_EMAIL_ENV) or DEFAULT_CONTACT_EMAIL).strip()
+
+
+def sec_user_agent() -> str:
+    """Return the SEC fair-access User-Agent (`PROVISO_SEC_UA` or declared mailto UA)."""
+    explicit = (os.environ.get("PROVISO_SEC_UA") or "").strip()
+    if explicit:
+        return explicit
+    return f"proviso/0.1 (mailto:{contact_email()})"
+
+
+def _is_sec_host(url: str) -> bool:
+    """True when `url` targets `sec.gov` or any `*.sec.gov` subdomain (EDGAR Archives, EFTS, data)."""
+    try:
+        host = (urlsplit(str(url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "sec.gov" or host.endswith(".sec.gov")
+
+
+def _private_hosts_allowed(allow_private: bool = False, *, source: str = "") -> bool:
+    if allow_private or source == "searxng":
+        return True
+    return (os.environ.get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes")
+
+
+_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
+_SITE_LOCAL_V6 = ipaddress.ip_network("fec0::/10")
+_SENSITIVE_REDIRECT_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "x-subscription-token",
+    "api-key",
+    "x-auth-token",
+})
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    p = urlsplit(str(url or "").strip())
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    try:
+        port = p.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _strip_headers_ci(headers: dict[str, str], drop: frozenset[str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in drop}
+
+
+def _resolve_public_ips(host: str, port: int) -> list[str]:
+    """Resolve `host` and validate every returned address is globally routable."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise httpx.ConnectError(f"DNS resolution failed for {host!r}: {exc}") from exc
+    if not infos:
+        raise httpx.ConnectError(f"DNS resolution returned no addresses for {host!r}")
+
+    validated_ips: list[str] = []
+    for info in infos:
+        raw_addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw_addr)
+        except ValueError as exc:
+            raise _SsrfBlockedError(f"Invalid resolved address {raw_addr!r} for {host!r}") from exc
+        if _is_disallowed_ip(ip):
+            raise _SsrfBlockedError(
+                f"Blocked non-public resolved IP {raw_addr} for {host!r}"
+            )
+        if raw_addr not in validated_ips:
+            validated_ips.append(raw_addr)
+    return validated_ips
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True unless `ip` (unwrapping IPv4-mapped IPv6) is globally routable."""
+    addr = getattr(ip, "ipv4_mapped", None) or ip
+    if (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return True
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_V4:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr in _SITE_LOCAL_V6:
+        return True
+    return False
+
+
+def is_blocked_private_url(url: str) -> tuple[bool, str]:
+    """Return `(True, reason)` if `url` uses a non-HTTP(S) scheme or targets a
+    non-global, loopback, RFC1918 private, CGNAT, link-local/metadata, or internal host."""
+    try:
+        parsed = urlsplit(str(url or "").strip())
+    except ValueError as e:
+        return True, f"malformed URL ({e})"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return True, f"unsupported URL scheme {scheme or '(empty)'!r}"
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return True, "missing hostname"
+    if host in ("localhost", "metadata.google.internal", "metadata", "instance-data") or host.endswith(
+        (".localhost", ".internal")
+    ):
+        return True, f"private/local host {host!r} is blocked"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False, ""
+    if _is_disallowed_ip(ip):
+        return True, f"non-public IP address {host} is blocked"
+    return False, ""
+
+
+class _SsrfBlockedError(httpx.ConnectError):
+    """Raised when connect-time resolution hits a non-public IP address."""
+
+
+class _ResponseTooLargeError(Exception):
+    """Raised when streamed response body exceeds `max_bytes`."""
+
+
+class _SsrfSafeNetworkBackend(httpcore.SyncBackend):
+    """Resolve and validate public IPs right before TCP connect to block DNS rebinding."""
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ):
+        validated_ips = _resolve_public_ips(host, port)
+        deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+        last_exc: Exception | None = None
+        for idx, pinned_ip in enumerate(validated_ips):
+            attempt_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and idx > 0:
+                    break
+                attempt_timeout = max(0.1, remaining)
+            try:
+                return super().connect_tcp(
+                    pinned_ip,
+                    port,
+                    timeout=attempt_timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+
+_CLIENT_LOCK = threading.Lock()
+_POOLED_CLIENT: httpx.Client | None = None
+_PRIVATE_POOLED_CLIENT: httpx.Client | None = None
+
+
+def _build_pooled_client(*, ssrf_guard: bool) -> httpx.Client:
+    transport = httpx.HTTPTransport(
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+    if ssrf_guard:
+        transport._pool = httpcore.ConnectionPool(
+            ssl_context=httpx.create_ssl_context(),
+            max_connections=20,
+            max_keepalive_connections=10,
+            network_backend=_SsrfSafeNetworkBackend(),
+        )
+    return httpx.Client(transport=transport, follow_redirects=False)
+
+
+def get_pooled_client(*, allow_private: bool = False) -> httpx.Client:
+    """Return a shared, connection-pooled `httpx.Client` (SSRF-pinned by default)."""
+    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT
+    with _CLIENT_LOCK:
+        if allow_private:
+            if _PRIVATE_POOLED_CLIENT is None or _PRIVATE_POOLED_CLIENT.is_closed:
+                _PRIVATE_POOLED_CLIENT = _build_pooled_client(ssrf_guard=False)
+            return _PRIVATE_POOLED_CLIENT
+        if _POOLED_CLIENT is None or _POOLED_CLIENT.is_closed:
+            _POOLED_CLIENT = _build_pooled_client(ssrf_guard=True)
+        return _POOLED_CLIENT
+
+
+def _close_pooled_clients() -> None:
+    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT
+    for c in (_POOLED_CLIENT, _PRIVATE_POOLED_CLIENT):
+        if c is not None and not c.is_closed:
+            try:
+                c.close()
+            except Exception:
+                pass
+    _POOLED_CLIENT = None
+    _PRIVATE_POOLED_CLIENT = None
+
+
+atexit.register(_close_pooled_clients)
+
+
+@dataclass
+class _StreamResponse:
+    status_code: int
+    content: bytes
+    headers: httpx.Headers
+    url: str
+    encoding: str | None = None
+    history: list[Any] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        enc = self.encoding or "utf-8"
+        try:
+            return self.content.decode(enc, errors="replace")
+        except LookupError:
+            return self.content.decode("utf-8", errors="replace")
+
+
+def _extract_charset(content_type: str | None) -> str | None:
+    if not content_type:
+        return None
+    m = re.search(r"charset=([^\s;\"']+)", content_type, re.I)
+    return m.group(1).strip() if m else None
+
+
+def _stream_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    timeout: float,
+    max_bytes: int,
+    allow_private: bool,
+    json_body: dict[str, Any] | None = None,
+    max_redirects: int = 10,
+) -> _StreamResponse:
+    """Execute an HTTP request via the pooled streaming client with manual SSRF-checked redirects."""
+    client = get_pooled_client(allow_private=allow_private)
+    cur_url = url
+    cur_method = method
+    cur_json = json_body
+    cur_headers = dict(headers)
+    history: list[Any] = []
+
+    for hop in range(max_redirects + 1):
+        req_kwargs: dict[str, Any] = {"headers": cur_headers, "timeout": timeout}
+        if cur_json is not None and cur_method == "POST":
+            req_kwargs["json"] = cur_json
+        with client.stream(cur_method, cur_url, **req_kwargs) as r:
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("location") or r.headers.get("Location")
+                if not loc:
+                    pass
+                elif hop >= max_redirects:
+                    raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects")
+                else:
+                    next_url = urljoin(str(r.url or cur_url), loc)
+                    if not allow_private:
+                        bad_redir, why = is_blocked_private_url(next_url)
+                        if bad_redir:
+                            raise _SsrfBlockedError(f"Blocked redirect to non-public target ({why})")
+                    cross_origin = _origin_tuple(next_url) != _origin_tuple(str(r.url or cur_url))
+                    if cross_origin:
+                        if cur_method == "POST" and r.status_code in (307, 308) and cur_json is not None:
+                            raise _SsrfBlockedError(
+                                "Blocked cross-origin 307/308 POST redirect with JSON payload"
+                            )
+                        cur_headers = _strip_headers_ci(cur_headers, _SENSITIVE_REDIRECT_HEADERS)
+                    history.append(_StreamResponse(
+                        status_code=r.status_code,
+                        content=b"",
+                        headers=r.headers,
+                        url=str(r.url or cur_url),
+                    ))
+                    cur_url = next_url
+                    if r.status_code in (301, 302, 303) and cur_method == "POST":
+                        cur_method = "GET"
+                        cur_json = None
+                        cur_headers = _strip_headers_ci(cur_headers, frozenset({"content-type", "content-length"}))
+                    continue
+
+            cl_hdr = r.headers.get("Content-Length") or r.headers.get("content-length")
+            if cl_hdr and str(cl_hdr).strip().isdigit() and int(cl_hdr) > max_bytes:
+                raise _ResponseTooLargeError(
+                    f"Response Content-Length ({cl_hdr} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap"
+                )
+
+            buf = bytearray()
+            chunk_cap = max(1024, min(65536, max_bytes))
+            for chunk in r.iter_bytes(chunk_cap):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise _ResponseTooLargeError(
+                        f"Response size (> {max_bytes} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap"
+                    )
+            return _StreamResponse(
+                status_code=r.status_code,
+                content=bytes(buf),
+                headers=r.headers,
+                url=str(r.url or cur_url),
+                encoding=_extract_charset(r.headers.get("content-type")),
+                history=history,
+            )
+    raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects")
+
+
+def _check_redirect_ssrf(resp: Any, original_url: str, query: str) -> AccessBlocker | None:
+    """Verify no redirect hop or final URL landed on a private/loopback target."""
+    candidates: list[str] = []
+    for hop in getattr(resp, "history", None) or ():
+        u = getattr(hop, "url", None)
+        if u:
+            candidates.append(str(u))
+    final_u = getattr(resp, "url", None)
+    if final_u:
+        candidates.append(str(final_u))
+    for cand in candidates:
+        bad, why = is_blocked_private_url(cand)
+        if bad:
+            return AccessBlocker(
+                query=query,
+                mechanism=Blocker.FORBIDDEN,
+                url=original_url,
+                detail=f"Blocked redirect to non-public target ({why})",
+            )
+    return None
+
+# Signatures observed in production 2026-08-19.
+# A framework mount point or bundle reference -- evidence the emptiness is a
+# shell awaiting hydration, not simply a short page.
+_SPA_SHELL = re.compile(
+    r'id=["\'](root|app|__next|__nuxt|ember-basic-dropdown-wormhole)["\']'
+    r'|<div[^>]+data-reactroot'
+    r'|src=["\'][^"\']*(bundle|runtime|polyfills|main)[.-][^"\']*\.js',
+    re.I)
+
+# Challenge signatures must match the challenge being MOUNTED, not merely named.
+#
+# These once matched bare words anywhere in the first 8KB, which is where a
+# site-wide <head> lives: a `<script src=".../recaptcha/api.js">` on a court
+# search form made a 200 carrying full results report as AccessBlocker, and
+# fetch() discards the body on a blocker, so the results were unrecoverable. A
+# privacy policy naming its vendors did the same. So did the English noun
+# "turnstile" -- transit records are in scope for this corpus.
+#
+# Same discipline as _SPA_SHELL below: require evidence of the mechanism, not a
+# mention of it. Widget containers, the vendor's own challenge host, and the
+# interstitial's own copy -- never the vendor name alone.
+_SIGNATURES = [
+    (re.compile(r'class=["\'][^"\']*cf-turnstile'
+                r'|challenges\.cloudflare\.com'
+                r'|data-sitekey=["\'][^"\']*["\'][^>]*turnstile', re.I), Blocker.TURNSTILE),
+    (re.compile(r"cf-browser-verification|managed challenge|challenge-platform"
+                r"|checking your browser before accessing"
+                # The interstitial's own copy, as served to OSCN callers with a
+                # 200: none of the widget markers above appear in it.
+                r"|verifying you are human\. this may take a few seconds"
+                r"|needs to review the security of your connection", re.I),
+     Blocker.CLOUDFLARE),
+    (re.compile(r'class=["\'][^"\']*g-recaptcha'
+                r'|www\.google\.com/recaptcha/api2/'
+                r'|grecaptcha\.(?:render|execute|enterprise)', re.I), Blocker.RECAPTCHA),
+    (re.compile(r'geo\.captcha-delivery\.com|captcha-delivery\.com/'
+                r'|\bdatadome\.co\b|js\.datadome\.co|ct\.datadome\.co'
+                r'|["\']?dd_cookie|window\.__dd|datadome[-_]?(?:captcha|challenge)', re.I),
+     Blocker.DATADOME),
+]
+
+#: A challenge page's <title>. Unlike the body signatures this is checked with
+#: no prose ceiling: the title is the interstitial naming itself, and a padded
+#: challenge page (the OSCN one runs past 3000 visible characters) otherwise
+#: skipped every signature and was parsed as a results page with no rows.
+_CHALLENGE_TITLE = re.compile(
+    r"<title>\s*(?:just a moment\.\.\.|attention required!\s*\|\s*cloudflare)\s*</title>",
+    re.I)
+
+#: Imperva/Incapsula. The resource script alone is furniture -- protected sites
+#: inject it into pages they DO serve -- so it counts only on a page with no
+#: content (see detect_blocker). The incident sentence is the block page itself.
+_INCAPSULA_SCRIPT = re.compile(r"/_Incapsula_Resource\?", re.I)
+_INCAPSULA_BLOCK = re.compile(
+    r"Request unsuccessful\.\s*Incapsula incident ID|"
+    r"_Incapsula_Resource\?[^\"'>]*incident_id=", re.I)
+
+#: Akamai's edge refusal: the title, its sentence, and its reference number or
+#: error host together. "Access Denied" alone is an English phrase.
+_AKAMAI_DENIED = re.compile(
+    r"<title>\s*Access Denied\s*</title>.*?You don't have permission to access"
+    r".*?(?:Reference\s*(?:&#35;|#)\s*[\w.]+|errors\.edgesuite\.net)", re.I | re.S)
+
+#: Text that survives tag-stripping. A challenge interstitial is mostly widget
+#: and little prose; a served record page is the reverse. Cloudflare's "Sorry,
+#: you have been blocked" boilerplate alone runs past 1200 chars, which the
+#: first cut of this gate did not clear -- and an unrecognised wall is the worse
+#: error, because the body then flows downstream as though it were content.
+_CHALLENGE_PROSE_MAX = 3000
+
+#: Below this much visible text, a challenge-shaped response carries no content.
+#: Deliberately small: the question is "did we get a document or a stub", and a
+#: real record page clears this by orders of magnitude. Anything larger starts
+#: making judgements about whether a served page is long ENOUGH, which is a
+#: different and much less defensible claim.
+_SOFT_BLOCK_PROSE_MIN = 200
+
+
+def _visible_len(body: str) -> int:
+    """Length of human-readable text, stripping tags, comments, and script/style blocks.
+
+    Also strips any unclosed trailing `<script|style|noscript>`, `<!-- ...`, or
+    partial `<tag ...` cut off at the 8 KB `body[:8000]` slice boundary so
+    truncated markup cannot inflate visible text past `_CHALLENGE_PROSE_MAX`.
+    """
+    stripped = re.sub(r"(?is)<(script|style|noscript)\b.*?</\1>", " ", body)
+    stripped = re.sub(r"(?is)<(script|style|noscript)\b[\s\S]*$", " ", stripped)
+    stripped = re.sub(r"(?s)<!--.*?-->", " ", stripped)
+    stripped = re.sub(r"(?s)<!--[\s\S]*$", " ", stripped)
+    stripped = re.sub(r"<[^>]+>", " ", stripped)
+    stripped = re.sub(r"<[\s\S]*$", " ", stripped)
+    return len(re.sub(r"\s+", " ", stripped).strip())
+
+
+def detect_blocker(status: int, body: str, headers: dict | None = None) -> Blocker | None:
+    # The signature scan is bounded, so measure prose over the SAME slice --
+    # judging a page by its whole body while matching only its first 8KB made
+    # large pages likelier to be skipped exactly where the scan is already blind.
+    head = body[:8000]
+
+    # A soft block: the wall answers with a SHAPE, not a signature.
+    #
+    # CourtListener turned on an AWS WAF JS-challenge that returns HTTP 202 with
+    # a near-empty body and `x-amzn-waf-action: challenge`. It names no vendor in
+    # the markup, so every _SIGNATURES pattern misses it, and 202 is a success
+    # status -- so the body flowed downstream as content and `extract` printed
+    # "the document was read, the terms are not in it" over a fetch that read
+    # nothing. Reported 2026-08-28 and again 2026-09-17; the second caller
+    # noted the only tell was a `raw ~1 tok` line they happened to have a
+    # successful `raw ~54,024 tok` fetch above in scrollback to compare against.
+    # That is a false negative manufactured by the tool, which is the single
+    # failure this package exists to prevent.
+    #
+    # Detection is on the pair (challenge-ish response, no content), never on
+    # size alone: a legitimately tiny page is common and must stay a Hit.
+    hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+    waf_action = hdrs.get("x-amzn-waf-action", "")
+    if waf_action:
+        return Blocker.AWS_WAF
+    if status == 202 and _visible_len(head) < _SOFT_BLOCK_PROSE_MIN:
+        # 202 Accepted for a GET of a document is not a normal way to serve a
+        # record; paired with no prose it is a challenge handoff.
+        return Blocker.AWS_WAF
+
+    # A challenge REPLACES the content. If the page also carries substantive
+    # prose, the widget is furniture on a page that served us -- not a wall.
+    challenged = None
+    if _visible_len(head) <= _CHALLENGE_PROSE_MAX:
+        for pattern, mech in _SIGNATURES:
+            if pattern.search(head):
+                challenged = mech
+                break
+    if challenged is None and _CHALLENGE_TITLE.search(head):
+        challenged = Blocker.CLOUDFLARE
+    if challenged is None and (
+            _INCAPSULA_BLOCK.search(head)
+            or (_INCAPSULA_SCRIPT.search(head)
+                and _visible_len(body[:65536]) < _SOFT_BLOCK_PROSE_MIN)):
+        challenged = Blocker.IMPERVA
+    if challenged is None and _AKAMAI_DENIED.search(head):
+        challenged = Blocker.AKAMAI
+
+    # A named mechanism outranks the status. 403 is the NORMAL status for a
+    # Cloudflare wall, and only the named mechanisms set escalate_to_browser --
+    # so falling through to FORBIDDEN reports a wall a headed browser could pass
+    # as a flat refusal, which is the one thing this function exists to prevent.
+    if challenged is not None:
+        return challenged
+    if status == 403:
+        return Blocker.FORBIDDEN
+    if status == 404:
+        return Blocker.NOT_FOUND
+    if status == 401:
+        return Blocker.AUTH_WALL
+    if status >= 500:
+        return Blocker.SERVER_ERROR
+    # Every other non-2xx is a blocker too. Only 401/403/404/5xx used to be,
+    # so a 400 carrying {"detail": "Invalid cursor"} flowed on as content,
+    # parsed to zero rows and was certified -- and cached -- as an absence. A
+    # source for which some status IS an answer says so (run_source answer_on).
+    if not 200 <= status < 300:
+        return Blocker.HTTP_STATUS
+    # A near-empty body with script tags and no text is an SPA shell.
+    #
+    # Thresholds are tuned against the shells observed 2026-08-19 (SAM.gov
+    # entity detail, SBA DSBS): both were <2KB with a root div and bundle
+    # tags. A false positive is not free -- JS_ONLY escalates to a browser,
+    # which spends a Playwright launch -- so we additionally require a
+    # mount-point or bundle signature rather than trusting size alone. A
+    # legitimately small page (a 404 stub, a plain redirect notice) has
+    # neither.
+    if status == 200 and len(body.strip()) < 2000 and body.count("<script") >= 2 \
+       and len(re.sub(r"<[^>]+>", "", body).strip()) < 200 \
+       and _SPA_SHELL.search(body):
+        return Blocker.JS_ONLY
+    return None
+
+
+#: Hosts whose HTML is Cloudflare-walled but which expose an unblocked machine
+#: endpoint. Verified 2026-08-19; both halves matter, so neither is guessed.
+#:
+#: loc.gov: `/item/<id>/` HTML returns 403 while `/item/<id>/?fo=json` returns
+#: 200 with the full catalog record. It is NOT a general bypass -- 
+#: `/collections/...?fo=json` is blocked too -- so this is offered as a hint on
+#: the blocked path, never as an automatic rewrite.
+_JSON_ESCAPE_HATCH = {
+    "www.loc.gov": ("loc.gov item pages are Cloudflare-walled, but the catalog "
+                    "record is served unblocked at the same URL with `?fo=json` "
+                    "(verified on /item/ paths; /collections/ is blocked either way)"),
+    "loc.gov": ("loc.gov item pages are Cloudflare-walled, but the catalog record "
+                "is served unblocked at the same URL with `?fo=json`"),
+}
+
+
+#: Retry-After, when a 429 carries none (or one we cannot read).
+DEFAULT_RETRY_AFTER_S = 60
+#: Ceiling on what a Retry-After may impose. The deadline is written to the
+#: shared store and refuses every process, so one malformed header (a date in
+#: 2099, a count in milliseconds) must not be able to lock a source out
+#: indefinitely. A day is the longest window any policy here models.
+MAX_RETRY_AFTER_S = 86400
+
+
+def retry_after_seconds(value, now: float | None = None) -> int:
+    """Seconds to wait, from a Retry-After header in either RFC 9110 form.
+
+    `120` (delay-seconds) or `Wed, 21 Oct 2015 07:28:00 GMT` (HTTP-date). The
+    date form used to fall through to the 60s default, which is a much shorter
+    wait than the one the source asked for. Absent or unreadable gives
+    DEFAULT_RETRY_AFTER_S; the result is always within 1..MAX_RETRY_AFTER_S.
+    """
+    import time as _time
+    from email.utils import parsedate_to_datetime
+
+    text = str(value or "").strip()
+    seconds: float | None = None
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        seconds = float(text)
+    elif text:
+        try:
+            when = parsedate_to_datetime(text)
+            if when.tzinfo is None:        # RFC 9110: HTTP-dates are GMT
+                from datetime import timezone
+                when = when.replace(tzinfo=timezone.utc)
+            seconds = when.timestamp() - (_time.time() if now is None else now)
+        except (TypeError, ValueError, OverflowError):
+            seconds = None
+    if seconds is None:
+        seconds = DEFAULT_RETRY_AFTER_S
+    return int(min(MAX_RETRY_AFTER_S, max(1, -(-seconds // 1))))
+
+
+@dataclass
+class _CurlResponse:
+    status_code: int
+    content: bytes
+    text: str
+    headers: dict[str, str]
+    url: str = ""
+    history: list[Any] = field(default_factory=list)
+
+
+def _curl_verified_fetch(url: str, hdrs: dict, timeout: float, *, binary: bool = False,
+                         max_bytes: int = MAX_FETCH_BYTES, allow_private: bool = False):
+    """macOS system-trust fallback when httpx hits missing TLS intermediates (AIA).
+
+    TLS certificate verification stays strictly ON (no `-k` / `--insecure`),
+    protocols are restricted to HTTP(S), resolved IPs are pinned via
+    `--resolve`, and redirects are validated hop-by-hop rather than delegating
+    to `curl -L`.
+    """
+    curl_bin = shutil.which("curl")
+    if not curl_bin:
+        return None
+
+    cur_url = url
+    cur_hdrs = dict(hdrs)
+    history: list[Any] = []
+
+    for _hop in range(6):
+        parsed = urlsplit(cur_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        resolve_args: list[str] = []
+        if not allow_private:
+            bad_url, why = is_blocked_private_url(cur_url)
+            if bad_url:
+                raise _SsrfBlockedError(f"Blocked non-public URL ({why})")
+            if host:
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    ips = _resolve_public_ips(host, port)
+                    resolve_args = ["--resolve", f"{host}:{port}:{ips[0]}"]
+
+        cmd = [
+            curl_bin, "-sS", "-i",
+            "--proto", "=https,http",
+            "--proto-redir", "=https,http",
+            "--max-filesize", str(max_bytes),
+            "--max-time", str(max(1, int(timeout))),
+            *resolve_args,
+        ]
+        for k, v in cur_hdrs.items():
+            cmd.extend(["-H", f"{k}: {v}"])
+        cmd.extend(["--", cur_url])
+        try:
+            proc = subprocess.run(cmd, capture_output=True)
+        except OSError:
+            return None
+        if proc.returncode != 0:
+            return None
+        raw_out = proc.stdout
+        sep = raw_out.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep < 0:
+            sep = raw_out.find(b"\n\n")
+            sep_len = 2
+        if sep < 0:
+            return None
+        hdr_block = raw_out[:sep].decode("iso-8859-1", errors="replace").splitlines()
+        body_bytes = raw_out[sep + sep_len:]
+        if len(body_bytes) > max_bytes:
+            raise _ResponseTooLargeError(
+                f"Response size ({len(body_bytes)} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap"
+            )
+        if not hdr_block:
+            return None
+        status_parts = hdr_block[0].split(None, 2)
+        try:
+            status = int(status_parts[1])
+        except (IndexError, ValueError):
+            return None
+        resp_hdrs: dict[str, str] = {}
+        for ln in hdr_block[1:]:
+            if ":" in ln:
+                hk, hv = ln.split(":", 1)
+                resp_hdrs[hk.strip().lower()] = hv.strip()
+
+        if status in (301, 302, 303, 307, 308) and resp_hdrs.get("location"):
+            next_url = urljoin(cur_url, resp_hdrs["location"])
+            if not allow_private:
+                bad_redir, why = is_blocked_private_url(next_url)
+                if bad_redir:
+                    raise _SsrfBlockedError(f"Blocked redirect to non-public target ({why})")
+            if _origin_tuple(next_url) != _origin_tuple(cur_url):
+                cur_hdrs = _strip_headers_ci(cur_hdrs, _SENSITIVE_REDIRECT_HEADERS)
+            history.append(_CurlResponse(status_code=status, content=b"", text="", headers=resp_hdrs, url=cur_url))
+            cur_url = next_url
+            continue
+
+        return _CurlResponse(
+            status_code=status,
+            content=body_bytes,
+            text="" if binary else body_bytes.decode("utf-8", errors="replace"),
+            headers=resp_hdrs,
+            url=cur_url,
+        )
+    return None
+
+
+def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
+          headers: dict | None = None, binary: bool = False,
+          allow_private: bool = False, max_bytes: int = MAX_FETCH_BYTES):
+    """Return (payload, outcome_or_None).
+
+    On a block, payload is None and outcome is an AccessBlocker carrying the
+    named mechanism and whether a browser could plausibly get past it.
+    """
+    priv_allowed = _private_hosts_allowed(allow_private, source=source)
+    if not priv_allowed:
+        bad_url, reason = is_blocked_private_url(url)
+        if bad_url:
+            return None, AccessBlocker(
+                query=query,
+                mechanism=Blocker.FORBIDDEN,
+                url=url,
+                detail=f"Blocked non-public URL ({reason})",
+            )
+
+    default_ua = sec_user_agent() if _is_sec_host(url) else UA
+    hdrs = {"User-Agent": default_ua, "Accept-Language": "en-US,en;q=0.9"}
+    hdrs.update(headers or {})
+    hdrs = {k: v for k, v in hdrs.items() if v is not None}
+    try:
+        if httpx.get is not _ORIG_HTTPX_GET:
+            r = httpx.get(url, headers=hdrs, timeout=timeout, follow_redirects=True)
+        else:
+            r = _stream_request(
+                "GET",
+                url,
+                headers=hdrs,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                allow_private=priv_allowed,
+            )
+    except _SsrfBlockedError as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
+    except _ResponseTooLargeError as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
+    except httpx.ConnectError as e:
+        msg = str(e)
+        r = None
+        if "CERTIFICATE_VERIFY_FAILED" in msg and "unable to get local issuer certificate" in msg:
+            r = _curl_verified_fetch(
+                url, hdrs, timeout, binary=binary, max_bytes=max_bytes, allow_private=priv_allowed,
+            )
+        if r is None:
+            return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
+                                       url=url, detail=msg)
+    except httpx.TimeoutException as e:
+        return None, RateLimited(query=query, source=source, retry_after_s=30,
+                                 detail=f"timeout: {e}")
+    except httpx.HTTPError as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
+                                   url=url, detail=str(e))
+
+    if not _private_hosts_allowed(allow_private, source=source):
+        redir_blk = _check_redirect_ssrf(r, url, query)
+        if redir_blk is not None:
+            return None, redir_blk
+
+    raw_headers = dict(getattr(r, "headers", None) or {})
+    r_headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    cl_hdr = r_headers.get("content-length")
+    if cl_hdr and str(cl_hdr).strip().isdigit() and int(cl_hdr) > max_bytes:
+        return None, AccessBlocker(
+            query=query,
+            mechanism=Blocker.SERVER_ERROR,
+            url=url,
+            detail=f"Response Content-Length ({cl_hdr} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap",
+        )
+    raw_bytes = getattr(r, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > max_bytes:
+        return None, AccessBlocker(
+            query=query,
+            mechanism=Blocker.SERVER_ERROR,
+            url=url,
+            detail=f"Response size ({len(raw_bytes)} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap",
+        )
+
+    if r.status_code == 429:
+        # The caller's limiter.note_outcome() writes this to the shared store,
+        # so the next process's reservation is refused instead of repeating
+        # the request. The detail must keep starting "HTTP 429": that is how
+        # note_outcome tells a 429 from the timeout above.
+        return None, RateLimited(query=query, source=source,
+                                 retry_after_s=retry_after_seconds(r_headers.get("retry-after")),
+                                 detail="HTTP 429")
+
+    text = ""
+    if not binary:
+        raw_text = getattr(r, "text", None)
+        if raw_text is not None:
+            text = raw_text
+        elif isinstance(raw_bytes, (bytes, bytearray)):
+            text = bytes(raw_bytes).decode("utf-8", errors="replace")
+        elif callable(getattr(r, "json", None)):
+            import json as _json
+            text = _json.dumps(r.json())
+    # Headers are part of the evidence. The AWS WAF challenge announces itself
+    # ONLY in `x-amzn-waf-action` -- the body it serves is empty and anonymous --
+    # so discarding headers here is what let a soft block read as a document.
+    mech = detect_blocker(r.status_code, text if not binary else "", raw_headers)
+    if mech:
+        # Name a known machine-readable route rather than letting a worker
+        # rediscover it. One found the loc.gov JSON endpoint by hand after the
+        # HTML 403'd, which is a good instinct and a wasted pass.
+        from urllib.parse import urlsplit as _us
+        hint = _JSON_ESCAPE_HATCH.get((_us(url).hostname or "").lower(), "")
+        detail = f"HTTP {r.status_code}"
+        if mech is Blocker.AWS_WAF:
+            # The worker who hit this had the right instinct and still spent
+            # several calls getting to it. Say the next move.
+            detail += (" -- soft block: challenge response carried no document. "
+                       "The session may be gated site-wide, not just this URL. "
+                       "RETRY WITH --browser.")
+        if hint and "fo=json" not in url:
+            detail += f". TRY: {hint}"
+        return None, AccessBlocker(query=query, mechanism=mech, url=url,
+                                   detail=detail)
+    return (getattr(r, "content", b"") if binary else text), None
+
+
+def post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    source: str,
+    query: str = "",
+    headers: dict[str, str] | None = None,
+    timeout: float = 45.0,
+    allow_private: bool = False,
+    max_bytes: int = MAX_FETCH_BYTES,
+) -> tuple[str | None, AccessBlocker | RateLimited | None]:
+    """POST JSON with `core/http.py`-compatible blocker & 429 semantics."""
+    priv_allowed = _private_hosts_allowed(allow_private, source=source)
+    if not priv_allowed:
+        bad_url, reason = is_blocked_private_url(url)
+        if bad_url:
+            return None, AccessBlocker(
+                query=query,
+                mechanism=Blocker.FORBIDDEN,
+                url=url,
+                detail=f"Blocked non-public URL ({reason})",
+            )
+    post_hdrs: dict[str, str] = {
+        "User-Agent": sec_user_agent() if _is_sec_host(url) else UA,
+    }
+    post_hdrs.update(headers or {})
+    try:
+        if httpx.post is not _ORIG_HTTPX_POST:
+            r = httpx.post(
+                url,
+                json=payload,
+                headers=post_hdrs,
+                timeout=timeout,
+                follow_redirects=True,
+            )
+        else:
+            r = _stream_request(
+                "POST",
+                url,
+                headers=post_hdrs,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                allow_private=priv_allowed,
+                json_body=payload,
+            )
+    except _SsrfBlockedError as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
+    except _ResponseTooLargeError as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
+    except httpx.TimeoutException as e:
+        return None, RateLimited(
+            query=query,
+            source=source,
+            retry_after_s=30,
+            detail=f"timeout: {e}",
+        )
+    except httpx.HTTPError as e:
+        return None, AccessBlocker(
+            query=query,
+            mechanism=Blocker.SERVER_ERROR,
+            url=url,
+            detail=str(e),
+        )
+
+    if not _private_hosts_allowed(allow_private, source=source):
+        redir_blk = _check_redirect_ssrf(r, url, query)
+        if redir_blk is not None:
+            return None, redir_blk
+
+    raw_bytes = getattr(r, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > max_bytes:
+        return None, AccessBlocker(
+            query=query,
+            mechanism=Blocker.SERVER_ERROR,
+            url=url,
+            detail=f"Response size ({len(raw_bytes)} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap",
+        )
+
+    raw_headers = dict(getattr(r, "headers", None) or {})
+    r_headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    if r.status_code == 429:
+        return None, RateLimited(
+            query=query,
+            source=source,
+            retry_after_s=retry_after_seconds(r_headers.get("retry-after")),
+            detail="HTTP 429",
+        )
+
+    raw_text = getattr(r, "text", None)
+    if raw_text is None:
+        if isinstance(raw_bytes, (bytes, bytearray)):
+            raw_text = bytes(raw_bytes).decode("utf-8", errors="replace")
+        elif callable(getattr(r, "json", None)):
+            import json as _json
+            raw_text = _json.dumps(r.json())
+        else:
+            raw_text = ""
+
+    mech = detect_blocker(r.status_code, raw_text, raw_headers)
+    if mech:
+        return None, AccessBlocker(
+            query=query,
+            mechanism=mech,
+            url=url,
+            detail=f"HTTP {r.status_code}",
+        )
+    return raw_text, None

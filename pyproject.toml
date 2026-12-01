@@ -1,0 +1,81 @@
+[project]
+name = "proviso"
+version = "0.1.0a1"
+description = "Federated primary-record search and verbatim extraction for researchers and AI agents: typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, and AwaitingHuman outcomes across 27+ public, legal, regulatory, corporate, and scholarly sources."
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Mark Ramm"}]
+readme = "README.md"
+keywords = [
+  "mcp",
+  "public-records",
+  "research",
+  "due-diligence",
+  "compliance",
+  "policy-research",
+  "osint",
+  "legal-research",
+  "edgar",
+  "usaspending",
+  "courtlistener",
+  "verified-absence",
+  "provenance",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Legal Industry",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+  "Typing :: Typed",
+]
+dependencies = ["httpx>=0.27", "beautifulsoup4>=4.12"]
+
+[project.urls]
+Homepage = "https://github.com/pyrite-wiki/proviso"
+Repository = "https://github.com/pyrite-wiki/proviso"
+Issues = "https://github.com/pyrite-wiki/proviso/issues"
+Security = "https://github.com/pyrite-wiki/proviso/security/advisories/new"
+Changelog = "https://github.com/pyrite-wiki/proviso/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+# PDF text extraction and OCR shell out to system binaries, not Python
+# packages: `brew install poppler tesseract` / `apt-get install poppler-utils tesseract-ocr`.
+test = ["pytest>=8.0"]
+dev = ["pytest>=8.0"]
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+proviso = "proviso.cli:cli"
+proviso-mcp = "proviso.mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["proviso*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+proviso = [
+  "py.typed",
+  "plugins/*.json",
+  "plugins/**/*.json",
+  "plugins/**/*.md",
+  "_skills/**/*.md",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

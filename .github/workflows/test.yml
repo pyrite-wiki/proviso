@@ -1,0 +1,38 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e '.[test]'
+      # The suite is offline by design (every network path is stubbed) AND
+      # binary-free: no poppler/tesseract installed here on purpose. Tests must
+      # assert the INVARIANT rather than one environment's blocker wording --
+      # pinning "no text layer" passed locally and failed here, where the
+      # correct-but-different "pdftotext not found" blocker fires instead.
+      # Depending on the live internet or on host binaries would turn upstream
+      # outages and runner images into red builds.
+      - run: python -m pytest
+      - run: python -m proviso.cli plugin check
+      - run: python -m proviso.cli plugin check --all-optional
+      - run: |
+          pip install --quiet ruff
+          ruff check --select E9,F63,F7,F82 proviso tests
+      - run: |
+          pip wheel --no-deps --no-build-isolation -w dist .
+          pip install --force-reinstall --no-deps dist/*.whl
+          python -m proviso.cli --version
+          python -m proviso.cli --json doctor > /dev/null
