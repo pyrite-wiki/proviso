@@ -18,7 +18,6 @@ HTTP is stubbed in every one of them; nothing here reaches a network.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -28,6 +27,7 @@ import time
 
 import pytest
 
+from _env import clean_subprocess_env
 import proviso
 import proviso.core.limits as limits_mod
 from proviso import cli
@@ -59,8 +59,13 @@ def _spawn(script: str, db: pathlib.Path, *args: str, **env) -> subprocess.Popen
     is pointed at the temporary store through PROVISO_DB as well as by
     argument, so nothing it does can land in a real ledger.
     """
-    child_env = {**os.environ, "PYTHONPATH": REPO, "PROVISO_DB": str(db),
-                 "PROVISO_LIMITS_FILE": str(db.parent / "no-limits.conf"), **env}
+    defaults = {
+        "PYTHONPATH": REPO,
+        "PROVISO_DB": str(db),
+        "PROVISO_LIMITS_FILE": str(db.parent / "no-limits.conf"),
+    }
+    defaults.update(env)
+    child_env = clean_subprocess_env(db.parent, **defaults)
     return subprocess.Popen([sys.executable, "-c", textwrap.dedent(script), str(db), *args],
                             env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True)
@@ -207,16 +212,22 @@ def test_a_blocked_reservation_leaves_no_row_in_the_ledger():
 # --------------------------------------------------------------------------
 
 _CHILD_WAITER = """
-    import json, sys, time
+    import json, pathlib, sys, time
     from proviso.core.limits import Limiter
     from proviso.core.store import Store
 
     L = Limiter(Store(sys.argv[1]))
     L.wait_max_s = 60
-    time.sleep(max(0.0, float(sys.argv[2]) - time.time()))   # start together
+    start_file = pathlib.Path(sys.argv[2])
+    print("READY", flush=True)
+    deadline = time.monotonic() + 30.0
+    while not start_file.exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"start file {start_file} did not appear within 30s")
+        time.sleep(0.01)
     t0 = time.time()
     allowed, retry, why = L.reserve("docs")
-    print(json.dumps({"allowed": allowed, "why": why, "waited": time.time() - t0}))
+    print(json.dumps({"allowed": allowed, "why": why, "waited": time.time() - t0}), flush=True)
 """
 
 
@@ -230,10 +241,24 @@ def test_waiters_in_separate_processes_all_get_a_slot_and_never_exceed_the_windo
     db = _db()
     Store(db)
     n, per, window = 8, 3, 2.0
-    start = time.time() + 1.5
-    procs = [_spawn(_CHILD_WAITER, db, str(start), PROVISO_LIMITS=f"docs = {per}/2s")
+    start_file = db.parent / "start"
+    procs = [_spawn(_CHILD_WAITER, db, str(start_file), PROVISO_LIMITS=f"docs = {per}/2s")
              for _ in range(n)]
-    results = [_finish(p) for p in procs]
+    try:
+        for p in procs:
+            assert p.stdout is not None
+            line = p.stdout.readline().strip()
+            if line != "READY":
+                _, err = p.communicate(timeout=10)
+                raise AssertionError(f"child exited before READY (got {line!r}):\n{err}")
+        start_file.touch()
+        results = [_finish(p) for p in procs]
+    except BaseException:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        raise
 
     assert all(r["allowed"] for r in results), (
         f"a waiter was starved: {[r['why'] for r in results if not r['allowed']]}")

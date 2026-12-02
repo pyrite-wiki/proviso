@@ -84,10 +84,13 @@ def test_keyboard_interrupt_is_not_an_outcome(monkeypatch):
     assert 130 not in OUTCOME_CODES
 
 
-def test_bad_flag_is_a_usage_error_not_an_absence():
+def test_bad_flag_is_a_usage_error_not_an_absence(tmp_path):
     """argparse exits 2 on its own; assert that 2 is not a finding."""
+    from _env import clean_subprocess_env
+
     r = subprocess.run(
         [sys.executable, "-m", "proviso.cli", "--definitely-not-a-flag"],
+        env=clean_subprocess_env(tmp_path),
         capture_output=True, text=True,
     )
     assert r.returncode not in OUTCOME_CODES, (
