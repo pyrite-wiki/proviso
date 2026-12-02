@@ -604,11 +604,14 @@ class Store:
         worth sleeping through needs that, and parsing it back out of the
         reason string is how `--wait` came to key on the words "min interval".
         """
-        now = time.time()
         try:
             self.conn.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as e:
             return False, 1.0, f"{source}: ledger busy ({e})", "busy"
+        # Take the timestamp only once the write lock is held: BEGIN IMMEDIATE can
+        # wait up to busy_timeout (30s) under contention, and a claim stamped before
+        # that wait would expire early and let a window be overrun (#71).
+        now = time.time()
         try:
             # An upstream 429 another process received. Read inside the same
             # transaction as the claim, so a block written a moment ago cannot
