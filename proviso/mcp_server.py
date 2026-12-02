@@ -12,7 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 import os
@@ -33,6 +33,7 @@ from .core import gates as _gates
 from .core import http as _http
 from .core import investigate as _investigate
 from .core import pdf as _pdf
+from .core.preflight import validate_source_options
 from .core.limits import Limiter, POLICIES
 from .core.registry import (
     all_specs,
@@ -225,7 +226,13 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_extract",
-            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, safety quarantines, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman, Held) with isError=false.",
+            "description": (
+                "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, "
+                "identifiers, tables, or readable text. Defaults to max_chars=12000 to protect the context window "
+                "(pass max_chars=0 for unlimited; CLI --json is unlimited by default). On walls, rate limits, safety "
+                "quarantines, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman, "
+                "Held) with isError=false."
+            ),
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -236,7 +243,15 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "ids": {"type": "boolean", "default": False},
                     "tables": {"type": "boolean", "default": False},
                     "text": {"type": "boolean", "default": False},
-                    "max_chars": {"type": "integer", "default": _extract.DEFAULT_EXTRACT_MAX_CHARS, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
+                    "max_chars": {
+                        "type": "integer",
+                        "default": _extract.DEFAULT_EXTRACT_MAX_CHARS,
+                        "description": (
+                            "Max text characters to return (default: 12000 to protect the context window; "
+                            "pass 0 for unlimited; CLI --json is unlimited by default). "
+                            "Truncation sets truncated=true and total_chars."
+                        ),
+                    },
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
                     "safety_policy": {
@@ -583,7 +598,33 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
                         detail=path_err,
                     ).to_dict()
                 )
-    if not source or (not query and not extra):
+    if not source:
+        return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
+
+    lookup_name = "web" if source == "searxng" else source
+    spec = get_spec(source) or get_spec(lookup_name)
+    if spec is not None:
+        if extra:
+            allowed = (
+                spec.allowed_option_keys()
+                if hasattr(spec, "allowed_option_keys")
+                else set(spec.resolved_options())
+            )
+            bad_opt = _investigate._unknown_opts_error(source, query, extra, allowed)
+            if bad_opt is not None:
+                return _text_result(bad_opt.to_dict())
+            canonical_opts, coerce_err = _investigate._coerce_spec_options(
+                spec, query, extra, label=source
+            )
+            if coerce_err is not None:
+                return _text_result(coerce_err.to_dict())
+        else:
+            canonical_opts = {}
+        preflight_err = validate_source_options(source, query, canonical_opts)
+        if preflight_err is not None:
+            return _text_result(preflight_err.to_dict())
+
+    if not query and not extra:
         return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
     limit = max(1, int(args.get("limit") or 10))
     use_cache = bool(args.get("use_cache", True))
@@ -598,7 +639,16 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
         allow_goggle_files=False,
     )
     if isinstance(out, Hit):
-        out.results = out.results[:limit]
+        fetched = len(out.results)
+        trimmed = fetched > limit
+        if trimmed:
+            out = replace(out, results=list(out.results[:limit]))
+        payload = out.to_dict()
+        if trimmed:
+            payload["trimmed"] = {"shown": len(out.results), "fetched": fetched}
+            if payload.get("total_matches") is None:
+                payload["corpus_total_reported"] = False
+        return _text_result(payload)
     return _text_result(out.to_dict())
 
 

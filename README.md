@@ -58,7 +58,7 @@ Verify your environment and run your first keyless queries:
 
 ```bash
 proviso doctor
-proviso --wait web "detention contract"
+proviso web "detention contract"
 proviso usaspending "GEO Group" --agency ICE --count
 # CourtListener requires a free account token (COURTLISTENER_TOKEN or ~/.config/courtlistener/token):
 proviso courtlistener '"CoreCivic"' --type r

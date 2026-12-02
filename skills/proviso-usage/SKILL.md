@@ -58,7 +58,7 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 ### 2. High-Signal Search Patterns
 
 ```bash
-$CS --wait web "detention contract"                           # keyless Mwmbl default (or Brave/Serper/Tavily/SearXNG)
+$CS web "detention contract"                                  # keyless Mwmbl default (or Brave/Serper/Tavily/SearXNG)
 $CS web "detention audit" --provider brave --freshness pw
 $CS investigate "CoreCivic" --domain corecivic.com            # multi-source sweep + CIK/EIN/UEI/domain pivots
 $CS investigate "CoreCivic" --include-cold-bulk               # include cold bulk indexes in this sweep
@@ -91,8 +91,8 @@ See [references/sources.md](references/sources.md) for per-source syntax, traps,
 
 ### 3. Rate Limits & Global Flags
 
-- `--json`, `--wait`, and `--wait-max SECONDS` work before or after the subcommand.
-- Use `--wait` for sequential CLI calls (absorbs 0.5–2s politeness spacing); use `--wait-max N` when multiple agents share one budget (`~/.proviso/store.db`).
+- `--json`, `--no-wait`, `--wait`, and `--wait-max SECONDS` work before or after the subcommand.
+- Per-source politeness spacing (0.5–2s min-interval) is absorbed automatically by the CLI (pass `--no-wait` to return `RateLimited` immediately instead); use `--wait-max N` for multi-agent contention on a shared budget (`~/.proviso/store.db`).
 - Over MCP (`proviso_search`, `proviso_investigate`, `proviso_extract`), politeness spacing (`wait_max_s=5.0`) is enabled automatically. On `RateLimited`, inspect `$CS limits` rather than polling in a tight loop.
 
 ### 4. MCP Tools Quick Map
