@@ -443,6 +443,8 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                     }
                     if rmeta.get("record_id"):
                         item["record_id"] = rmeta["record_id"]
+                    if rmeta.get("match_quality"):
+                        item["match_quality"] = rmeta["match_quality"]
                     if rmeta.get("entity_caveat"):
                         item["entity_caveat"] = rmeta["entity_caveat"]
                     top_rows.append(item)
@@ -471,17 +473,27 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                         entry[key_field] = out_d[key_field]
             compact_outcomes[src] = entry
     summary_outcome, outcome_counts = _investigate.ensure_investigation_outcome(report)
-    return {
+    compact: dict[str, Any] = {
         "outcome": summary_outcome,
         "query": report.get("query"),
         "outcome_counts": outcome_counts,
+    }
+    if report.get("only_weak_matches"):
+        compact["only_weak_matches"] = True
+        if report.get("outcome_note"):
+            compact["outcome_note"] = report["outcome_note"]
+    if report.get("hits_by_quality") is not None:
+        compact["hits_by_quality"] = report["hits_by_quality"]
+    compact.update({
         "domain": report.get("domain"),
         "sources_queried": report.get("sources_queried"),
         "skipped_cold_bulk": report.get("skipped_cold_bulk") or [],
+        "not_queried": report.get("not_queried") or [],
         "pivots": report.get("pivots"),
         "summary": report.get("summary"),
         "results_by_source": compact_outcomes,
-    }
+    })
+    return compact
 
 
 def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:

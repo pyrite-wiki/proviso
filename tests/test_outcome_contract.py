@@ -195,7 +195,7 @@ def _mk_hit(source: str, query: str) -> Hit:
         results=[
             Result(
                 url=f"https://{source}.example.gov/1",
-                title=f"{source} record",
+                title=f"{query} — {source} record",
                 snippet="clean match with no pivot ids",
                 source=source,
             )
