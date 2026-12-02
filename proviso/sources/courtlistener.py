@@ -69,9 +69,34 @@ def _token() -> str | None:
         return None
 
 
+def token_configured() -> bool:
+    """Return True when a CourtListener API token is available via env or token file."""
+    return _token() is not None
+
+
 def _headers():
     tok = _token()
     return {"Authorization": f"Token {tok}"} if tok else {}
+
+
+_TOKEN_REQUIRED_DETAIL = (
+    "CourtListener's API now requires a free account token. Create one at "
+    "https://www.courtlistener.com/sign-in/ (then Profile → Developer Tools → API token), "
+    "and set `COURTLISTENER_TOKEN` or save it to ~/.config/courtlistener/token "
+    "(or `$COURTLISTENER_TOKEN_FILE`). Nothing was searched. THIS IS NOT AN ABSENCE."
+)
+
+
+def _annotate_auth_blocker(outcome, *, has_token: bool):
+    """Explain how to configure a CourtListener token when the API returns an auth wall."""
+    if not isinstance(outcome, AccessBlocker) or outcome.mechanism is not Blocker.AUTH_WALL:
+        return outcome
+    if not has_token:
+        return replace(outcome, detail=_TOKEN_REQUIRED_DETAIL)
+    detail = (outcome.detail or "HTTP 401").strip()
+    if "a token is configured" not in detail:
+        detail = f"{detail} (a token is configured; check it is valid)"
+    return replace(outcome, detail=detail)
 
 
 def _extract_cursor(next_url: str) -> str:
@@ -254,6 +279,7 @@ def search(query: str, kind: str = "r", court: str | None = None,
         # afterwards so slices never poison the page cache and walking a page
         # with --limit < page size reuses the cached page instead of burning
         # CourtListener's 5/min API quota.
+        hdrs = _headers()
         outcome = run_source(
             eff_query, source=SOURCE, url=url,
             searched=f"courtlistener search (type={kind})",
@@ -267,7 +293,7 @@ def search(query: str, kind: str = "r", court: str | None = None,
             caveats=([] if is_exact else
                      ["UNQUOTED query: CourtListener tokenises, so this searched for the WORDS, "
                       "not the phrase. Re-run with `--exact` (or quoted) before relying on this negative."]),
-            cache_params={"kind": kind, "court": court, "cursor": eff_cursor}, headers=_headers(),
+            cache_params={"kind": kind, "court": court, "cursor": eff_cursor}, headers=hdrs,
         )
         if not isinstance(outcome, Hit):
             if isinstance(outcome, VerifiedAbsence) and offset > 0:
@@ -285,7 +311,7 @@ def search(query: str, kind: str = "r", court: str | None = None,
                         "Re-run with offset=0 to inspect this page. THIS IS NOT AN ABSENCE."
                     ),
                 )
-            return outcome
+            return _annotate_auth_blocker(outcome, has_token=bool(hdrs))
 
         all_rows = outcome.results
         returned_this_page = len(all_rows)
@@ -625,12 +651,13 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
         t0 = time.time()
         quoted_docket = f'"{docket_num}"'
         search_url = f"{API}/search/?q={quote(quoted_docket)}&type=r&court={quote(court_id)}"
-        body, blocked = fetch(search_url, source=SOURCE, query=query, headers=_headers())
+        hdrs = _headers()
+        body, blocked = fetch(search_url, source=SOURCE, query=query, headers=hdrs)
         limiter.note_outcome(SOURCE, blocked)
         if blocked:
             blocked.coverage = Coverage(queried=[SOURCE], errored={SOURCE: "blocked"},
                                         elapsed_ms=int((time.time() - t0) * 1000))
-            return blocked
+            return _annotate_auth_blocker(blocked, has_token=bool(hdrs))
 
         try:
             data = json.loads(body)

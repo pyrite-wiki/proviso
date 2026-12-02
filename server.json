@@ -39,7 +39,7 @@
         },
         {
           "name": "COURTLISTENER_TOKEN",
-          "description": "Optional CourtListener API token for higher RECAP rate limits.",
+          "description": "Required for the courtlistener source (free CourtListener account token)",
           "isRequired": false,
           "isSecret": true
         }
