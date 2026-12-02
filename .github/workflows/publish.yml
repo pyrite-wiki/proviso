@@ -60,7 +60,7 @@ jobs:
       - name: Smoke-test installed wheel entrypoints outside repo
         run: |
           python -m venv /tmp/wheel-venv
-          /tmp/wheel-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/wheel-venv/bin/pip install dist/*.whl  # with its real dependencies, as users install it
           (cd /tmp && /tmp/wheel-venv/bin/proviso mcp --list-tools > /dev/null)
           (cd /tmp && /tmp/wheel-venv/bin/proviso skill install --dir /tmp/wheel-skills)
           test -f /tmp/wheel-skills/SKILL.md
