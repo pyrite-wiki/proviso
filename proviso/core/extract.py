@@ -803,6 +803,8 @@ def extract_target(
             render_backend = _browser.current_backend(headless=True)
             raw, out = _call_browser_fetch(target, allow_ungated_js=cdp_active)
         else:
+            if _http._is_sec_host(target) and not _http.sec_contact_configured():
+                return {"outcome": _http.sec_unconfigured_blocker(target, target)}
             bucket, refused = _reserve(target)
             if refused is not None:
                 return {"outcome": refused}

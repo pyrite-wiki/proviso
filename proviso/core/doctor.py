@@ -271,12 +271,14 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     from . import http as http_mod
     email_src = http_mod.contact_email_info()[1]
     sec_ua_override = _env_set("PROVISO_SEC_UA")
-    placeholder_ua = http_mod.using_placeholder_sec_ua()
-    if placeholder_ua:
+    sec_configured = http_mod.sec_contact_configured()
+    sec_contact_status = "configured" if sec_configured else "unset"
+    if not sec_configured:
         notes.append(
-            "Set your contact email once with `proviso config set contact-email <email>` "
-            "(or set PROVISO_CONTACT_EMAIL / PROVISO_SEC_UA) before heavy SEC EDGAR, "
-            "Crossref, or OpenAlex runs (currently using bob@example.com)."
+            "SEC EDGAR is disabled until a real contact email is set: run "
+            "`proviso config set contact-email you@example.org` or export "
+            "PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA). Crossref and OpenAlex "
+            "use the anonymous pool until set."
         )
 
     status = (
@@ -301,8 +303,9 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         },
         "web": web_info,
         "source_keys": source_keys,
+        "sec_contact": sec_contact_status,
         "contact_email": {
-            "configured": not placeholder_ua,
+            "configured": sec_configured,
             "source": email_src,
             "sec_ua_override": sec_ua_override,
         },
@@ -358,6 +361,11 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     )
     lines.append(
         "keys set: " + (", ".join(set_keys) if set_keys else "(none — keyless sources ready)")
+    )
+    sec_contact_val = report.get("sec_contact")
+    lines.append(
+        "sec_contact: "
+        + ("configured" if sec_contact_val == "configured" else "unset (sec disabled until set)")
     )
     st = report["storage"]
     lines.append(

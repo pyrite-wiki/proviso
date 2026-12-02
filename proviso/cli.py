@@ -1048,11 +1048,12 @@ def main(argv=None) -> int:
     if a.cmd == "config":
         # Before `Store()` below: config management must never create or open store.db.
         from .core import config as _cfg
-        from .core.http import contact_email_info, using_placeholder_sec_ua
+        from .core.http import contact_email_info, sec_contact_configured
         if a.config_cmd == "show":
             p_cfg = _cfg.config_path()
             vals = _cfg.load_config()
             email, src = contact_email_info()
+            sec_ok = sec_contact_configured()
             rep = {
                 "path": str(p_cfg),
                 "exists": p_cfg.is_file(),
@@ -1060,14 +1061,15 @@ def main(argv=None) -> int:
                 "effective": {
                     "contact_email": email,
                     "contact_email_source": src,
-                    "placeholder_sec_ua": using_placeholder_sec_ua(),
+                    "sec_contact_configured": sec_ok,
                 },
             }
             if a.json:
                 print(json.dumps(rep, indent=2))
             else:
                 print(f"config:   {rep['path']} ({'exists' if rep['exists'] else 'not created'})")
-                print(f"contact:  {email} (source={src}, placeholder={rep['effective']['placeholder_sec_ua']})")
+                shown_email = email or "(unset)"
+                print(f"contact:  {shown_email} (source={src}, sec_configured={sec_ok})")
                 if vals:
                     for k, v in sorted(vals.items()):
                         print(f"  {k} = {v}")

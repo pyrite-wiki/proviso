@@ -58,7 +58,7 @@ Concise usage, epistemic limits, and real-world traps for all **30 built-in sour
 
 ### `sec` (SEC EDGAR EFTS & submissions; `counts: true` when quoted)
 - **Flags:** `sec '"Exact Phrase"' --forms 10-K,10-Q,8-K --entity <cik_or_name> --from YYYY-MM-DD --to YYYY-MM-DD`, `sec --company <name_or_ticker> --forms 8-K`, `sec --cik <cik>`.
-- **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). Direct `sec.gov` fetches require `PROVISO_CONTACT_EMAIL` / `PROVISO_SEC_UA` (default `bob@example.com` works out of the box, set your own real contact email for heavy usage). Excludes private companies and pre-2001 paper filings.
+- **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). All SEC queries and direct `sec.gov` fetches require a real contact email (`proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or `PROVISO_SEC_UA`) — there is no default, and unconfigured calls return `AccessBlocker` (`usage-error`, exit `2`) without making a request. Excludes private companies and pre-2001 paper filings.
 
 ### `gleif` (GLEIF Global LEI Index & Level 2 Hierarchy; `counts: true`)
 - **Flags:** `gleif CoreCivic --country US --exact --page 1`, `gleif --lei 5493001KJTIIGC8Y1R12`, `gleif --children 5493001KJTIIGC8Y1R12 --ultimate-children`, `--bic <BIC>`, `--isin <ISIN>`.
@@ -142,11 +142,11 @@ Concise usage, epistemic limits, and real-world traps for all **30 built-in sour
 
 ### `crossref` (Crossref Scholarly Metadata; `counts: false`)
 - **Flags:** `crossref <doi_or_query> --rows N --limit N`.
-- **Traps & rules:** Direct DOI lookup is exact; title/keyword searches match loosely across 150M+ works (`counts: false` — ignore total result counts). Uses `PROVISO_CONTACT_EMAIL` for the polite pool.
+- **Traps & rules:** Direct DOI lookup is exact; title/keyword searches match loosely across 150M+ works (`counts: false` — ignore total result counts). Uses `PROVISO_CONTACT_EMAIL` for the polite pool (otherwise uses the anonymous pool).
 
 ### `openalex` (OpenAlex Works, Grants & Retractions; `counts: true`)
 - **Flags:** `openalex <query> --author <name_or_orcid> --doi <doi> --funder <id_or_name> --institution <id_or_name> --year 2024 --retracted-only --limit`.
-- **Traps & rules:** Set `PROVISO_CONTACT_EMAIL` for polite-pool priority. Use `--retracted-only` to check Retraction Watch flags on a corpus or researcher.
+- **Traps & rules:** Set `PROVISO_CONTACT_EMAIL` for polite-pool priority (otherwise uses the anonymous pool). Use `--retracted-only` to check Retraction Watch flags on a corpus or researcher.
 
 ### `wayback` (Internet Archive Wayback CDX; `counts: false`)
 - **Flags:** `wayback <url_or_prefix> --match-type exact|prefix|host|domain --from YYYYMMDD --to YYYYMMDD --status-code 200 --collapse-digest --limit`.

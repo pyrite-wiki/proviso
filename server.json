@@ -27,7 +27,7 @@
       "environmentVariables": [
         {
           "name": "PROVISO_CONTACT_EMAIL",
-          "description": "Polite contact email sent in User-Agent / mailto parameters to SEC EDGAR, Crossref, and OpenAlex.",
+          "description": "Required for SEC EDGAR; optional polite-pool contact for Crossref/OpenAlex.",
           "isRequired": false,
           "isSecret": false
         },

@@ -169,6 +169,16 @@ def _isolated_state(tmp_path, monkeypatch, request):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _default_test_contact_email(_isolated_state, monkeypatch):
+    """Provide a non-placeholder contact email so existing SEC tests exercise normal paths.
+
+    Depends on `_isolated_state` so it always runs after host env clearing.
+    Tests asserting unconfigured behavior explicitly `monkeypatch.delenv("PROVISO_CONTACT_EMAIL")`.
+    """
+    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "proviso-tests@example.org")
+
+
 @pytest.fixture
 def kit(tmp_path):
     """Shared `(store, limiter)` pair backed by an auto-closed temp SQLite DB."""
