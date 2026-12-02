@@ -61,7 +61,7 @@ def test_cli_help_and_hoisted_flags_on_every_subcommand(monkeypatch, tmp_path):
         a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)
     )
     all_cmds = sorted(subparsers_action.choices)
-    assert len(all_cmds) >= 26 + len(_ADMIN_CMDS)
+    assert len(all_cmds) >= 27 + len(_ADMIN_CMDS)
     for cmd in all_cmds:
         with pytest.raises(SystemExit) as exc:
             parser.parse_args([cmd, "--help"])
@@ -123,7 +123,7 @@ def test_fedreg_accepts_prorule_and_presdocu_via_cli_and_investigate(monkeypatch
 def test_conformance_all_sources_preserves_multimode_probes():
     reports = conformance.check_all_sources(include_optional=True)
     by_name = {r["name"]: r for r in reports}
-    assert len(reports) == 32
+    assert len(reports) == 33
     assert all(r["passed"] for r in reports), [r["name"] for r in reports if not r["passed"]]
     assert by_name["usaspending"]["entry_points"] == [
         "usaspending.search",

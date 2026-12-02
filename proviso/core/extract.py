@@ -477,7 +477,20 @@ IDENTIFIERS = {
     "naics_psc":      r"\bNAICS\s*:?\s*\d{6}\b|\bPSC\s*:?\s*[A-Z]\d{3}\b",
     "cve":            r"\bCVE-\d{4}-\d{4,7}\b",
     "orcid":          r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b",
+    # ISO 17442 20-char Legal Entity Identifier (checksum-filtered inside `identifiers()`).
+    "lei":            r"\b(?=[0-9A-Z]{18}\d{2}\b)(?=[0-9A-Z]*[A-Z])[0-9A-Z]{18}\d{2}\b",
 }
+
+_LEI_CANDIDATE_RE = re.compile(r"\b[0-9A-Z]{18}[0-9]{2}\b")
+
+
+def is_valid_lei(token: str) -> bool:
+    """Validate a 20-char ISO 17442 LEI structure and ISO 7064 Mod 97-10 check digits."""
+    s = (token or "").strip().upper()
+    if not _LEI_CANDIDATE_RE.fullmatch(s):
+        return False
+    numeric = "".join(str(ord(c) - 55) if c.isalpha() else c for c in s)
+    return int(numeric) % 97 == 1
 
 
 def identifiers(html_or_text: str, kinds: list[str] | None = None,
@@ -490,6 +503,8 @@ def identifiers(html_or_text: str, kinds: list[str] | None = None,
         if not rx:
             continue
         hits = sorted(set(re.findall(rx, text)))
+        if kind == "lei":
+            hits = [h for h in hits if is_valid_lei(h)]
         if hits:
             found[kind] = hits[:60]
     return found

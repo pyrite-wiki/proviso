@@ -168,6 +168,50 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
             "reportDate": ["2026-06-30"], "primaryDocument": ["probe.htm"],
         }},
     }),
+    "gleif.search": json.dumps({
+        "meta": {"pagination": {"total": 1, "perPage": 25, "currentPage": 1}},
+        "data": [{
+            "id": "549300PROBESUB000139",
+            "attributes": {
+                "lei": "549300PROBESUB000139",
+                "entity": {
+                    "legalName": {"name": "Probe Corp"},
+                    "jurisdiction": "US-DE",
+                    "category": "GENERAL",
+                    "status": "ACTIVE",
+                    "registeredAs": "5550123",
+                    "registeredAt": {"id": "RA000602"},
+                    "legalAddress": {"addressLines": ["100 Probe Way"], "city": "Nashville", "region": "US-TN", "country": "US", "postalCode": "37215"},
+                    "headquartersAddress": {"addressLines": ["100 Probe Way"], "city": "Nashville", "region": "US-TN", "country": "US", "postalCode": "37215"},
+                },
+                "registration": {"status": "ISSUED"},
+                "bic": ["PROBEUS1"],
+            },
+        }],
+    }),
+    "gleif.hierarchy": json.dumps({
+        "data": {
+            "id": "549300PROBESUB000139",
+            "attributes": {
+                "lei": "549300PROBESUB000139",
+                "entity": {
+                    "legalName": {"name": "Probe Subsidiary Corp"},
+                    "jurisdiction": "US-DE",
+                    "category": "GENERAL",
+                    "status": "ACTIVE",
+                    "registeredAs": "5550123",
+                    "registeredAt": {"id": "RA000602"},
+                    "legalAddress": {"city": "Nashville", "country": "US"},
+                },
+                "registration": {"status": "ISSUED"},
+                "bic": [],
+            },
+            "relationships": {
+                "direct-parent": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/549300PROBESUB000139/direct-parent"}},
+                "ultimate-parent": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/549300PROBESUB000139/ultimate-parent"}},
+            },
+        }
+    }),
     "wayback.search": json.dumps([
         ["timestamp", "original", "mimetype", "statuscode", "digest", "length"],
         ["20260312140000", "https://example.gov/contract", "text/html", "200", "SHA1AAA111", "4200"],
@@ -274,6 +318,7 @@ _EMPTY_HTTP_FIXTURES: dict[str, str] = {
     "nonprofit.search": '{"total_results": 0, "organizations": []}',
     "sec.fulltext": '{"hits": {"total": {"value": 0}, "hits": []}}',
     "sec.submissions": '{"name": "ACME CORP", "filings": {"recent": {"accessionNumber": []}}}',
+    "gleif.search": '{"data": [], "meta": {"pagination": {"total": 0}}}',
     "wayback.search": '[["timestamp","original","mimetype","statuscode","digest","length"]]',
     "openalex.search": '{"meta": {"count": 0}, "results": []}',
     "socrata.query": '[{"count": "0"}]',
@@ -348,6 +393,7 @@ def iter_fetch_modules() -> list[object]:
     from ..sources import courtlistener as cl_src
     from ..sources import samgov as sg_src
     from ..sources import sec as sec_src
+    from ..sources import gleif as gleif_src
     from ..sources import fara as fara_src
     from ..sources import icij as icij_src
     from ..sources import brokers as brok_src
@@ -359,7 +405,7 @@ def iter_fetch_modules() -> list[object]:
     from ..engines import web as web_src
 
     targets: list[object] = [
-        core_http, cl_src, sg_src, sec_src, sx_src, web_src,
+        core_http, cl_src, sg_src, sec_src, gleif_src, sx_src, web_src,
         fara_src, icij_src, brok_src, soc_src, wb_src, crt_src, epa_src,
     ]
     for mod_name, mod in list(sys.modules.items()):
@@ -631,6 +677,9 @@ def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
                 out = spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
             elif spec.name == "datagov_catalog":
                 out = spec.run("climate", limit=2, store=s_live, limiter=L_live, use_cache=False)
+            elif spec.name == "gleif":
+                from ..sources import gleif
+                out = gleif.search("CoreCivic", exact=True, limit=2, store=s_live, limiter=L_live, use_cache=False)
             elif spec.canary_query and spec.run is not None:
                 out = spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
             else:
@@ -705,6 +754,35 @@ class _FixtureTransport:
         self.work_dir = work_dir
 
     def get(self, url: str, *, source: str, query: str = "", **kw):
+        if self.label == "gleif.hierarchy":
+            if not self.positive:
+                return None, AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[source], errored={source: "404"}),
+                    mechanism=Blocker.NOT_FOUND,
+                    url=url,
+                    detail="conformance test: HTTP 404 LEI record not found",
+                )
+            if url.endswith("/direct-parent"):
+                return json.dumps({
+                    "data": {
+                        "id": "549300PROBEDIR000153",
+                        "attributes": {
+                            "lei": "549300PROBEDIR000153",
+                            "entity": {"legalName": {"name": "Probe Direct Parent Corp"}, "jurisdiction": "US-DE", "status": "ACTIVE"},
+                        },
+                    }
+                }), None
+            if url.endswith("/ultimate-parent"):
+                return json.dumps({
+                    "data": {
+                        "id": "549300PROBEULT000187",
+                        "attributes": {
+                            "lei": "549300PROBEULT000187",
+                            "entity": {"legalName": {"name": "Probe Ultimate Holdings Inc"}, "jurisdiction": "US-DE", "status": "ACTIVE"},
+                        },
+                    }
+                }), None
         return _fixture_body(self.spec, self.label, positive=self.positive, url=url), None
 
     def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):

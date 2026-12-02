@@ -195,7 +195,7 @@ def test_mcp_hardening_options_parity_compact_and_extract_metadata(tmp_path, mon
         # proviso_sources defaults brief=True
         srcs = mcp_server.call_mcp_tool("proviso_sources", {})
         srcs_data = json.loads(srcs["content"][0]["text"])
-        assert isinstance(srcs_data, list) and len(srcs_data) == 26
+        assert isinstance(srcs_data, list) and len(srcs_data) == 27
         assert "not_searched" not in srcs_data[0]
 
         # proviso_investigate defaults compact=True
@@ -282,9 +282,9 @@ def test_http_visible_len_handles_large_unclosed_script_and_icij_streaming_zip(t
 
 
 def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
-    # Default registry has 26 built-in sources, optional source packs disabled
+    # Default registry has 27 built-in sources, optional source packs disabled
     specs = registry.all_specs()
-    assert len(specs) == 26
+    assert len(specs) == 27
     assert registry.get_spec("oscn") is None
     assert registry.get_spec("montana_cadastral") is None
     assert registry.get_spec("datagov_catalog") is None
@@ -297,7 +297,7 @@ def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
 
     assert main(["plugin", "enable", "us-state-local"]) == 0
     _ = capsys.readouterr()
-    assert len(registry.all_specs()) == 30
+    assert len(registry.all_specs()) == 31
     assert registry.get_spec("montana_cadastral") is not None
     assert registry.get_spec("datagov_catalog") is None
 
@@ -309,7 +309,7 @@ def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
     assert main(["--json", "plugin", "check", "--all-optional"]) == 0
     chk = json.loads(capsys.readouterr().out)
     assert chk["passed"] is True
-    assert len(chk["reports"]) == 32
+    assert len(chk["reports"]) == 33
     assert registry.get_spec("montana_cadastral") is None  # restored cleanly afterward
 
     bad_rc = main(["plugin", "enable", "nonexistent-pack"])

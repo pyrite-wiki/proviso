@@ -1,11 +1,11 @@
 # proviso: Per-Source Reference & Known Traps
 
-Concise usage, epistemic limits, and real-world traps for all **26 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
+Concise usage, epistemic limits, and real-world traps for all **27 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
 
 ## Contents
 - Federal Contracts & Solicitations (`usaspending`, `samgov`)
 - Courts & Federal Rules (`courtlistener`, `fedreg`)
-- Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `nonprofit`, `sanctions`, `icij`)
+- Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `gleif`, `nonprofit`, `sanctions`, `icij`)
 - Politics, Lobbying & Influence (`fec`, `lda`, `fara`, `propublica`)
 - Environment, Health, Consumer & Cyber (`epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers`)
 - Discovery & Generic Drivers (`web`, `news`, `gdelt`, `crossref`, `openalex`, `wayback`, `socrata`, `arcgis`)
@@ -55,6 +55,10 @@ Concise usage, epistemic limits, and real-world traps for all **26 built-in sour
 ### `sec` (SEC EDGAR EFTS & submissions; `counts: true` when quoted)
 - **Flags:** `sec '"Exact Phrase"' --forms 10-K,10-Q,8-K --entity <cik_or_name> --from YYYY-MM-DD --to YYYY-MM-DD`, `sec --company <name_or_ticker> --forms 8-K`, `sec --cik <cik>`.
 - **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). Direct `sec.gov` fetches require `PROVISO_CONTACT_EMAIL` / `PROVISO_SEC_UA` (default `bob@example.com` works out of the box, set your own real contact email for heavy usage). Excludes private companies and pre-2001 paper filings.
+
+### `gleif` (GLEIF Global LEI Index & Level 2 Hierarchy; `counts: true`)
+- **Flags:** `gleif CoreCivic --country US --exact --page 1`, `gleif --lei 5493001KJTIIGC8Y1R12`, `gleif --children 5493001KJTIIGC8Y1R12 --ultimate-children`, `--bic <BIC>`, `--isin <ISIN>`.
+- **Traps & rules:** Unquoted name queries use `filter[fulltext]`; pass `--exact` (or quote) for `filter[entity.legalName]`. LEIs are mandatory primarily for capital-markets/derivatives counterparties and optional for domestic operating LLCs — absence of an LEI does NOT mean corporate non-existence. `LAPSED` registration status only indicates missed annual renewal, not dissolution. Level 2 parent lookups capture accounting-consolidating parents and report exceptions (`NATURAL_PERSONS`, `NO_KNOWN_PERSON`).
 
 ### `lda` (U.S. Senate Lobbying Disclosure LD-1/LD-2; `counts: true`)
 - **Flags:** `lda --client "Purdue Pharma" --registrant "Firm" --year 2008 --bill "H.R. 2994" --limit`.

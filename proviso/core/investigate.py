@@ -39,6 +39,7 @@ DEFAULT_SOURCES: tuple[str, ...] = (
     "usaspending",
     "samgov",
     "sec",
+    "gleif",
     "nonprofit",
     "lda",
     "fara",
@@ -51,6 +52,7 @@ DEFAULT_SOURCES: tuple[str, ...] = (
 _EIN_RE = re.compile(_extract.IDENTIFIERS["ein"])
 _CIK_URL_RE = re.compile(r"(?:CIK=|/edgar/browse/\?CIK=)(\d{4,10})", re.I)
 _UEI_RE = re.compile(_extract.IDENTIFIERS["uei"])
+_LEI_RE = re.compile(_extract.IDENTIFIERS["lei"])
 _AWARD_RE = re.compile(_extract.IDENTIFIERS["federal_award"])
 _DOCKET_RE = re.compile(_extract.IDENTIFIERS["docket"])
 _DOMAIN_SUFFIX_GOV = (".gov", ".mil", "sec.gov", "courtlistener.com", "usaspending.gov",
@@ -373,6 +375,7 @@ def extract_pivots(
         "cik": [],
         "ein": [],
         "uei": [],
+        "lei": [],
         "award_ids": [],
         "fara_reg_numbers": [],
         "dockets": [],
@@ -402,6 +405,11 @@ def extract_pivots(
             for ukey in ("uei", "recipient_uei"):
                 if meta.get(ukey):
                     _add_unique(pivots["uei"], str(meta[ukey]).upper())
+            # LEI (ISO 17442 verified)
+            if meta.get("lei"):
+                lei_cand = str(meta["lei"]).strip().upper()
+                if _extract.is_valid_lei(lei_cand):
+                    _add_unique(pivots["lei"], lei_cand)
             # Awards / PIIDs
             for akey in ("award_id", "piid"):
                 if meta.get(akey):
@@ -436,6 +444,10 @@ def extract_pivots(
                     _add_unique(pivots["uei"], tok)
             for m in _DOCKET_RE.finditer(blob):
                 _add_unique(pivots["dockets"], m.group(0))
+            for m in _LEI_RE.finditer(blob):
+                lei_tok = m.group(0).upper()
+                if _extract.is_valid_lei(lei_tok):
+                    _add_unique(pivots["lei"], lei_tok)
 
     return pivots
 
@@ -592,7 +604,7 @@ def run_investigation(
 
         pivots = extract_pivots(outcomes, seed_domain=clean_domain or None)
 
-        from ..sources import crtsh, nonprofit, sec
+        from ..sources import crtsh, gleif, nonprofit, sec
 
         pivot_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = []
         for ein in pivots["ein"][:3]:
@@ -609,6 +621,22 @@ def run_investigation(
                     cik, limit=limit, store=s, limiter=l, use_cache=use_cache
                 ),
             ))
+        already_hierarchy_leis: set[str] = set()
+        for out in outcomes.values():
+            if not isinstance(out, Hit):
+                continue
+            for res in out.results:
+                meta = res.meta or {}
+                if meta.get("hierarchy_resolved") and meta.get("lei"):
+                    already_hierarchy_leis.add(str(meta["lei"]).strip().upper())
+        for lei in pivots["lei"][:2]:
+            if lei not in already_hierarchy_leis:
+                pivot_tasks.append((
+                    f"gleif:hierarchy:{lei}",
+                    lambda s, l, lei=lei: gleif.hierarchy(
+                        lei, store=s, limiter=l, use_cache=use_cache
+                    ),
+                ))
         already_domains = {clean_domain} if "crtsh" in outcomes and clean_domain else set()
         for dom in pivots["domains"][:2]:
             if dom not in already_domains:

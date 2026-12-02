@@ -276,6 +276,10 @@ def _cli_preflight(a: Any) -> int | None:
         if not any([a.query, a.state, a.zip_code]):
             print("epa needs a facility name query or --state / --zip", file=sys.stderr)
             return EXIT_USAGE
+    elif cmd == "gleif":
+        if not any([a.query, a.lei, a.children, a.bic, a.isin]):
+            print("gleif needs a query or one of --lei, --children, --bic, --isin", file=sys.stderr)
+            return EXIT_USAGE
     return None
 
 

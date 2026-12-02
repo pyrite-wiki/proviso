@@ -1010,3 +1010,66 @@ def _run_gdelt(
             limiter=limiter,
             use_cache=use_cache,
         )
+
+
+def _run_gleif(
+    query: str = "",
+    *,
+    lei: str | None = None,
+    parents: bool | None = None,
+    children: str | None = None,
+    ultimate_children: bool = False,
+    bic: str | None = None,
+    isin: str | None = None,
+    country: str | None = None,
+    exact: bool = False,
+    page: int = 1,
+    limit: int = 25,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import gleif
+
+    cap = max(1, int(limit or 25))
+    pg = max(1, int(page or 1))
+    with _transport_ctx(transport):
+        if children:
+            return gleif.children(
+                str(children),
+                ultimate=_as_bool(ultimate_children, False),
+                page=pg,
+                limit=cap,
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        if lei:
+            return gleif.hierarchy(
+                str(lei),
+                include_parents=(True if parents is None else _as_bool(parents, True)),
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        if _as_bool(parents, False) and gleif.is_valid_lei(query):
+            return gleif.hierarchy(
+                query,
+                include_parents=True,
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        return gleif.search(
+            query,
+            exact=_as_bool(exact, False),
+            bic=bic,
+            isin=isin,
+            country=country,
+            page=pg,
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )

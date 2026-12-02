@@ -122,13 +122,13 @@ Shell callers branch directly on exit code without parsing output:
 
 ## CLI Cheat Sheet & Sources
 
-**26 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+**27 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
 
 | Domain | Built-in Sources |
 | --- | --- |
 | **Contracts & Ethics** | `usaspending`, `samgov`, `propublica` |
 | **Courts & Rulemaking** | `courtlistener`, `fedreg` |
-| **Corporate, Lobbying & Finance** | `sec`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
+| **Corporate, Lobbying & Finance** | `sec`, `gleif`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
 | **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
 | **Web, News & Scholarly** | `web` (keyless Mwmbl + Brave/Serper/Tavily/SearXNG), `news`, `gdelt`, `crossref`, `openalex`, `wayback` |
 | **Open Data Drivers** | `socrata`, `arcgis` |
@@ -140,6 +140,7 @@ PROVISO_ENABLED_PACKS=us-state-local proviso oscn --county caddo --lname Mercer 
 proviso samgov "detention" --active-only
 proviso lda --client "Purdue Pharma" --year 2008
 proviso fec --committee "Purdue" --cycles 2006,2008
+proviso gleif "CoreCivic" --country US
 proviso nonprofit --ein 52-2166327 --year 2024
 proviso sanctions "Intellexa" --exact
 proviso fara --country "El Salvador"

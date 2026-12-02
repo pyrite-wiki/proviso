@@ -133,6 +133,12 @@ POLICIES: dict[str, Policy] = {
         note="Keyless JSON (EFTS full-text from 2001 + company submissions by CIK). "
              "Honours SEC's 10 req/s ceiling and declared User-Agent.",
     ),
+    # GLEIF Global LEI Index (api.gleif.org/api/v1). Public limit 60 req/min;
+    # paced at 45/min to respect GLEIF Terms of Use (#23).
+    "gleif": Policy(
+        windows=[(60, 45), (3600, 1000)], min_interval_s=0.25,
+        note="Keyless GLEIF JSON:API v1 (60 req/min public limit; paced at 45/min).",
+    ),
     # Sanctions bulk CSVs/XMLs (OFAC SDN, EU Consolidated, UK FCDO, UN SC) (#3, #22).
     "sanctions": Policy(
         windows=[(60, 15)], min_interval_s=1.0, index_origin="own-index",
@@ -250,6 +256,7 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("api.open.fec.gov", "", "fec"),
     ("sam.gov", "/api/", "samgov"),
     ("sec.gov", "", "sec"),
+    ("api.gleif.org", "", "gleif"),
     ("sanctionslistservice.ofac.treas.gov", "", "sanctions"),
     ("webgate.ec.europa.eu", "", "sanctions"),
     ("sanctionslist.fcdo.gov.uk", "", "sanctions"),

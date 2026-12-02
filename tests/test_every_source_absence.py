@@ -100,6 +100,16 @@ def _sec_submissions(**kw):
     return sec.submissions("0001070985", **kw)
 
 
+def _gleif_search(**kw):
+    from proviso.sources import gleif
+    return gleif.search("anything", **kw)
+
+
+def _gleif_hierarchy(**kw):
+    from proviso.sources import gleif
+    return gleif.hierarchy("549300PROBESUB000139", **kw)
+
+
 def _sanctions(**kw):
     from proviso.sources import sanctions
     cache_dir = pathlib.Path(tempfile.mkdtemp()) / "sanctions_cache"
@@ -283,6 +293,8 @@ ENTRY_POINTS = [
     ("nonprofit.search", _nonprofit),
     ("sec.fulltext", _sec_fulltext),
     ("sec.submissions", _sec_submissions),
+    ("gleif.search", _gleif_search),
+    ("gleif.hierarchy", _gleif_hierarchy),
     ("sanctions.search", _sanctions),
     ("fara.search", _fara),
     ("wayback.search", _wayback),
@@ -485,6 +497,7 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         "nonprofit.search": '{"total_results": 0, "organizations": []}',
         "sec.fulltext": '{"hits": {"total": {"value": 0}, "hits": []}}',
         "sec.submissions": '{"name": "ACME CORP", "filings": {"recent": {"accessionNumber": []}}}',
+        "gleif.search": '{"data": [], "meta": {"pagination": {"total": 0}}}',
         "fara.search": '{"FOREIGN_PRINCIPALS": {"ROW": []}}',
         "wayback.search": '[["timestamp","original","mimetype","statuscode","digest","length"]]',
         "openalex.search": '{"meta": {"count": 0}, "results": []}',
@@ -505,6 +518,13 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
     }
 
     def _fetch(url, *, source, query="", **kw):
+        if url.endswith("/lei-records/549300PROBESUB000139"):
+            return None, AccessBlocker(
+                query=query,
+                mechanism=Blocker.NOT_FOUND,
+                url=url,
+                detail="HTTP 404: LEI record not found",
+            )
         if url.endswith("/config"):
             return '{"engines": [{"name": "google", "enabled": true, "categories": ["general"]}]}', None
         if "crt.sh" in url and "id=1" in url:
