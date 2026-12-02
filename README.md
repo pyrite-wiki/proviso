@@ -123,6 +123,8 @@ Shell callers branch directly on exit code without parsing output:
 | `Held` | `15` | Retrieved & hashed, quarantined by safety check (`proviso gate ui` / `proviso gate review`) |
 | Tool error | `< 10` | `1` exception, `2` usage error, `3` no local record, `70` internal error |
 
+`extract` and `investigate` follow the same exit codes (`extract` exits `10` with `"outcome": "Hit"` on success or `11` with `"outcome": "VerifiedAbsence"` when `--grep` finds no match in a read document; `investigate` exits with its top-level summary outcome).
+
 ---
 
 ## CLI Cheat Sheet & Sources

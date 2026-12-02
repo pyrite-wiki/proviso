@@ -473,11 +473,11 @@ def test_extract_announces_display_truncation(tmp_path, capsys):
 
 def test_extract_prints_survivor_under_12k_without_truncation(tmp_path, capsys):
     """Survivors <= 12,000 chars (e.g. 6,823 or 9,000 chars) print without truncation."""
-    from proviso.cli import main
+    from proviso.cli import EXIT_HIT, main
     for size in (6823, 9000):
         f = tmp_path / f"doc_{size}.txt"
         f.write_text("x" * size)
-        assert main(["extract", str(f), "--text"]) == 0
+        assert main(["extract", str(f), "--text"]) == EXIT_HIT
         out = capsys.readouterr().out
         assert "TRUNCATED for display" not in out
         assert ("x" * size) in out
@@ -485,11 +485,11 @@ def test_extract_prints_survivor_under_12k_without_truncation(tmp_path, capsys):
 
 def test_extract_max_chars_zero_and_no_truncate_disable_cap(tmp_path, capsys):
     """--max-chars 0 and --no-truncate disable CLI truncation cleanly."""
-    from proviso.cli import main
+    from proviso.cli import EXIT_HIT, main
     f = tmp_path / "huge.txt"
     f.write_text("y" * 20000)
     for flag in (["--max-chars", "0"], ["--no-truncate"]):
-        assert main(["extract", str(f), "--text", *flag]) == 0
+        assert main(["extract", str(f), "--text", *flag]) == EXIT_HIT
         out = capsys.readouterr().out
         assert "TRUNCATED for display" not in out
         assert ("y" * 20000) in out
@@ -497,10 +497,10 @@ def test_extract_max_chars_zero_and_no_truncate_disable_cap(tmp_path, capsys):
 
 def test_extract_explicit_positive_max_chars_still_announces_truncation(tmp_path, capsys):
     """Explicit --max-chars N < total_chars must still emit the truncation banner."""
-    from proviso.cli import main
+    from proviso.cli import EXIT_HIT, main
     f = tmp_path / "mid.txt"
     f.write_text("z" * 9000)
-    assert main(["extract", str(f), "--text", "--max-chars", "500"]) == 0
+    assert main(["extract", str(f), "--text", "--max-chars", "500"]) == EXIT_HIT
     out = capsys.readouterr().out
     assert "TRUNCATED for display" in out
     assert "9,000 chars total" in out
@@ -520,9 +520,9 @@ def test_extract_negative_max_chars_exits_usage(tmp_path):
 def test_global_flags_are_accepted_after_the_subcommand():
     """argparse's bare 'unrecognized arguments: --json' gave no hint which way
     to move the flag. A worker lost time to it; accept either order."""
-    from proviso.cli import main
-    assert main(["extract", "/etc/hosts", "--text", "--json"]) == 0
-    assert main(["--json", "extract", "/etc/hosts", "--text"]) == 0
+    from proviso.cli import EXIT_HIT, main
+    assert main(["extract", "/etc/hosts", "--text", "--json"]) == EXIT_HIT
+    assert main(["--json", "extract", "/etc/hosts", "--text"]) == EXIT_HIT
 
 
 def test_grep_cap_is_per_pattern_and_never_skips_a_pattern():

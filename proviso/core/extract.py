@@ -721,10 +721,26 @@ def extract_target(
             "safety_decided_at": jres.get("decided_at"),
             "safety_operator_note": jres.get("note") or "",
         }
+        raw_info = arch_ref.get("raw") if isinstance(arch_ref.get("raw"), dict) else {}
+        raw_sha256 = str(raw_info.get("sha256") or "") or hashlib.sha256(
+            clean_doc.encode("utf-8", errors="replace")
+        ).hexdigest()
+        has_grep_matches = bool(
+            "matches" in payload
+            and any(m.get("pattern") != "__truncated__" for m in payload["matches"])
+        )
+        grep_absence = (
+            bool(grep_patterns)
+            and not has_grep_matches
+            and not (want_text or want_ids or want_tables)
+        )
         return {
             "outcome": None,
             "payload": payload,
             "raw": clean_doc,
+            "raw_sha256": raw_sha256,
+            "grep_patterns": list(grep_patterns or []),
+            "grep_absence": grep_absence,
             "is_html": False,
             "visible": len(clean_doc),
             "pdf_provenance": None,
@@ -1090,11 +1106,33 @@ def extract_target(
     if render_backend:
         payload["render_backend"] = render_backend
 
+    has_grep_matches = bool(
+        "matches" in payload
+        and any(m.get("pattern") != "__truncated__" for m in payload["matches"])
+    )
+    # A grep miss is a citable absence only over verbatim text. OCR output is not verbatim
+    # (recognition errors can hide a match), so an OCR miss stays a Hit with grep_matched=false.
+    is_ocr = isinstance(pdf_provenance, dict) and pdf_provenance.get("source") == "ocr"
+    grep_absence = (
+        bool(grep_patterns)
+        and not has_grep_matches
+        and not (want_text or want_ids or want_tables)
+        and not is_ocr
+    )
+    if grep_patterns and not has_grep_matches and is_ocr:
+        payload["grep_matched"] = False
+        payload.setdefault("caveats", []).append(
+            "No grep match in OCR text -- NOT an absence: OCR is not verbatim and recognition "
+            "errors can hide matches; check the original."
+        )
     stats = savings(raw, json.dumps(payload, default=str))
     return {
         "outcome": None,
         "payload": payload,
         "raw": raw,
+        "raw_sha256": raw_sha256,
+        "grep_patterns": list(grep_patterns or []),
+        "grep_absence": grep_absence,
         "is_html": is_html,
         "visible": visible,
         "pdf_provenance": pdf_provenance,
@@ -1102,3 +1140,54 @@ def extract_target(
         "archived": archived_rec,
         "stats": stats,
     }
+
+
+def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, Any]:
+    """Build the typed-outcome JSON/MCP payload for a completed `extract_target` call.
+
+    Always places `"outcome"` first (`"VerifiedAbsence"` when `--grep` matched nothing
+    on a successfully read document, otherwise `"Hit"`), keeping every existing extract
+    field unchanged after it.
+    """
+    payload = res["payload"]
+    stats = res["stats"]
+    archived = res.get("archived")
+    if res.get("grep_absence"):
+        pats = list(res.get("grep_patterns") or [])
+        pats_desc = ", ".join(repr(p) for p in pats)
+        sha = str(res.get("raw_sha256") or "")
+        sha_part = f" (sha256 {sha})" if sha else ""
+        pdf_prov = res.get("pdf_provenance") or {}
+        caveats = (
+            ["Extracted via OCR -- NOT verbatim, NOT human-verified; OCR errors may hide matches."]
+            if pdf_prov.get("source") == "ocr"
+            else []
+        )
+        out: dict[str, Any] = {
+            "outcome": "VerifiedAbsence",
+            "target": target,
+            "searched": f"these grep patterns ({pats_desc}) in this document{sha_part}",
+            "asked": [
+                {
+                    "query": p,
+                    "source": "extract",
+                    "params": {"target": target, **({"sha256": sha} if sha else {})},
+                    "exact_match_supported": True,
+                }
+                for p in pats
+            ],
+            "not_searched": ["other documents, versions, or pages not fetched"],
+            "caveats": caveats,
+            **payload,
+            "savings": stats,
+        }
+    else:
+        out = {
+            "outcome": "Hit",
+            "target": target,
+            **payload,
+            "savings": stats,
+        }
+    if archived:
+        out["archived"] = archived
+    return out

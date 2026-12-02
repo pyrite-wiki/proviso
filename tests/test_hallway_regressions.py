@@ -339,7 +339,7 @@ def test_extract_sec_gov_uses_declared_sec_user_agent_and_sec_bucket(monkeypatch
     monkeypatch.setattr(http_mod.httpx, "get", _fake_httpx_get)
 
     rc = cli.main(["extract", sec_filing_url, "--grep", "remaining 89.3% interest"])
-    assert rc == 0
+    assert rc == cli.EXIT_HIT
     out = capsys.readouterr().out
     assert "remaining 89.3% interest in Fusus LLC" in out
     assert seen_uas and seen_uas[0] == http_mod.sec_user_agent()

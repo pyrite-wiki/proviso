@@ -796,8 +796,15 @@ def run_investigation(
             "detail": skip_detail.get(src, COLD_BULK_DETAIL),
         }
 
+    summary_outcome, outcome_counts = summarize_investigation_outcome(
+        {k: type(o).__name__ for k, o in all_outcomes.items()},
+        skipped_cold_bulk=skipped_cold_bulk,
+    )
+
     return {
+        "outcome": summary_outcome,
         "query": query,
+        "outcome_counts": outcome_counts,
         "domain": clean_domain or None,
         "sources_queried": list(outcomes.keys()),
         "skipped_cold_bulk": skipped_cold_bulk,
@@ -813,9 +820,81 @@ def run_investigation(
     }
 
 
+_OUTCOME_COUNT_ORDER: tuple[str, ...] = (
+    "Hit",
+    "VerifiedAbsence",
+    "AccessBlocker",
+    "RateLimited",
+    "AwaitingHuman",
+    "Held",
+    "ColdBulkSkipped",
+)
+
+
+def summarize_investigation_outcome(
+    outcomes_by_source: dict[str, str],
+    skipped_cold_bulk: Sequence[str] = (),
+) -> tuple[str, dict[str, int]]:
+    """Compute top-level summary outcome and per-outcome counts for an investigation.
+
+    Rules:
+    - `Hit` if any source returned a Hit;
+    - otherwise `VerifiedAbsence` only if every queried source returned VerifiedAbsence
+      (and nothing was skipped);
+    - otherwise `RateLimited` if any source was rate-limited;
+    - otherwise `AccessBlocker`.
+    """
+    raw_counts: dict[str, int] = {}
+    for outcome_name in outcomes_by_source.values():
+        key = outcome_name or "AccessBlocker"
+        raw_counts[key] = raw_counts.get(key, 0) + 1
+    if skipped_cold_bulk:
+        raw_counts["ColdBulkSkipped"] = raw_counts.get("ColdBulkSkipped", 0) + len(skipped_cold_bulk)
+
+    ordered_counts: dict[str, int] = {
+        k: raw_counts[k] for k in _OUTCOME_COUNT_ORDER if k in raw_counts
+    }
+    for k, v in raw_counts.items():
+        if k not in ordered_counts:
+            ordered_counts[k] = v
+
+    if raw_counts.get("Hit", 0) > 0:
+        summary_outcome = "Hit"
+    elif (
+        bool(outcomes_by_source)
+        and not skipped_cold_bulk
+        and raw_counts.get("VerifiedAbsence", 0) == len(outcomes_by_source)
+    ):
+        summary_outcome = "VerifiedAbsence"
+    elif raw_counts.get("RateLimited", 0) > 0:
+        summary_outcome = "RateLimited"
+    else:
+        summary_outcome = "AccessBlocker"
+    return summary_outcome, ordered_counts
+
+
+def ensure_investigation_outcome(report: dict[str, Any]) -> tuple[str, dict[str, int]]:
+    """Return `(outcome, outcome_counts)` from `report`, deriving them if absent."""
+    existing_outcome = report.get("outcome")
+    existing_counts = report.get("outcome_counts")
+    if isinstance(existing_outcome, str) and existing_outcome and isinstance(existing_counts, dict):
+        return existing_outcome, existing_counts
+    by_source: dict[str, str] = {}
+    for bucket in ("outcomes", "pivot_outcomes"):
+        for src, out_d in (report.get(bucket) or {}).items():
+            if isinstance(out_d, dict) and out_d.get("outcome"):
+                by_source[src] = str(out_d["outcome"])
+    return summarize_investigation_outcome(
+        by_source,
+        skipped_cold_bulk=report.get("skipped_cold_bulk") or (),
+    )
+
+
 def format_investigation_report(report: dict[str, Any]) -> str:
     """Format an investigation dict for human terminal consumption."""
+    summary_outcome, _ = ensure_investigation_outcome(report)
     lines = [
+        f"== {summary_outcome} ==",
         f"== Investigate == {report['query']!r}",
         f"sources queried: {', '.join(report['sources_queried'])}",
     ]

@@ -81,7 +81,7 @@ def test_remote_pdfs_are_decoded_not_grepped_as_binary(monkeypatch, tmp_path, ca
 
     code = cli.main(["extract", "https://example.gov/x.pdf", "--grep", "11101"])
     out = capsys.readouterr().out
-    assert code == 0
+    assert code == cli.EXIT_HIT
     assert "PDF text layer" in out, "remote PDF must report its decode source"
     assert "11101" in out, "must find the passage, not grep binary"
 

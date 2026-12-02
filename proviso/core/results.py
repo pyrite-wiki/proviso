@@ -129,9 +129,12 @@ class Outcome:
     coverage: Coverage = field(default_factory=Coverage)
 
     def to_dict(self) -> dict:
-        d = asdict(self)
-        d["outcome"] = type(self).__name__
-        return d
+        raw = asdict(self)
+        out: dict[str, Any] = {"outcome": type(self).__name__}
+        if "query" in raw:
+            out["query"] = raw.pop("query")
+        out.update(raw)
+        return out
 
 
 @dataclass
@@ -180,20 +183,18 @@ class Hit(Outcome):
         return False
 
     def to_dict(self) -> dict:
-        d = super().to_dict()
-        if not d.get("not_searched"):
-            d.pop("not_searched", None)
+        base = super().to_dict()
+        if not base.get("not_searched"):
+            base.pop("not_searched", None)
         total = next((r.meta.get("total_matches") for r in self.results
                       if r.meta.get("total_matches") is not None), None)
+        counts_citable: bool | None = None
         if total is not None:
-            d["total_matches"] = total
             if self.has_unquoted_phrase_probe():
-                d["counts_citable"] = False
+                counts_citable = False
             elif self.probes and all(p.exact_match_supported is True for p in self.probes):
-                d["counts_citable"] = True
+                counts_citable = True
         nxt = self.next_page()
-        if nxt is not None:
-            d["next"] = nxt
         seen: list[dict] = []
         for pr in self.probes:
             q = (pr.query or "").strip()
@@ -212,8 +213,20 @@ class Hit(Outcome):
                    (self.coverage.queried[0] if self.coverage.queried else ""))
             seen.append({"query": self.query.strip(), "source": src,
                          "params": {}, "exact_match_supported": None})
-        d["asked"] = seen
-        return d
+
+        out: dict[str, Any] = {
+            "outcome": base.pop("outcome"),
+            "query": base.pop("query"),
+        }
+        if total is not None:
+            out["total_matches"] = total
+        if nxt is not None:
+            out["next"] = nxt
+        if counts_citable is not None:
+            out["counts_citable"] = counts_citable
+        out.update(base)
+        out["asked"] = seen
+        return out
 
 
 @dataclass

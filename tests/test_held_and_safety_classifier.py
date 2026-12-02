@@ -97,7 +97,7 @@ def test_hidden_prompt_injection_held_exit_15_and_redacted_from_to_dict(tmp_path
     capsys.readouterr()
 
     rc_rel = cli.main(["--json", "extract", str(target), "--resume-token", tok, "--text"])
-    assert rc_rel == 0
+    assert rc_rel == cli.EXIT_HIT
     rel_json = json.loads(capsys.readouterr().out)
     assert rel_json["provenance"]["human_safety_verified"] is True
     assert "Public SEC Filing Summary" in rel_json["text"]
