@@ -67,6 +67,7 @@ from ..core.results import (
 )
 from ..core.source import RecognizedEmpty, Unanswerable, run_source
 from ..core.store import Store, open_store
+from ..core.ziplimits import DEFAULT_MEMBER_CAP, read_member
 from .sanctions import _fts_trigram_query, normalize_name, similarity_score, token_sort_key
 
 SOURCE = "exclusions"
@@ -236,12 +237,8 @@ def _decode_payload_text(raw: bytes | str, filename: str = "") -> str:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
                         raise ValueError("SAM Exclusions ZIP archive contains no .csv file")
-                    zinfo = zf.getinfo(csv_names[0])
-                    if zinfo.file_size > 512 * 1024 * 1024:
-                        raise ValueError(
-                            f"SAM Exclusions ZIP member uncompressed size ({zinfo.file_size} bytes) exceeds 512 MB cap"
-                        )
-                    data = zf.read(csv_names[0])
+                    data = read_member(zf, csv_names[0], member_cap=DEFAULT_MEMBER_CAP,
+                                       label="SAM Exclusions ZIP")
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"corrupt SAM Exclusions ZIP archive: {exc}") from exc
             try:

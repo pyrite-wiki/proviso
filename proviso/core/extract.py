@@ -409,13 +409,14 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
     # this package exists to prevent. Found by a worker whose terms were
     # provably present in the document.
     truncated: dict[str, int] = {}
+    # Agent-supplied patterns run under a time budget (#58): a catastrophic
+    # pattern raises PatternTooExpensive (reported as a usage error by
+    # extract_target) instead of hanging the process over a 50 MB document.
+    from . import userregex
     for pat in patterns:
-        try:
-            rx = re.compile(pat, re.I)
-        except re.error:
-            rx = re.compile(re.escape(pat), re.I)
+        rx = userregex.compile_user_pattern(pat)
         n = 0
-        for m in rx.finditer(text):
+        for m in userregex.finditer(rx, text, pattern=pat):
             n += 1
             if n > max_hits:
                 continue          # keep counting; stop collecting
@@ -564,7 +565,34 @@ def savings(raw: str, extracted: str) -> dict:
             "expanded": e > r}
 
 
-def extract_target(
+def extract_target(target: str, **kwargs: Any) -> dict:
+    """Fetch a URL or read a local file and extract fields/grep/tables/text.
+
+    Shared by both `proviso extract` (CLI) and `proviso_extract` (MCP)
+    so rate-limit accounting, CDP ungated-JS rendering fallback, PDF/OCR reads,
+    and visibility checks behave identically. Keyword arguments are those of
+    `_extract_target_impl`.
+
+    A `--grep` pattern that exhausts its matching time budget (#58) returns a
+    USAGE_ERROR outcome naming the pattern, never an empty match list.
+    """
+    from . import userregex
+    from .results import AccessBlocker, Blocker, Coverage
+    try:
+        return _extract_target_impl(target, **kwargs)
+    except userregex.PatternTooExpensive as exc:
+        return {
+            "outcome": AccessBlocker(
+                query=target,
+                coverage=Coverage(queried=["extract"], errored={"extract": "pattern-too-expensive"}),
+                mechanism=Blocker.USAGE_ERROR,
+                url=target,
+                detail=str(exc),
+            )
+        }
+
+
+def _extract_target_impl(
     target: str,
     *,
     store,

@@ -163,7 +163,7 @@ def _should_abort_browser_request(req_url: str, *, allow_private: bool = False) 
     if low.startswith(("about:", "data:", "blob:")):
         return False
     from urllib.parse import urlsplit as _urlsplit
-    from .http import _SsrfBlockedError, _resolve_public_ips, is_blocked_private_url
+    from .http import _resolve_public_ips, is_blocked_private_url
 
     if is_blocked_private_url(req_url)[0]:
         return True
@@ -173,10 +173,11 @@ def _should_abort_browser_request(req_url: str, *, allow_private: bool = False) 
     if host:
         try:
             _resolve_public_ips(host, port)
-        except _SsrfBlockedError:
-            return True
         except Exception:
-            pass
+            # A blocked address AND a failed lookup both deny (#58). Allowing on
+            # a DNS error let Chromium resolve the name itself -- possibly to a
+            # private address this check never saw.
+            return True
     return False
 
 
@@ -219,6 +220,10 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 detail=f"Blocked non-public browser URL ({priv_reason})",
             ))
     cdp_url = (env_get(CDP_ENV) or "").strip() if headless else ""
+    # `allow_ungated_js` + a configured CDP render backend is the one route past
+    # the allow-list (#26: render an ungated SPA shell `extract` already got a
+    # 200 for). It still gets the private-URL check above, the fail-closed
+    # route guard, and a fresh context -- never the operator's session (#58).
     if not ok and not (allow_ungated_js and cdp_url):
         return _ret(None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: "host-not-allowed"}),
@@ -260,12 +265,12 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
             owned_ctx = None
             if cdp_url:
                 browser = pw.chromium.connect_over_cdp(cdp_url)
-                contexts = getattr(browser, "contexts", None) or []
-                if contexts and ok and not allow_ungated_js:
-                    ctx = contexts[0]
-                else:
-                    ctx = browser.new_context()
-                    owned_ctx = ctx
+                # Always a fresh, isolated context (#58). `browser.contexts[0]`
+                # on a CDP endpoint can be the operator's live session, with
+                # their cookies and logins; an agent-directed fetch must never
+                # ride on it.
+                ctx = browser.new_context()
+                owned_ctx = ctx
                 page = ctx.new_page()
             else:
                 browser = pw.chromium.launch(headless=headless)

@@ -134,10 +134,43 @@ def _is_sec_host(url: str) -> bool:
     return host == "sec.gov" or host.endswith(".sec.gov")
 
 
-def _private_hosts_allowed(allow_private: bool = False, *, source: str = "") -> bool:
-    if allow_private or source == "searxng":
+#: The SearXNG daemon's default address when `SEARXNG_URL` is unset
+#: (mirrors `engines.searxng.DEFAULT_BASE`).
+SEARXNG_DEFAULT_BASE = "http://127.0.0.1:8888"
+
+
+def _searxng_origin() -> tuple[str, int] | None:
+    """`(host, port)` of the operator-configured SearXNG (`SEARXNG_URL`, else the default)."""
+    base = (env_get("SEARXNG_URL") or "").strip() or SEARXNG_DEFAULT_BASE
+    try:
+        _scheme, host, port = _origin_tuple(base)
+    except ValueError:
+        return None
+    return (host, port) if host else None
+
+
+def _private_hosts_allowed(allow_private: bool = False, *, source: str = "", url: str = "") -> bool:
+    """True when a request may target a non-public host.
+
+    Three ways, all explicit: the caller passed `allow_private`; the operator
+    set `PROVISO_ALLOW_PRIVATE_HOSTS=1`; or this is the `searxng` source
+    talking to the SearXNG instance the operator configured. That last
+    exception (#57) covers only the host and port of `SEARXNG_URL` (default
+    `127.0.0.1:8888`): a `--base` naming any other private address -- which an
+    agent can supply -- is blocked like every other source.
+    """
+    if allow_private:
         return True
-    return (env_get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes")
+    if (env_get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if source == "searxng" and url:
+        configured = _searxng_origin()
+        try:
+            _scheme, host, port = _origin_tuple(url)
+        except ValueError:
+            return False
+        return configured is not None and (host, port) == configured
+    return False
 
 
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
@@ -172,6 +205,16 @@ def _strip_headers_ci(headers: dict[str, str], drop: frozenset[str]) -> dict[str
 
 def _resolve_public_ips(host: str, port: int) -> list[str]:
     """Resolve `host` and validate every returned address is globally routable."""
+    literal = host.strip("[]").split("%", 1)[0]
+    try:
+        lit_ip = ipaddress.ip_address(literal)
+    except ValueError:
+        lit_ip = None
+    if lit_ip is not None:
+        # An IP literal needs no lookup (and must not depend on one).
+        if _is_disallowed_ip(lit_ip):
+            raise _SsrfBlockedError(f"Blocked non-public IP {literal} for {host!r}")
+        return [literal]
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -326,17 +369,229 @@ def _validate_public_target_for_proxy(url: str) -> None:
         _resolve_public_ips(host, port)
 
 
-def _build_pooled_client(*, ssrf_guard: bool) -> httpx.Client:
-    limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
-    client = httpx.Client(limits=limits, follow_redirects=False)
-    if ssrf_guard and isinstance(getattr(client, "_transport", None), httpx.HTTPTransport):
-        client._transport._pool = httpcore.ConnectionPool(
+_POOL_MAX_CONNECTIONS = 20
+_POOL_MAX_KEEPALIVE = 10
+
+_HTTPCORE_EXC_MAP: tuple[tuple[type[Exception], type[Exception]], ...] = (
+    (httpcore.ConnectTimeout, httpx.ConnectTimeout),
+    (httpcore.ReadTimeout, httpx.ReadTimeout),
+    (httpcore.WriteTimeout, httpx.WriteTimeout),
+    (httpcore.PoolTimeout, httpx.PoolTimeout),
+    (httpcore.TimeoutException, httpx.TimeoutException),
+    (httpcore.ConnectError, httpx.ConnectError),
+    (httpcore.ReadError, httpx.ReadError),
+    (httpcore.WriteError, httpx.WriteError),
+    (httpcore.NetworkError, httpx.NetworkError),
+    (httpcore.ProxyError, httpx.ProxyError),
+    (httpcore.UnsupportedProtocol, httpx.UnsupportedProtocol),
+    (httpcore.RemoteProtocolError, httpx.RemoteProtocolError),
+    (httpcore.LocalProtocolError, httpx.LocalProtocolError),
+    (httpcore.ProtocolError, httpx.ProtocolError),
+)
+
+
+@contextlib.contextmanager
+def _map_httpcore_exceptions():
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, httpx.HTTPError):
+            raise                     # e.g. _SsrfBlockedError from the backend
+        for core_t, httpx_t in _HTTPCORE_EXC_MAP:
+            if isinstance(exc, core_t):
+                raise httpx_t(str(exc)) from exc
+        raise
+
+
+class _GuardedResponseStream(httpx.SyncByteStream):
+    def __init__(self, core_stream: Any) -> None:
+        self._core_stream = core_stream
+
+    def __iter__(self):
+        with _map_httpcore_exceptions():
+            yield from self._core_stream
+
+    def close(self) -> None:
+        close = getattr(self._core_stream, "close", None)
+        if callable(close):
+            close()
+
+
+class _SsrfGuardedTransport(httpx.BaseTransport):
+    """Default transport of the pooled client: an `httpcore.ConnectionPool` we
+    construct ourselves with `_SsrfSafeNetworkBackend`, behind httpx's public
+    `BaseTransport` interface (#57).
+
+    This replaces reaching into `client._transport._pool` after construction,
+    which was skipped -- silently -- whenever an `isinstance` check on a
+    private attribute failed. Only public httpx and httpcore APIs are used.
+    """
+
+    ssrf_guard = True
+
+    def __init__(self) -> None:
+        self._pool = httpcore.ConnectionPool(
             ssl_context=httpx.create_ssl_context(),
-            max_connections=20,
-            max_keepalive_connections=10,
+            max_connections=_POOL_MAX_CONNECTIONS,
+            max_keepalive_connections=_POOL_MAX_KEEPALIVE,
             network_backend=_SsrfSafeNetworkBackend(),
         )
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        with _map_httpcore_exceptions():
+            resp = self._pool.handle_request(req)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_GuardedResponseStream(resp.stream),
+            extensions=resp.extensions,
+        )
+
+    def close(self) -> None:
+        self._pool.close()
+
+
+class SsrfGuardUnavailable(RuntimeError):
+    """The DNS-pinning SSRF guard could not be installed or failed its self-test.
+
+    Raised at client construction: proviso refuses to build an unguarded
+    pooled client rather than fall back to one silently (#57).
+    """
+
+
+class _PooledClient(httpx.Client):
+    """`httpx.Client` that records, as plain attributes, how it was built."""
+
+    ssrf_guard_transport: httpx.BaseTransport | None = None
+    proxied: bool = False
+
+
+def client_uses_proxy(client: Any) -> bool:
+    """True when `client` routes some traffic through an environment proxy."""
+    return bool(getattr(client, "proxied", False))
+
+
+def _env_proxy_mounts() -> dict[str, str | None]:
+    """Environment proxy routes, derived as httpx derives them, from public stdlib.
+
+    httpx builds proxy mounts from the environment only when no custom
+    `transport=` is passed, so with the guarded transport we derive them
+    ourselves. `None` means "use the default (guarded) transport".
+    """
+    from urllib.request import getproxies
+
+    info = getproxies()
+    mounts: dict[str, str | None] = {}
+    for scheme in ("http", "https", "all"):
+        val = info.get(scheme)
+        if val:
+            mounts[f"{scheme}://"] = val if "://" in val else f"http://{val}"
+    for raw in (info.get("no") or "").split(","):
+        host = raw.strip()
+        if host == "*":
+            return {}
+        if not host:
+            continue
+        if "://" in host:
+            mounts[host] = None
+            continue
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            ip = None
+        if isinstance(ip, ipaddress.IPv6Address):
+            mounts[f"all://[{ip}]"] = None
+        elif ip is not None or host.lower() == "localhost":
+            mounts[f"all://{host}"] = None
+        else:
+            mounts[f"all://*{host}"] = None
+    return mounts
+
+
+_GUARD_PROBE_URL = "http://127.0.0.1:9/proviso-ssrf-guard-selftest"
+
+
+def _guard_self_test(transport: Any) -> str:
+    """Return `''` if `transport` blocks a loopback target before connecting, else why not.
+
+    Sends one request to a loopback literal through the transport. The guard
+    must refuse it with `_SsrfBlockedError` at connect time (no DNS lookup,
+    no socket). Anything else -- a refused connection, a response -- means
+    traffic would leave unguarded.
+    """
+    if not getattr(transport, "ssrf_guard", False):
+        return f"default transport {type(transport).__name__} is not the SSRF-guarded transport"
+    try:
+        resp = transport.handle_request(httpx.Request("GET", _GUARD_PROBE_URL))
+    except _SsrfBlockedError:
+        return ""
+    except Exception as exc:  # noqa: BLE001 - any other outcome fails the self-test
+        return f"loopback probe was not blocked by the guard ({type(exc).__name__}: {exc})"
+    with contextlib.suppress(Exception):
+        resp.close()
+    return f"loopback probe got HTTP {resp.status_code} instead of being blocked"
+
+
+def _build_pooled_client(*, ssrf_guard: bool) -> httpx.Client:
+    limits = httpx.Limits(max_connections=_POOL_MAX_CONNECTIONS,
+                          max_keepalive_connections=_POOL_MAX_KEEPALIVE)
+    if not ssrf_guard:
+        client = _PooledClient(limits=limits, follow_redirects=False)
+        client.proxied = bool(_env_proxy_mounts())
+        return client
+    try:
+        guarded = _SsrfGuardedTransport()
+    except Exception as exc:
+        raise SsrfGuardUnavailable(f"could not build the SSRF-guarded transport: {exc}") from exc
+    why = _guard_self_test(guarded)
+    if why:
+        with contextlib.suppress(Exception):
+            guarded.close()
+        raise SsrfGuardUnavailable(f"SSRF guard self-test failed: {why}")
+    mounts: dict[str, httpx.BaseTransport | None] = {
+        pattern: (None if proxy is None else httpx.HTTPTransport(proxy=proxy, limits=limits))
+        for pattern, proxy in _env_proxy_mounts().items()
+    }
+    client = _PooledClient(limits=limits, follow_redirects=False, transport=guarded,
+                           mounts=mounts or None)
+    client.ssrf_guard_transport = guarded
+    client.proxied = any(t is not None for t in mounts.values())
     return client
+
+
+def ssrf_guard_status() -> tuple[bool, str]:
+    """`(active, detail)` for `doctor` and startup checks.
+
+    Builds (or reuses) the pooled client -- which raises `SsrfGuardUnavailable`
+    rather than run unguarded -- and re-runs the loopback self-test on the
+    transport it actually holds.
+    """
+    try:
+        client = get_pooled_client(allow_private=False)
+    except SsrfGuardUnavailable as exc:
+        return False, str(exc)
+    transport = getattr(client, "ssrf_guard_transport", None)
+    if transport is None:
+        return False, "pooled client has no SSRF-guarded transport"
+    why = _guard_self_test(transport)
+    if why:
+        return False, why
+    detail = "DNS-pinning connect-time guard verified (loopback probe blocked)"
+    if client_uses_proxy(client):
+        detail += "; proxied routes are pre-checked by resolution (the proxy does its own DNS)"
+    return True, detail
 
 
 def get_pooled_client(*, allow_private: bool = False) -> httpx.Client:
@@ -427,7 +682,7 @@ def _stream_request(
 
     for hop in range(max_redirects + 1):
         check_cancelled()
-        if not allow_private and getattr(client, "_mounts", None):
+        if not allow_private and client_uses_proxy(client):
             _validate_public_target_for_proxy(cur_url)
         req_kwargs: dict[str, Any] = {"headers": cur_headers, "timeout": timeout}
         if cur_json is not None and cur_method == "POST":
@@ -754,6 +1009,36 @@ class _CurlResponse:
     history: list[Any] = field(default_factory=list)
 
 
+def _write_curl_header_file(hdrs: dict) -> str | None:
+    """Write `hdrs` one per line to a fresh 0600 temp file for curl's `-H @file`.
+
+    Returns the path (the caller deletes it), or None when there are no
+    headers. A name or value carrying CR/LF is dropped rather than allowed to
+    inject a second header line.
+    """
+    import tempfile
+
+    lines = []
+    for k, v in hdrs.items():
+        ks, vs = str(k), str(v)
+        if not ks or any(c in ks + vs for c in "\r\n"):
+            continue
+        lines.append(f"{ks}: {vs}\n")
+    if not lines:
+        return None
+    fd, path = tempfile.mkstemp(prefix="proviso-curl-hdr-", suffix=".txt")
+    try:
+        if hasattr(os, "fchmod"):      # mkstemp already creates 0600 on POSIX
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.writelines(lines)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
 def _curl_verified_fetch(url: str, hdrs: dict, timeout: float, *, binary: bool = False,
                          max_bytes: int = MAX_FETCH_BYTES, allow_private: bool = False):
     """macOS system-trust fallback when httpx hits missing TLS intermediates (AIA).
@@ -796,13 +1081,20 @@ def _curl_verified_fetch(url: str, hdrs: dict, timeout: float, *, binary: bool =
             "--max-time", str(max(1, int(timeout))),
             *resolve_args,
         ]
-        for k, v in cur_hdrs.items():
-            cmd.extend(["-H", f"{k}: {v}"])
+        # Headers (API keys among them) go through a 0600 temp file read with
+        # `-H @file`, never argv: argv is world-readable via `ps` (#58).
+        hdr_path = _write_curl_header_file(cur_hdrs)
+        if hdr_path is not None:
+            cmd.extend(["-H", f"@{hdr_path}"])
         cmd.extend(["--", cur_url])
         try:
             proc = subprocess.run(cmd, capture_output=True)
         except OSError:
             return None
+        finally:
+            if hdr_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(hdr_path)
         if proc.returncode != 0:
             return None
         raw_out = proc.stdout
@@ -977,7 +1269,7 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
             allow_private=allow_private,
             max_bytes=max_bytes,
         )
-    priv_allowed = _private_hosts_allowed(allow_private, source=source)
+    priv_allowed = _private_hosts_allowed(allow_private, source=source, url=url)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:
@@ -1004,6 +1296,9 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
                 max_bytes=max_bytes,
                 allow_private=priv_allowed,
             )
+    except SsrfGuardUnavailable as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url,
+                                   detail=f"Refusing to send unguarded: {e}")
     except _SsrfBlockedError as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
     except _ResponseTooLargeError as e:
@@ -1051,7 +1346,7 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
         return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
                                    url=url, detail=str(e))
 
-    if not _private_hosts_allowed(allow_private, source=source):
+    if not priv_allowed:
         redir_blk = _check_redirect_ssrf(r, url, query)
         if redir_blk is not None:
             return None, redir_blk
@@ -1145,7 +1440,7 @@ def post_json(
             allow_private=allow_private,
             max_bytes=max_bytes,
         )
-    priv_allowed = _private_hosts_allowed(allow_private, source=source)
+    priv_allowed = _private_hosts_allowed(allow_private, source=source, url=url)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:
@@ -1178,6 +1473,9 @@ def post_json(
                 allow_private=priv_allowed,
                 json_body=payload,
             )
+    except SsrfGuardUnavailable as e:
+        return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url,
+                                   detail=f"Refusing to send unguarded: {e}")
     except _SsrfBlockedError as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
     except _ResponseTooLargeError as e:
@@ -1206,7 +1504,7 @@ def post_json(
             detail=str(e),
         )
 
-    if not _private_hosts_allowed(allow_private, source=source):
+    if not priv_allowed:
         redir_blk = _check_redirect_ssrf(r, url, query)
         if redir_blk is not None:
             return None, redir_blk

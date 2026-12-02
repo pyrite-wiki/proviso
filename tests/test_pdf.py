@@ -92,7 +92,7 @@ def test_remote_pdf_is_refetched_as_bytes(monkeypatch):
     undecoded."""
     import inspect
     from proviso.core import extract
-    src = inspect.getsource(extract.extract_target)
+    src = inspect.getsource(extract._extract_target_impl)
     assert "binary=True" in src, "remote PDF path must re-fetch as bytes"
 
 

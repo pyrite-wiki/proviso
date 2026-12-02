@@ -60,6 +60,7 @@ from ..core.registry import spec_bounds
 from ..core.results import AccessBlocker, Blocker, Coverage, RateLimited, Result
 from ..core.source import RecognizedEmpty
 from ..core.store import Store, open_store
+from ..core.ziplimits import DEFAULT_MEMBER_CAP, read_member
 
 SOURCE = "fara"
 FARA_PRINCIPALS_URL = "https://efile.fara.gov/bulk/zip/FARA_All_ForeignPrincipals.csv.zip"
@@ -129,7 +130,8 @@ def _extract_csv_text(raw: str | bytes) -> str:
                 names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                 if not names:
                     raise ValueError("FARA zip archive contained no .csv file")
-                data = zf.read(names[0])
+                data = read_member(zf, names[0], member_cap=DEFAULT_MEMBER_CAP,
+                                   label="FARA bulk ZIP")
                 try:
                     return data.decode("utf-8-sig")
                 except UnicodeDecodeError:

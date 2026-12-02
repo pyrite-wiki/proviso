@@ -63,6 +63,13 @@ from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta,
                             verified_absence)
 from ..core.store import Store, cache_key, open_store
+from ..core.ziplimits import open_member
+
+#: Per-member uncompressed cap for the streamed FEC index (#58). The pas2/oth
+#: archives are 9-36 MB compressed, so a member near this size is a zip bomb;
+#: it is refused (AccessBlocker, never an absence) before it fills the disk
+#: through SQLite.
+BULK_MEMBER_CAP = 4 * 1024 * 1024 * 1024
 
 SOURCE = "fec"
 BULK_BASE = "https://www.fec.gov/files/bulk-downloads"
@@ -292,7 +299,8 @@ def index_zip_stream(
             else:
                 conn.execute("DELETE FROM fec_transactions WHERE file=? AND cycle=?", (base, cycle))
 
-            with zf.open(fname) as raw_member:
+            with open_member(zf, fname, member_cap=BULK_MEMBER_CAP,
+                             label=f"FEC {base}{cycle} ZIP") as raw_member:
                 wrapper = io.TextIOWrapper(raw_member, encoding="latin-1", errors="replace")
                 for ln in wrapper:
                     if not ln.strip():

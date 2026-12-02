@@ -291,9 +291,22 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             "(or $COURTLISTENER_TOKEN_FILE)."
         )
 
+    # SSRF guard self-test (#57): build the pooled client and confirm a loopback
+    # probe is refused at connect time. Construction raises rather than run
+    # unguarded, so "inactive" here means every pooled request is refused.
+    guard_ok, guard_detail = http_mod.ssrf_guard_status()
+    ssrf_guard = {"status": "active" if guard_ok else "inactive", "detail": guard_detail}
+    if not guard_ok:
+        notes.append(
+            f"SSRF guard is INACTIVE ({guard_detail}); proviso refuses outbound pooled "
+            "requests until it is restored. Check the installed httpx/httpcore versions "
+            "(supported: httpx>=0.27,<1; httpcore>=1,<2)."
+        )
+
     status = (
         "warn"
-        if (load_errs or override_error or archive_health["missing"] or archive_health["mismatched"])
+        if (load_errs or override_error or archive_health["missing"] or archive_health["mismatched"]
+            or not guard_ok)
         else "ok"
     )
 
@@ -315,6 +328,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         "source_keys": source_keys,
         "sec_contact": sec_contact_status,
         "courtlistener_token": cl_token_status,
+        "ssrf_guard": ssrf_guard,
         "contact_email": {
             "configured": sec_configured,
             "source": email_src,
@@ -386,6 +400,11 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             if cl_token_val == "configured"
             else "unset (courtlistener requests will be refused)"
         )
+    )
+    guard = report.get("ssrf_guard") or {}
+    lines.append(
+        f"ssrf_guard: {guard.get('status', 'unknown')}"
+        + (f" ({guard['detail']})" if guard.get("status") != "active" and guard.get("detail") else "")
     )
     st = report["storage"]
     lines.append(
