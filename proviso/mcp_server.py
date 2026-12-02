@@ -36,7 +36,7 @@ from .core.registry import (
     known_packs,
 )
 from .core.results import Hit
-from .core.store import Store
+from .core.store import Store, db_location
 
 _MCP_SENSITIVE_PARTS = frozenset({
     ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
@@ -189,11 +189,31 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_gate_list",
-            "description": "List open awaiting_human CAPTCHA/login gates with tokens, sources, and URLs.",
+            "description": "List CAPTCHA/login gates filtered by state (default: awaiting_human; also done, cancelled, or all) and optional source.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["awaiting_human", "done", "cancelled", "all"],
+                        "default": "awaiting_human",
+                        "description": "Filter by gate state (default: awaiting_human).",
+                    },
+                    "source": {"type": "string", "description": "Optional source name filter."},
+                },
+            },
+        },
+        {
+            "name": "proviso_gate_get",
+            "description": "Inspect a humanomation gate job by resume_token (awaiting_human, done, or cancelled), including its archived files and parsed Outcome when completed.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["token"],
+                "properties": {
+                    "token": {"type": "string", "description": "Gate resume_token from AwaitingHuman."},
+                },
             },
         },
         {
@@ -463,8 +483,34 @@ def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
     return _text_result({"limits": rows})
 
 
-def _tool_gate_list(*, store: Store) -> dict[str, Any]:
-    return _text_result({"gates": _gates.list_gates(store)})
+def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None = None) -> dict[str, Any]:
+    params = dict(args or {})
+    state = str(params.get("state") or "awaiting_human").strip().lower()
+    if state not in ("awaiting_human", "done", "cancelled", "all"):
+        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, or all."}, is_error=True)
+    source = str(params.get("source") or "").strip() or None
+    if store is None and not db_location().path.is_file():
+        return _text_result({"gates": []})
+    if store is None:
+        with Store() as tmp_store:
+            return _text_result({"gates": _gates.list_gates(tmp_store, state=state, source=source)})
+    return _text_result({"gates": _gates.list_gates(store, state=state, source=source)})
+
+
+def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[str, Any]:
+    token = str(args.get("token") or "").strip()
+    if not token:
+        return _text_result({"error": "'token' is required"}, is_error=True)
+    if store is None and not db_location().path.is_file():
+        return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
+    if store is None:
+        with Store() as tmp_store:
+            job = tmp_store.get_job(token)
+    else:
+        job = store.get_job(token)
+    if not job:
+        return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
+    return _text_result(job)
 
 
 def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
@@ -515,6 +561,8 @@ def call_mcp_tool(
         "proviso_sources": lambda: _tool_sources(args),
         "proviso_archive_verify": lambda: _tool_archive_verify(args),
         "proviso_doctor": lambda: _tool_doctor(store=store),
+        "proviso_gate_list": lambda: _tool_gate_list(args, store=store),
+        "proviso_gate_get": lambda: _tool_gate_get(args, store=store),
     }
     if name in readonly_no_store:
         try:
@@ -545,7 +593,6 @@ def call_mcp_tool(
         "proviso_extract": lambda: _tool_extract(args, store=store, limiter=call_limiter),
         "proviso_record": lambda: _tool_record(args, store=store),
         "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
-        "proviso_gate_list": lambda: _tool_gate_list(store=store),
         "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=store),
     }
     fn = handlers.get(name)

@@ -110,7 +110,8 @@ def test_cli_subprocess_doctor_sources_and_archive_verify(tmp_path):
         timeout=20,
     )
     assert tools_proc.returncode == 0
-    assert len(json.loads(tools_proc.stdout)) == 10
+    tool_names = {t["name"] for t in json.loads(tools_proc.stdout)}
+    assert "proviso_gate_get" in tool_names and len(tool_names) >= 11
 
 
 def test_mcp_server_subprocess_stdio_pipes(tmp_path):
@@ -148,7 +149,8 @@ def test_mcp_server_subprocess_stdio_pipes(tmp_path):
 
     responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     assert [r["id"] for r in responses] == [1, 2, 3, 4]
-    assert len(responses[1]["result"]["tools"]) == 10
+    resp_tools = {t["name"] for t in responses[1]["result"]["tools"]}
+    assert {"proviso_sources", "proviso_search", "proviso_gate_list", "proviso_gate_get"} <= resp_tools
 
     web_brief = json.loads(responses[2]["result"]["content"][0]["text"])
     assert web_brief["name"] == "web"

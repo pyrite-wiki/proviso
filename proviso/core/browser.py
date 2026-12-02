@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import re
 import time
+from typing import Any
 from urllib.parse import urlsplit
 
 from .env import env_get
@@ -183,7 +184,8 @@ def _should_abort_browser_request(req_url: str, *, allow_private: bool = False) 
 def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
           headless: bool = True, wait_for: str | None = None,
           store: Store | None = None, timeout_ms: int = 45000,
-          allow_ungated_js: bool = False):
+          allow_ungated_js: bool = False,
+          gate_context: dict[str, Any] | None = None):
     """Fetch a page with a real browser (or an optional CDP render backend).
 
     Returns (html, outcome). On success outcome is None. If a human gate is on
@@ -319,12 +321,14 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
         token = ""
         req_by = (env_get("PROVISO_TASK") or "").strip()
         if store:
-            payload = {
+            payload: dict[str, Any] = {
                 "url": url, "query": query, "gate_type": GateType.CAPTCHA.value,
                 "capture": ["page HTML after passing the challenge"],
             }
             if req_by:
                 payload["requested_by"] = req_by
+            if gate_context is not None:
+                payload["source_context"] = dict(gate_context)
             token = store.create_job(source, "awaiting_human", payload)
         return None, AwaitingHuman(
             query=query,

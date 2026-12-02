@@ -866,9 +866,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     b.add_argument("--wait-ms", type=int, default=4000)
     b.add_argument("--save", help="write the HTML here and archive it")
 
-    g = sub.add_parser("gate", help="humanomation: list, resume, and cancel human gates")
+    g = sub.add_parser("gate", help="humanomation: list, inspect, resume, and cancel human gates")
     gs = g.add_subparsers(dest="gate_cmd", required=True)
-    gs.add_parser("list")
+    gl = gs.add_parser("list", help="list gate jobs (default: awaiting_human)")
+    gl.add_argument("--state", choices=["awaiting_human", "done", "cancelled", "all"],
+                    default="awaiting_human", help="filter gates by state (default: awaiting_human)")
+    gl.add_argument("--source", default=None, help="optional source filter")
+    gg = gs.add_parser("get", help="inspect a gate job by resume_token")
+    gg.add_argument("token", help="gate resume_token")
     gu = gs.add_parser("ui", help="open the gate worklist in a browser (easiest path)")
     gu.add_argument("--port", type=int, default=8787)
     gu.add_argument("--no-open", action="store_true", help="print the URL, do not launch a browser")
@@ -1599,20 +1604,35 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             from .core.gateui import serve
             return serve(store, open_browser=not a.no_open, port=a.port)
         if a.gate_cmd == "list":
-            rows = gates.list_gates(store)
+            rows = gates.list_gates(store, state=a.state, source=a.source)
             if a.json:
                 print(json.dumps(rows, indent=2, default=str)); return 0
             if not rows:
-                print("No open gates."); return 0
-            print(f"{len(rows)} gate(s) awaiting a human:\n")
+                print(f"No gates in state={a.state!r}."); return 0
+            print(f"{len(rows)} gate(s) (state={a.state}):\n")
             for j in rows:
                 p = j["payload"]
                 req = f"  (task: {p['requested_by']})" if p.get("requested_by") else ""
-                print(f"  {j['token']}  [{p.get('gate_type','?')}]  {j['source']}{req}")
+                print(f"  {j['token']}  [{j['state']}] [{p.get('gate_type','?')}]  {j['source']}{req}")
                 print(f"    {p.get('url','')}")
                 if p.get("capture"):
                     print(f"    capture: {', '.join(p['capture'])}")
-            return EXIT_AWAITING_HUMAN
+            return EXIT_AWAITING_HUMAN if a.state == "awaiting_human" else 0
+        if a.gate_cmd == "get":
+            job = store.get_job(a.token)
+            if not job:
+                print(f"gate get: no gate with token {a.token!r}", file=sys.stderr)
+                return EXIT_NO_LOCAL_DATA
+            if a.json:
+                print(json.dumps(job, indent=2, default=str))
+            else:
+                p = job.get("payload") or {}
+                print(f"gate:   {job['token']} [{job['state']}]  source={job['source']}")
+                print(f"url:    {p.get('url', '')}")
+                res_obj = job.get("result") or {}
+                if res_obj.get("outcome"):
+                    print(f"outcome: {res_obj['outcome'].get('outcome')} (cached={res_obj.get('cached')})")
+            return 0
         if a.gate_cmd == "cancel":
             older_s = None
             if a.older_than:

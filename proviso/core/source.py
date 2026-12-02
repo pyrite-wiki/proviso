@@ -15,11 +15,12 @@ from __future__ import annotations
 from dataclasses import asdict
 import math
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from .limits import Limiter
-from .results import (Blocker, Coverage, Hit, Probe, RateLimited, Result,
-                      absence_meta, replay_cached, verified_absence)
+from .results import (AccessBlocker, Blocker, Coverage, Hit, Outcome, Probe,
+                      RateLimited, Result, absence_meta, replay_cached,
+                      verified_absence)
 from .store import CachePoisoned, Store, cache_key, open_store
 
 
@@ -322,7 +323,26 @@ def _run_source_with_store(
                 detail=(f"The plain fetch was blocked ({blocked.mechanism.value}) and the "
                         f"browser retry was refused a slot: {b_why}. Neither attempt "
                         "read the source."))
-        b_body, b_out = _browser.fetch(url, source=source, query=query, store=store)
+        gate_context = {
+            "kind": "run_source",
+            "source": source,
+            "query": query,
+            "url": url,
+            "cache_key": key,
+            "cache_params": dict(cache_params or {}),
+            "use_cache": bool(use_cache),
+            "ttl_s": int(ttl_s),
+            "searched": searched,
+            "corpus": corpus or searched,
+            "index_origin": index_origin,
+            "exact_match_supported": exact_match_supported,
+            "not_searched": list(not_searched or []),
+            "caveats": list(caveats or []),
+            "archive_as": archive_as,
+        }
+        b_body, b_out = _browser.fetch(
+            url, source=source, query=query, store=store, gate_context=gate_context
+        )
         if b_body:
             body, blocked = b_body, None
         elif b_out is not None:
@@ -343,6 +363,70 @@ def _run_source_with_store(
             elapsed_ms=int((time.time() - t0) * 1000))
         return blocked
 
+    return _finalize_parsed_body(
+        body,
+        query=query,
+        source=source,
+        url=url,
+        searched=searched,
+        parse=parse,
+        store=store,
+        key=key,
+        use_cache=use_cache,
+        ttl_s=ttl_s,
+        cache_params=cache_params,
+        index_origin=index_origin,
+        verify=verify,
+        absent_when=absent_when,
+        archive_as=archive_as,
+        exact_match_supported=exact_match_supported,
+        corpus=corpus,
+        not_searched=not_searched,
+        caveats=caveats,
+        queried=queried,
+        elapsed_ms=int((time.time() - t0) * 1000),
+    )
+
+
+_CHALLENGE_BLOCKERS = frozenset({
+    Blocker.TURNSTILE,
+    Blocker.CLOUDFLARE,
+    Blocker.RECAPTCHA,
+    Blocker.DATADOME,
+    Blocker.AWS_WAF,
+    Blocker.IMPERVA,
+})
+
+
+def _finalize_parsed_body(
+    body: Any,
+    *,
+    query: str,
+    source: str,
+    url: str,
+    searched: str,
+    parse: Callable[[str], list[Result]],
+    store: Store,
+    key: str,
+    use_cache: bool,
+    ttl_s: int,
+    cache_params: dict | None,
+    index_origin: str,
+    verify=None,
+    absent_when=None,
+    archive_as: str | None = None,
+    exact_match_supported: bool | None = None,
+    corpus: str = "",
+    not_searched: list[str] | None = None,
+    caveats: list[str] | None = None,
+    queried: list[str] | None = None,
+    elapsed_ms: int | None = None,
+    gate_token: str = "",
+    archive_rec: dict[str, Any] | None = None,
+    on_valid_capture: Callable[[], dict[str, Any] | None] | None = None,
+) -> Outcome:
+    eff_queried = list(queried or [source])
+
     if verify is not None and (refusal := verify(body)):
         return AccessBlocker(
             query=query,
@@ -357,68 +441,146 @@ def _run_source_with_store(
         except Unanswerable as e:
             return AccessBlocker(
                 query=query,
-                coverage=Coverage(queried=queried, errored={source: "not-an-answer"}),
+                coverage=Coverage(queried=eff_queried, errored={source: "not-an-answer"}),
                 mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
         except ValueError as e:
             return AccessBlocker(
-                query=query, coverage=Coverage(queried=queried, errored={source: "parse"}),
+                query=query, coverage=Coverage(queried=eff_queried, errored={source: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
                 detail=f"payload shape changed ({e}) -- the source may have altered its format")
 
         if not results and not isinstance(results, RecognizedEmpty):
-            # Zero rows and nothing that says "zero results". An error body, a
-            # bot wall served with a 200 and a renamed results key all land
-            # here, and all of them used to be certified -- and cached -- as
-            # absences.
             return AccessBlocker(
                 query=query,
-                coverage=Coverage(queried=queried, errored={source: "unrecognised-response"}),
+                coverage=Coverage(queried=eff_queried, errored={source: "unrecognised-response"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
                 detail=("the response yielded no rows and did not match this source's "
                         "known zero-results shape. It may be an error page, a challenge "
                         "served with a 200, or a changed format. NOT an absence."))
 
-    if archive_as and isinstance(body, (str, bytes, bytearray)):
-        # A custom transport may hand back already-decoded JSON; archiving wants
-        # the bytes as served, and inventing a serialisation would archive
-        # something the source never actually sent.
+    eff_archive = on_valid_capture() if on_valid_capture is not None else archive_rec
+    if archive_as and on_valid_capture is None and isinstance(body, (str, bytes, bytearray)):
         from .archive import archive as _archive
         _archive(body.encode() if isinstance(body, str) else body,
                  archive_as, url, f"proviso:{source}")
 
-    cov = Coverage(queried=queried, responsive=[source], indexes=[index_origin],
-                   elapsed_ms=int((time.time() - t0) * 1000))
+    cov = Coverage(queried=eff_queried, responsive=[source], indexes=[index_origin],
+                   elapsed_ms=elapsed_ms)
 
-    # The source's own sentinel for "nothing here" -- distinct from a parser
-    # that found no rows, which may mean the page shape changed.
+    probe_params = dict(cache_params or {})
+    if gate_token:
+        probe_params["humanomation_gate"] = gate_token
+
+    def _mk_probes(n: int) -> list[Probe]:
+        return [Probe(source=source, endpoint=url, query=query,
+                      params=dict(probe_params), corpus=corpus or searched,
+                      result_count=n, exact_match_supported=exact_match_supported,
+                      at=time.time())]
+
+    eff_caveats = list(caveats or [])
+    sha = str((eff_archive or {}).get("sha256") or "")
+    if gate_token:
+        sha_part = f" (archived sha256:{sha[:12]})." if sha else "."
+        prov_note = f"Captured via humanomation gate {gate_token}{sha_part}"
+        if prov_note not in eff_caveats:
+            eff_caveats.append(prov_note)
+
     if not results:
         marker = "absent_when sentinel" if sentinel else results.marker
+        probes_0 = _mk_probes(0)
         if use_cache:
             store.put(key, source, [], ttl_s=ttl_s,
-                      meta=absence_meta(_probe(0), not_searched, caveats, marker))
-        return verified_absence(query, cov, searched, probes=_probe(0),
-                                not_searched=not_searched, caveats=caveats)
+                      meta=absence_meta(probes_0, not_searched, eff_caveats, marker))
+        return verified_absence(query, cov, searched, probes=probes_0,
+                                not_searched=not_searched, caveats=eff_caveats)
 
-    hit_probes = _probe(len(results))
+    if gate_token:
+        hm_info = {
+            "gate_token": gate_token,
+            "sha256": sha,
+            "path": (eff_archive or {}).get("path"),
+        }
+        for r in results:
+            if r.meta is None:
+                r.meta = {}
+            r.meta["humanomation"] = dict(hm_info)
+
+    hit_probes = _mk_probes(len(results))
     if use_cache:
         try:
+            meta_obj: dict[str, Any] = {"probes": [asdict(p) for p in hit_probes]}
+            if gate_token:
+                meta_obj["humanomation_gate"] = gate_token
             store.put(
                 key,
                 source,
                 [r.__dict__ for r in results],
                 ttl_s=ttl_s,
-                meta={"probes": [asdict(p) for p in hit_probes]},
+                meta=meta_obj,
             )
         except CachePoisoned as e:
-            # Refusing to cache is right, but the caller still asked a question.
-            # Serve this run's results and let the next call re-fetch.
-            #
-            # This must NOT touch coverage: coverage records WHO ANSWERED, not
-            # whether local storage worked. Marking it errored would flip
-            # is_clean and downgrade a legitimate absence to RateLimited --
-            # conflating a cache problem with a retrieval problem, which is the
-            # precise confusion this package exists to prevent.
             cov.cache_write_refused = str(e)
 
     return Hit(query=query, coverage=cov, results=list(results),
                probes=hit_probes)
+
+
+def ingest_captured_body(
+    body: str,
+    *,
+    store: Store,
+    source_context: dict[str, Any],
+    parse: Callable[[str], list[Result]],
+    absent_when=None,
+    verify=None,
+    gate_token: str = "",
+    archive_rec: dict[str, Any] | None = None,
+    on_valid_capture: Callable[[], dict[str, Any] | None] | None = None,
+) -> Outcome:
+    """Parse human-captured response body using full source epistemic rules (no network/limiter)."""
+    from . import browser as _browser, http as _http
+
+    source = str(source_context.get("source") or "unknown")
+    query = str(source_context.get("query") or "")
+    url = str(source_context.get("url") or "")
+
+    # Reject unsolved challenge HTML before attempting source parsing or caching
+    head = (body or "")[:20000]
+    still_challenged = bool(_browser._HUMAN_GATE.search(head) or _browser._GATE_TITLE.search(head[:4000]))
+    blk = _http.detect_blocker(200, body or "")
+    if still_challenged or (blk is not None and blk in _CHALLENGE_BLOCKERS):
+        mech = blk if (blk is not None and blk in _CHALLENGE_BLOCKERS) else Blocker.TURNSTILE
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "still-challenged"}),
+            mechanism=mech,
+            url=url,
+            detail="Captured HTML still contains an unsolved human challenge; pass the gate before capturing.",
+        )
+
+    cparams = dict(source_context.get("cache_params") or {})
+    key = str(source_context.get("cache_key") or cache_key(source, query, **cparams))
+    return _finalize_parsed_body(
+        body,
+        query=query,
+        source=source,
+        url=url,
+        searched=str(source_context.get("searched") or source),
+        parse=parse,
+        store=store,
+        key=key,
+        use_cache=bool(source_context.get("use_cache", True)),
+        ttl_s=int(source_context.get("ttl_s", 86400)),
+        cache_params=cparams,
+        index_origin=str(source_context.get("index_origin") or "n/a"),
+        verify=verify,
+        absent_when=absent_when,
+        exact_match_supported=source_context.get("exact_match_supported"),
+        corpus=str(source_context.get("corpus") or ""),
+        not_searched=list(source_context.get("not_searched") or []),
+        caveats=list(source_context.get("caveats") or []),
+        queried=[source],
+        gate_token=gate_token,
+        archive_rec=archive_rec,
+        on_valid_capture=on_valid_capture,
+    )

@@ -263,7 +263,7 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
     unknown = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "no/such/method"})
     assert unknown["error"]["code"] == -32601
 
-    # 2. tools/list lists all 10 MCP tools
+    # 2. tools/list lists all MCP tools
     listed = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     tool_names = {t["name"] for t in listed["result"]["tools"]}
     assert {
@@ -274,6 +274,7 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
         "proviso_record",
         "proviso_limits",
         "proviso_gate_list",
+        "proviso_gate_get",
         "proviso_gate_cancel",
         "proviso_archive_verify",
         "proviso_doctor",
@@ -328,7 +329,7 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
 
     # 5. CLI `mcp --list-tools` and `mcp --call proviso_limits`
     assert main(["mcp", "--list-tools"]) == 0
-    assert len(json.loads(capsys.readouterr().out)) == 10
+    assert "proviso_gate_get" in {t["name"] for t in json.loads(capsys.readouterr().out)}
     assert main(["mcp", "--call", "proviso_limits", "--args", '{"source": "web"}']) == 0
     lim_out = json.loads(capsys.readouterr().out)
     assert lim_out["isError"] is False

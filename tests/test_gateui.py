@@ -216,3 +216,137 @@ def test_host_check_still_refuses_foreign_names():
             assert srv.raw_post(host) == 403, f"accepted a foreign host {host!r}"
     finally:
         srv.close()
+
+
+def test_gate_loop_closes_hit_via_gateui_and_warms_cache_for_zero_network_replay(tmp_path, monkeypatch):
+    """#8: oscn -> AwaitingHuman -> gateui POST /resume -> Hit persisted + store.cache warmed."""
+    from proviso import mcp_server
+    from proviso.core import browser as core_browser, http as core_http
+    from proviso.core.limits import Limiter
+    from proviso.core.results import AccessBlocker, AwaitingHuman, Blocker, Hit
+    from proviso.sources import oscn
+
+    db_path = tmp_path / "loop_hit.db"
+    arch_dir = tmp_path / "arch_hit"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+    monkeypatch.setenv("PROVISO_ARCHIVE", str(arch_dir))
+
+    # 1. Mock http.fetch to return Cloudflare 403 trigger, and browser.fetch to open real gate via store.create_job
+    monkeypatch.setattr(
+        core_http,
+        "fetch",
+        lambda url, **kw: (None, AccessBlocker(query="Mercer", mechanism=Blocker.CLOUDFLARE, url=url, escalate_to_browser=True)),
+    )
+
+    def _gate_browser(url, *, source, query="", store=None, gate_context=None, **kw):
+        from proviso.core.gates import open_gate
+        ah = open_gate(store, source=source, url=url, query=query, gate_context=gate_context)
+        return None, ah
+
+    monkeypatch.setattr(core_browser, "fetch", _gate_browser)
+
+    with Store(db_path) as st:
+        ah = oscn.search("caddo", lname="Mercer", year=2013, store=st, limiter=Limiter(st))
+        assert isinstance(ah, AwaitingHuman)
+        tok = ah.resume_token
+        assert tok
+
+        # Verify source_context was persisted
+        job = st.get_job(tok)
+        assert job["payload"]["source_context"]["cache_params"]["county"] == "caddo"
+
+        # 2. Submit solved OSCN results HTML via gateui POST /resume
+        solved_html = (
+            "<html><title>OSCN Case Results</title><body>"
+            "<table><tr><td><a href='GetCaseInformation.aspx?db=caddo&number=CF-2013-00001'>CF-2013-00001</a></td>"
+            "<td>01/15/2013</td><td>MERCER, JANE</td><td>CRIMINAL FELONY</td></tr></table>"
+            "<!-- " + ("Mercer caddo padding " * 25) + " --></body></html>"
+        )
+        srv = _Server(st)
+        try:
+            code, raw = srv.post(
+                body=_json.dumps({"token": tok, "body": solved_html}).encode(),
+                origin=f"http://127.0.0.1:{srv.port}",
+            )
+            assert code == 200
+            resp = _json.loads(raw)
+            assert resp["ok"] is True
+            assert resp["outcome"] == "Hit"
+            assert resp["result_count"] == 1
+        finally:
+            srv.close()
+
+        # 3. MCP proviso_gate_get & proviso_gate_list(state="done") inspect completed outcome
+        g_get = mcp_server.call_mcp_tool("proviso_gate_get", {"token": tok}, store=st)
+        assert g_get["isError"] is False
+        g_data = _json.loads(g_get["content"][0]["text"])
+        assert g_data["state"] == "done"
+        assert g_data["result"]["outcome"]["outcome"] == "Hit"
+        assert g_data["result"]["cached"] is True
+
+        g_done = mcp_server.call_mcp_tool("proviso_gate_list", {"state": "done", "source": "oscn"}, store=st)
+        assert len(_json.loads(g_done["content"][0]["text"])["gates"]) == 1
+
+        # 4. Re-running oscn.search with network poisoned replays cached Hit with humanomation provenance
+        def _boom(*a, **k):
+            raise AssertionError("network must not be hit after gateui cached resume")
+
+        monkeypatch.setattr(core_http, "fetch", _boom)
+        replayed = oscn.search("caddo", lname="Mercer", year=2013, store=st, limiter=Limiter(st))
+        assert isinstance(replayed, Hit)
+        assert replayed.coverage.cache_hits == 1
+        assert "CF-2013-00001" in replayed.results[0].title
+        assert replayed.results[0].meta["humanomation"]["gate_token"] == tok
+
+
+def test_gate_loop_verified_absence_and_safety_refusal_via_cli_resume(tmp_path, monkeypatch):
+    """#8: gates.resume parses Found No Records into cached VerifiedAbsence, and refuses bogus/challenge HTML."""
+    from proviso.core import gates
+    from proviso.core.limits import Limiter
+    from proviso.core.results import VerifiedAbsence
+    from proviso.sources import oscn
+
+    db_path = tmp_path / "loop_abs.db"
+    arch_dir = tmp_path / "arch_abs"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+    monkeypatch.setenv("PROVISO_ARCHIVE", str(arch_dir))
+
+    with Store(db_path) as st:
+        url = oscn._url("caddo", "Nonexistent", "", 2013)
+        ah = gates.open_gate(st, source="oscn", url=url, query="Nonexistent caddo 2013")
+        tok = ah.resume_token
+
+        # 1. Safety refusal: challenge page leaves job awaiting_human and does not cache
+        chal_file = tmp_path / "challenge.html"
+        chal_file.write_text("<html><title>Just a moment...</title>Verify you are human turnstile</html>")
+        out_bad, err_bad = gates.resume(st, tok, [str(chal_file)])
+        assert out_bad is None and "challenge" in err_bad.lower()
+        assert st.get_job(tok)["state"] == "awaiting_human"
+
+        # 2. Safety refusal: unrelated 200 HTML without GetCaseInformation or Found No Records refuses & stays open
+        junk_file = tmp_path / "junk.html"
+        junk_file.write_text("<html><body>" + "Unrelated footer navigation " * 25 + "</body></html>")
+        out_junk, err_junk = gates.resume(st, tok, [str(junk_file)])
+        assert out_junk is None and "zero-results shape" in err_junk
+        assert st.get_job(tok)["state"] == "awaiting_human"
+
+        # 3. Positive empty ("Found No Records") closes gate, emits VerifiedAbsence, and warms cache
+        empty_file = tmp_path / "empty.html"
+        empty_file.write_text(
+            "<html><title>OSCN Search</title><body><p>Found No Records matching your criteria.</p>"
+            + " <!-- Nonexistent caddo 2013 --></body></html>"
+        )
+        out_ok, err_ok = gates.resume(st, tok, [str(empty_file)])
+        assert err_ok is None
+        assert isinstance(out_ok, VerifiedAbsence)
+        assert st.get_job(tok)["state"] == "done"
+        assert st.get_job(tok)["result"]["outcome"]["outcome"] == "VerifiedAbsence"
+
+        # Replay with network blocked
+        from proviso.core import http as core_http
+        monkeypatch.setattr(core_http, "fetch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no network")))
+        rep = oscn.search("caddo", lname="Nonexistent", year=2013, store=st, limiter=Limiter(st))
+        assert isinstance(rep, VerifiedAbsence)
+        assert rep.coverage.cache_hits == 1
+        assert any(tok in c for c in rep.caveats)
+

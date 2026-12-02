@@ -20,7 +20,9 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .gates import cancel, list_gates, resume
+from .gates import cancel, list_gates, resolve_gate_parser, resume
+from .results import AccessBlocker, Hit
+from .source import ingest_captured_body
 from .store import Store, open_store
 
 HOST, PORT = "127.0.0.1", 8787
@@ -249,22 +251,74 @@ def _handler(db_path=None):
                 return self._send(200, json.dumps({"ok": False, "message": message}),
                                   "application/json")
 
-            # Archive once, then close this token AND every duplicate of it --
-            # the same search parked twice should cost the operator one solve.
-            rec = archive(body.encode(), f"gate-{token}.html", g["url"],
-                          f"humanomation:gate-ui:{data.get('source', 'paste')}")
-            cleared = 0
+            rec_holder: list[dict] = []
+
+            def _archive_once() -> dict:
+                if not rec_holder:
+                    rec_holder.append(
+                        archive(
+                            body.encode(),
+                            f"gate-{token}.html",
+                            g["url"],
+                            f"humanomation:gate-ui:{data.get('source', 'paste')}",
+                        )
+                    )
+                return rec_holder[0]
+
+            parsed_outcome = None
+            parsed_cached = False
+            open_jobs: list[dict] = []
             for t in [token] + g["also"]:
                 job_cur = store.get_job(t)
                 if job_cur and job_cur["state"] == "awaiting_human":
-                    cleared += 1
-                    store.set_job(t, "done", {"files": [rec], "resumed_at": time.time()})
+                    open_jobs.append(job_cur)
+
+            for job_cur in open_jobs:
+                resolved = resolve_gate_parser(job_cur["source"], job_cur.get("payload") or {})
+                if resolved is not None:
+                    ctx, parse_fn, absent_fn = resolved
+                    out = ingest_captured_body(
+                        body,
+                        store=store,
+                        source_context=ctx,
+                        parse=parse_fn,
+                        absent_when=absent_fn,
+                        gate_token=token,
+                        on_valid_capture=_archive_once,
+                    )
+                    if isinstance(out, AccessBlocker):
+                        return self._send(
+                            200,
+                            json.dumps({"ok": False, "message": out.detail}),
+                            "application/json",
+                        )
+                    parsed_outcome = out
+                    parsed_cached = bool(ctx.get("use_cache", True))
+                    break
+
+            rec = _archive_once()
+            res_payload: dict = {"files": [rec], "resumed_at": time.time()}
+            if parsed_outcome is not None:
+                res_payload["outcome"] = parsed_outcome.to_dict()
+                res_payload["cached"] = parsed_cached
+
+            cleared = 0
+            for job_cur in open_jobs:
+                cleared += 1
+                store.set_job(job_cur["token"], "done", res_payload)
 
             extra = f" Cleared {cleared} gates." if cleared > 1 else ""
-            self._send(200, json.dumps({
-                "ok": True, "sha": rec["sha256"],
+            resp_obj: dict = {
+                "ok": True,
+                "sha": rec["sha256"],
                 "message": f"{message} Archived.{extra}",
-            }), "application/json")
+            }
+            if parsed_outcome is not None:
+                resp_obj["outcome"] = type(parsed_outcome).__name__
+                resp_obj["result_count"] = (
+                    len(parsed_outcome.results) if isinstance(parsed_outcome, Hit) else 0
+                )
+            self._send(200, json.dumps(resp_obj), "application/json")
 
     return H
 

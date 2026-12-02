@@ -666,12 +666,27 @@ class Store:
         try:
             if url and state == "awaiting_human":
                 row = self.conn.execute(
-                    "SELECT token FROM jobs WHERE source=? AND state=? "
+                    "SELECT token, payload FROM jobs WHERE source=? AND state=? "
                     "AND json_extract(payload, '$.url')=? ORDER BY created_at LIMIT 1",
                     (source, state, url)).fetchone()
                 if row:
                     # Refresh updated_at so the queue reflects renewed interest,
                     # but keep the ORIGINAL token: anything already holding it stays valid.
+                    # If the existing job lacked `source_context` and we now have it, enrich it.
+                    new_ctx = (payload or {}).get("source_context")
+                    if new_ctx:
+                        try:
+                            cur_payload = json.loads(row[1]) if row[1] else {}
+                        except Exception:
+                            cur_payload = {}
+                        if isinstance(cur_payload, dict) and not cur_payload.get("source_context"):
+                            cur_payload["source_context"] = new_ctx
+                            self.conn.execute(
+                                "UPDATE jobs SET updated_at=?, payload=? WHERE token=?",
+                                (now, json.dumps(cur_payload), row[0]),
+                            )
+                            self.conn.execute("COMMIT")
+                            return row[0]
                     self.conn.execute("UPDATE jobs SET updated_at=? WHERE token=?",
                                       (now, row[0]))
                     self.conn.execute("COMMIT")
