@@ -485,7 +485,7 @@ def test_transport_failure_is_never_an_absence(label, call, monkeypatch):
 def test_rate_limited_is_never_an_absence(label, call, monkeypatch):
     """A throttled source is tooling-limited, never content-exhausted."""
     class _Exhausted:
-        def reserve(self, source):
+        def reserve(self, source, **kw):
             return False, 60, "simulated budget exhaustion"
 
         def note_outcome(self, *a, **kw):

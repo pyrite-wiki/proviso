@@ -253,7 +253,7 @@ def test_rate_limited_download_is_never_an_absence(tmp_path):
     store, limiter, conn, cache_dir = _kit(tmp_path)
 
     class _Exhausted:
-        def reserve(self, source):
+        def reserve(self, source, **kw):
             return False, 60, "simulated budget exhaustion"
 
         def note_outcome(self, *a, **kw):
