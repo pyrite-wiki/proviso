@@ -287,3 +287,91 @@ def test_doctor_names_env_override(home, monkeypatch):
     monkeypatch.setenv(DB, str(home / "x.db"))
     rep = doctor.collect_diagnostics()
     assert rep["storage"]["db_why"] == "PROVISO_DB is set"
+
+
+# --- settings that live beside the store --------------------------------------
+
+def _legacy_settings(home: Path) -> Path:
+    root = home / ".evidence-search"
+    _touch(root / "limits.conf", "courtlistener = 7/min\n")
+    _touch(root / "allowed_hosts.json", '{"records.example.gov": "county records"}')
+    _touch(root / "enabled-beats.json", '["us-state-local"]')
+    _touch(root / "plugins" / "us-state-local" / "my_portal.json", '{"name": "my_portal"}')
+    _touch(root / "fec_bulk" / "index.db", "not really sqlite")
+    _touch(root / "sanctions_bulk" / "sub" / "x.csv", "a,b")
+    return root
+
+
+def test_migrate_dry_run_lists_every_file(home, capsys):
+    _legacy_store(home)
+    root = _legacy_settings(home)
+    rep = mig.migrate(dry_run=True)
+    dests = {Path(c["to"]).relative_to(home / ".proviso").as_posix() for c in rep["copy"]}
+    assert {"store.db", "limits.conf", "allowed_hosts.json", "enabled-packs.json",
+            "plugins/us-state-local/my_portal.json", "fec_bulk/index.db",
+            "sanctions_bulk/sub/x.csv"} <= dests
+    assert not (home / ".proviso").exists()
+    assert cli.main(["store", "migrate", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert str(root / "limits.conf") in out and "enabled-packs.json" in out
+    assert "fec_bulk/index.db" in out
+
+
+def test_migrate_copies_and_verifies_settings(home):
+    _legacy_store(home)
+    root = _legacy_settings(home)
+    rep = mig.migrate()
+    assert rep["verified"]
+    dest = home / ".proviso"
+    for rel_old, rel_new in [("limits.conf", "limits.conf"),
+                             ("allowed_hosts.json", "allowed_hosts.json"),
+                             ("enabled-beats.json", "enabled-packs.json"),
+                             ("plugins/us-state-local/my_portal.json",
+                              "plugins/us-state-local/my_portal.json"),
+                             ("fec_bulk/index.db", "fec_bulk/index.db"),
+                             ("sanctions_bulk/sub/x.csv", "sanctions_bulk/sub/x.csv")]:
+        assert mig._sha256(dest / rel_new) == mig._sha256(root / rel_old), rel_new
+        assert (root / rel_old).exists()                       # copied, not moved
+    assert not (dest / "enabled-beats.json").exists()          # written under the new name
+
+
+def test_migrate_refuses_when_a_settings_target_exists(home):
+    _legacy_store(home)
+    _legacy_settings(home)
+    _touch(home / ".proviso" / "limits.conf", "mine")
+    with pytest.raises(mig.MigrationError) as e:
+        mig.migrate()
+    assert e.value.code == "target-exists"
+    assert (home / ".proviso" / "limits.conf").read_text() == "mine"
+    assert not (home / ".proviso" / "store.db").exists()
+
+
+def test_migrate_settings_failed_verification_leaves_nothing(home, monkeypatch):
+    _legacy_store(home)
+    _legacy_settings(home)
+    real = mig._sha256
+    def flaky(path):
+        return "bad" if Path(path).name == "limits.conf" and ".migrating" in str(path) else real(path)
+    monkeypatch.setattr(mig, "_sha256", flaky)
+    with pytest.raises(mig.MigrationError) as e:
+        mig.migrate()
+    assert e.value.code == "verify"
+    assert not (home / ".proviso" / "limits.conf").exists()
+
+
+def test_old_enabled_beats_file_is_still_read(home, monkeypatch):
+    from proviso.core import registry
+    monkeypatch.delenv("PROVISO_ENABLED_PACKS_FILE", raising=False)
+    monkeypatch.delenv("PROVISO_ENABLED_PACKS", raising=False)
+    _touch(home / ".proviso" / "enabled-beats.json", '["us-state-local"]')
+    assert "us-state-local" in registry.enabled_packs()
+    _touch(home / ".proviso" / "enabled-packs.json", '["courts-legal"]')
+    assert registry.enabled_packs() == {"courts-legal"}        # the new name wins
+
+
+def test_notice_names_the_removal_release(home, monkeypatch, capsys):
+    _legacy_store(home)
+    monkeypatch.setattr(store_mod, "DEFAULT_DB", store_mod._INITIAL_DEFAULT_DB)
+    store_mod.default_db_path()
+    err = capsys.readouterr().err
+    assert "legacy store support is removed in 0.3.0; run `proviso store migrate`" in err

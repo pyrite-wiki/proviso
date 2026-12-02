@@ -22,6 +22,9 @@ from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 #: first. Proviso reads them only as a fallback, in place; see `resolve_location`.
 LEGACY_ROOTS = (".evidence-search", ".cascade-search")
 
+#: The release that removes legacy-store support (the fallback and its notice).
+LEGACY_REMOVAL_RELEASE = "0.3.0"
+
 #: PROVISO_* variable -> the legacy variables that used to set the same path.
 LEGACY_ENV = {
     "PROVISO_DB": ("EVIDENCE_DB", "CASCADE_DB"),
@@ -96,7 +99,8 @@ def announce_legacy(loc: Location) -> None:
     _announced.add(loc.notice)
     print(
         f"proviso: no ~/.proviso store; using the legacy evidence-search store "
-        f"({loc.notice}) in place. Run `proviso store migrate` to copy it to ~/.proviso.",
+        f"({loc.notice}) in place; legacy store support is removed in "
+        f"{LEGACY_REMOVAL_RELEASE}; run `proviso store migrate` to copy it to ~/.proviso.",
         file=sys.stderr,
     )
 

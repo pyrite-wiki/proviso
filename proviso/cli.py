@@ -994,6 +994,8 @@ def main(argv=None) -> int:
             print(f"  archive: {rep['from']['archive'] or '(none)'} ({rep['archive_files']} files)")
             if rep["tables"]:
                 print("  rows:    " + ", ".join(f"{k}={v}" for k, v in rep["tables"].items()))
+            for item in rep["copy"]:
+                print(f"  {item['from']} -> {item['to']}")
             if rep["dry_run"]:
                 print("Dry run: nothing was written.")
             else:

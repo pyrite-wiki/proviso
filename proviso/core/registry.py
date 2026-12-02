@@ -183,6 +183,12 @@ def enabled_packs() -> set[str]:
             if slug:
                 packs.add(slug)
     cfg = enabled_packs_path()
+    if not cfg.is_file() and not (os.environ.get(ENABLED_PACKS_FILE_ENV) or "").strip():
+        # evidence-search called this file enabled-beats.json; still read it
+        # when it is all there is. Writing always uses the new name.
+        legacy_cfg = cfg.with_name("enabled-beats.json")
+        if legacy_cfg.is_file():
+            cfg = legacy_cfg
     try:
         if cfg.is_file():
             data = json.loads(cfg.read_text())
