@@ -281,7 +281,7 @@ def test_web_serper_and_tavily_post_json_transport_errors_and_news_mode(tmp_path
 
     monkeypatch.setattr(httpx, "post", _conn_err)
     _, out_err = web._post_json("https://example.test", {}, source="web", query="q")
-    assert isinstance(out_err, AccessBlocker) and out_err.mechanism is Blocker.SERVER_ERROR
+    assert isinstance(out_err, AccessBlocker) and out_err.mechanism is Blocker.NETWORK
 
     monkeypatch.setattr(
         httpx,

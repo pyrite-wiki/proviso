@@ -685,6 +685,14 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
             query=query,
             coverage=Coverage(queried=[source], errored={source: "private-url"}),
             mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
+    except httpx.NetworkError as e:
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "network"}),
+            mechanism=Blocker.NETWORK,
+            url=url,
+            detail=str(e),
+        )
     except httpx.TimeoutException as e:
         return None, AccessBlocker(
             query=query,

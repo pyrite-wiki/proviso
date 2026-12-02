@@ -38,6 +38,7 @@ class Blocker(str, Enum):
     WRONG_ID_TYPE = "wrong-identifier-type"       # caller-side: right corpus, wrong key
     USAGE_ERROR = "usage-error"                   # caller-side mistake (unknown source, option or value); nothing was searched
     TIMEOUT = "upstream-timeout"                  # connect/read/pool timeout; NOT a 429 or wall
+    NETWORK = "network-unreachable"               # DNS failure, refused or reset connection, TLS failure; no HTTP response; NOT an absence, and not a block by the site
 
 
 class GateType(str, Enum):
@@ -355,13 +356,13 @@ class AccessBlocker(Outcome):
 
     @property
     def is_wall(self) -> bool:
-        """True when something actively refused us; False for 404s, timeouts, or usage errors.
+        """True when something actively refused us; False for 404s, timeouts, network failures, or usage errors.
 
-        A 404 is not a wall, a slow/timed-out request is not censorship or
+        A 404 is not a wall, a slow/timed-out or unreachable host is not censorship or
         a shared 429 quota limit, and a usage error means the request was
         invalid and nothing was searched.
         """
-        return self.mechanism not in {Blocker.NOT_FOUND, Blocker.TIMEOUT, Blocker.USAGE_ERROR}
+        return self.mechanism not in {Blocker.NOT_FOUND, Blocker.TIMEOUT, Blocker.NETWORK, Blocker.USAGE_ERROR}
 
 
 @dataclass

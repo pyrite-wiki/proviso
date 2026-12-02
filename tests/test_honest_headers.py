@@ -413,3 +413,75 @@ def test_fuzzy_by_design_source_count_stays_citable(capsys):
     out = capsys.readouterr().out
     assert "cite 816" in out and "UNQUOTED" not in out
     assert "counts_citable" not in hit.to_dict()
+
+
+def test_scope_line_drops_web_transport_noise_and_keeps_provider_and_real_filters(capsys):
+    """Web default params (categories=general, pageno=1, format, safesearch, language=all/'')
+    must be omitted from `scope:`, while `provider` and active non-default filters stay."""
+    hit_default = Hit(
+        query="detention contract",
+        coverage=_cov("web"),
+        results=_results(1, source="web"),
+        probes=[
+            Probe(
+                source="web",
+                query="detention contract",
+                params={
+                    "provider": "brave",
+                    "categories": "general",
+                    "pageno": 1,
+                    "format": "json",
+                    "safesearch": 0,
+                    "language": "all",
+                    "limit": 25,
+                },
+                result_count=1,
+                exact_match_supported=False,
+            )
+        ],
+    )
+    _emit(hit_default, as_json=False)
+    lines = capsys.readouterr().out.splitlines()
+    assert "scope:    provider=brave" in lines
+
+    # Empty language is dropped too; non-general categories and specific language are kept.
+    hit_filtered = Hit(
+        query="detention contract",
+        coverage=_cov("web"),
+        results=_results(1, source="web"),
+        probes=[
+            Probe(
+                source="web",
+                query="detention contract",
+                params={
+                    "provider": "serper",
+                    "categories": "news",
+                    "pageno": 2,
+                    "format": "json",
+                    "safesearch": 1,
+                    "language": "es",
+                },
+                result_count=1,
+                exact_match_supported=False,
+            )
+        ],
+    )
+    _emit(hit_filtered, as_json=False)
+    lines_f = capsys.readouterr().out.splitlines()
+    assert "scope:    categories=news, language=es, provider=serper" in lines_f
+
+    hit_empty_lang = Hit(
+        query="detention contract",
+        coverage=_cov("gdelt"),
+        results=_results(1, source="gdelt"),
+        probes=[
+            Probe(
+                source="gdelt",
+                query="detention contract",
+                params={"format": "json", "language": "", "safesearch": 1},
+                result_count=1,
+            )
+        ],
+    )
+    _emit(hit_empty_lang, as_json=False)
+    assert "scope:" not in capsys.readouterr().out
