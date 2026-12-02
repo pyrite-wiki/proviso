@@ -49,7 +49,8 @@ Changelog = "https://github.com/pyrite-wiki/proviso/blob/main/CHANGELOG.md"
 # pure-Python `pypdf`; OCR on scanned PDFs shells out to optional system binaries:
 # `brew install poppler tesseract` / `apt-get install poppler-utils tesseract-ocr`.
 test = ["pytest>=8.0"]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "lxml>=5.0"]
+fast = ["lxml>=5.0"]
 browser = ["playwright>=1.40"]
 
 [project.scripts]

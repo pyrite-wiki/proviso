@@ -18,9 +18,16 @@ parts that matter.
 """
 from __future__ import annotations
 
+import importlib.util
 import re
+import warnings
 
 from bs4 import BeautifulSoup
+
+try:
+    from bs4 import XMLParsedAsHTMLWarning
+except ImportError:  # pragma: no cover
+    XMLParsedAsHTMLWarning = UserWarning  # type: ignore[misc,assignment]
 
 # Cheap, conservative estimate. Good enough to report savings honestly.
 CHARS_PER_TOKEN = 4
@@ -33,34 +40,82 @@ def est_tokens(s: str) -> int:
 
 _CHROME_TAGS = ("script", "style", "nav", "footer", "aside", "noscript", "svg")
 _IXBRL_HIDDEN_TAGS = ("ix:header", "ix:hidden", "ix:resources")
+_IXBRL_LOCAL_NAMES = frozenset({"header", "hidden", "resources"})
+
+
+def has_lxml() -> bool:
+    """Return True when `lxml` is importable for fast HTML/iXBRL parsing."""
+    return importlib.util.find_spec("lxml") is not None
+
+
+def default_html_parser() -> str:
+    """Return `'lxml'` when installed, else stdlib `'html.parser'`."""
+    return "lxml" if has_lxml() else "html.parser"
+
+
+def make_html_soup(html: str, *, parser: str | None = None) -> BeautifulSoup:
+    """Parse HTML/iXBRL using `lxml` HTML builder when available, with safe `html.parser` fallback.
+
+    Always uses an HTML treebuilder (`'lxml'` or `'html.parser'`), NEVER `'xml'` /
+    `'lxml-xml'`, so inline XBRL tags keep their `ix:*` names and malformed HTML
+    recovers cleanly. Strips embedded NUL bytes (`\\x00`) beforehand so libxml2 C
+    strings never truncate mid-document.
+    """
+    clean_html = html.replace("\x00", "") if "\x00" in html else html
+    chosen = parser or default_html_parser()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        if chosen == "lxml":
+            try:
+                return BeautifulSoup(clean_html, "lxml")
+            except Exception:
+                if parser == "lxml":
+                    raise
+                return BeautifulSoup(clean_html, "html.parser")
+        return BeautifulSoup(clean_html, chosen)
 
 
 def _clean_text_from_soup(soup: BeautifulSoup) -> str:
     """Extract readable text in place from an already-parsed soup, stripping chrome & iXBRL hidden tags."""
-    for tag in soup.find_all("header"):
+    # 1. Strip hidden iXBRL metadata blocks FIRST (before generic <header> inspection)
+    for tag in list(soup.find_all(True)):
+        if getattr(tag, "decomposed", False):
+            continue
+        tname = (tag.name or "").lower()
+        tprefix = (getattr(tag, "prefix", None) or "").lower()
+        if tname in _IXBRL_HIDDEN_TAGS or (tprefix == "ix" and tname in _IXBRL_LOCAL_NAMES):
+            tag.decompose()
+
+    # 2. Strip site-level <header> chrome while preserving <article>/<main>/<h1> headers
+    for tag in list(soup.find_all("header")):
         if getattr(tag, "decomposed", False):
             continue
         if tag.find_parent(["article", "main"]) is None and tag.find("h1") is None:
             tag.decompose()
-    for tag in soup(list(_CHROME_TAGS) + list(_IXBRL_HIDDEN_TAGS)):
-        tag.decompose()
+
+    # 3. Strip remaining non-prose chrome tags
+    for tag in list(soup.find_all(list(_CHROME_TAGS))):
+        if not getattr(tag, "decomposed", False):
+            tag.decompose()
+
     text = soup.get_text("\n")
     text = re.sub(r"[ \t]+", " ", text)
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
-def page_text(html: str, max_chars: int = 0) -> str:
+def page_text(html: str, max_chars: int = 0, *, html_parser: str | None = None) -> str:
     """Readable text from HTML, keeping the document's structure.
 
     Removes script/style/nav/header/footer/aside/iXBRL hidden tags -- the parts
     that cost tokens and carry no readable prose for a researcher.
     """
-    text = _clean_text_from_soup(BeautifulSoup(html, "html.parser"))
+    text = _clean_text_from_soup(make_html_soup(html, parser=html_parser))
     return text[:max_chars] if max_chars else text
 
 
 def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
-         is_html: bool = True, max_hits: int = 40) -> list[dict]:
+         is_html: bool = True, max_hits: int = 40,
+         *, html_parser: str | None = None) -> list[dict]:
     """Return matching passages. `max_hits` is PER PATTERN, not global.
 
     Every pattern is always searched to completion, and a pattern that exceeds
@@ -72,7 +127,7 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
     mention <person-h> or a manager roster?' should receive four matching
     lines, not a 90KB page.
     """
-    text = page_text(html_or_text) if is_html else html_or_text
+    text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
     out: list[dict] = []
     # Per-pattern accounting. The cap used to be global with an early `return`,
     # so a first pattern with 40 matches meant later patterns were NEVER
@@ -146,9 +201,9 @@ IDENTIFIERS = {
 
 
 def identifiers(html_or_text: str, kinds: list[str] | None = None,
-                is_html: bool = True) -> dict[str, list[str]]:
+                is_html: bool = True, *, html_parser: str | None = None) -> dict[str, list[str]]:
     """Pull structured identifiers. Deterministic, and far cheaper than reading."""
-    text = page_text(html_or_text) if is_html else html_or_text
+    text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
     found: dict[str, list[str]] = {}
     for kind in (kinds or IDENTIFIERS):
         rx = IDENTIFIERS.get(kind)
@@ -188,13 +243,13 @@ def _tables_from_soup(soup: BeautifulSoup, min_rows: int = 2) -> list[list[list[
     return out
 
 
-def tables(html: str, min_rows: int = 2) -> list[list[list[str]]]:
+def tables(html: str, min_rows: int = 2, *, html_parser: str | None = None) -> list[list[list[str]]]:
     """Extract tables as rows of cells.
 
     Registry and docket pages carry their payload in tables; a worker needs the
     cells, never the markup.
     """
-    return _tables_from_soup(BeautifulSoup(html, "html.parser"), min_rows=min_rows)
+    return _tables_from_soup(make_html_soup(html, parser=html_parser), min_rows=min_rows)
 
 
 def savings(raw: str, extracted: str) -> dict:
@@ -230,6 +285,7 @@ def extract_target(
     min_visible_chars: int = 200,
     http_fetch=None,
     read_pdf_fn=None,
+    html_parser: str | None = None,
 ) -> dict:
     """Fetch a URL or read a local file and extract fields/grep/tables/text.
 
@@ -325,7 +381,7 @@ def extract_target(
                         if isinstance(raw_resp, (bytes, bytearray))
                         else raw_resp
                     )
-                    cached_soup = BeautifulSoup(preview_html, "html.parser")
+                    cached_soup = make_html_soup(preview_html, parser=html_parser)
                     preview_text = _clean_text_from_soup(cached_soup)
                     if len(preview_text) < min_visible_chars:
                         needs_cdp = True
@@ -419,7 +475,7 @@ def extract_target(
     payload: dict = {}
     parsed_tables: list[list[list[str]]] | None = None
     if is_html:
-        soup = cached_soup if (is_url and not use_browser and cached_soup is not None) else BeautifulSoup(raw, "html.parser")
+        soup = cached_soup if (is_url and not use_browser and cached_soup is not None) else make_html_soup(raw, parser=html_parser)
         if want_tables:
             parsed_tables = _tables_from_soup(soup)
         clean_doc = _clean_text_from_soup(soup)
