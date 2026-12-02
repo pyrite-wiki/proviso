@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 
 from proviso import cli, mcp_server
 from proviso.core.builtin_specs import SOURCE_OPTIONS, build_builtin_specs
@@ -206,11 +207,11 @@ def test_mcp_cli_option_aliases_end_to_end(tmp_path, monkeypatch, capsys):
             )
             conn.execute(
                 "INSERT INTO sanctions_indexed_files (list_name, indexed_at, entity_count, alias_count) "
-                "VALUES ('ofac', 1700000000.0, 1, 1)"
+                "VALUES ('ofac', ?, 1, 1)", (time.time(),)
             )
             conn.execute(
                 "INSERT INTO sanctions_indexed_files (list_name, indexed_at, entity_count, alias_count) "
-                "VALUES ('eu', 1700000000.0, 1, 0)"
+                "VALUES ('eu', ?, 1, 0)", (time.time(),)
             )
             conn.commit()
         monkeypatch.setenv("PROVISO_SANCTIONS_DIR", str(bulk_sanc))
