@@ -405,6 +405,66 @@ def check_snapshot_regression(dataset: str, prev_rows: int | None, new_rows: int
         raise SnapshotRegression(dataset, prev_rows, new_rows)
 
 
+# --- upstream schema drift (#44) ---------------------------------------------
+#
+# Bulk sources map upstream columns to index fields at ingest and filter in SQL.
+# A renamed column leaves those fields empty (or drops every row), and every
+# later query is a clean, citable VerifiedAbsence. Each source declares the
+# columns its search reads and refuses a snapshot that lacks them.
+
+#: A key field must be non-empty in at least this fraction of parsed rows.
+SCHEMA_MIN_POPULATED = 0.5
+
+
+class SchemaDrift(ValueError):
+    """An upstream file no longer carries the columns a source's search reads."""
+
+    def __init__(self, dataset: str, missing: list[str] | tuple[str, ...]):
+        self.dataset = dataset
+        self.missing = list(missing)
+        super().__init__(f"{dataset}: upstream schema changed: missing columns {', '.join(self.missing)}")
+
+
+def require_columns(dataset: str, present, required: dict[str, tuple[str, ...]]) -> None:
+    """Raise `SchemaDrift` unless, for every logical field in `required`, one of its accepted column names is in `present`.
+
+    `required` maps a display name (the upstream header we expect) to the
+    accepted, already-normalised column names.
+    """
+    have = set(present or ())
+    missing = [label for label, accepted in required.items() if not (have & set(accepted))]
+    if missing:
+        raise SchemaDrift(dataset, missing)
+
+
+def require_populated(dataset: str, total_rows: int, populated: dict[str, int], *,
+                      min_fraction: float = SCHEMA_MIN_POPULATED) -> None:
+    """Raise `SchemaDrift` when a key field is non-empty in fewer than `min_fraction` of `total_rows`.
+
+    `populated` maps a key field's display name to the number of rows where it
+    was non-empty. Zero input rows is not drift (emptiness is judged elsewhere).
+    """
+    if total_rows <= 0:
+        return
+    thin = [
+        f"{label} (non-empty in {n}/{total_rows} rows)"
+        for label, n in populated.items()
+        if n < total_rows * min_fraction
+    ]
+    if thin:
+        raise SchemaDrift(dataset, thin)
+
+
+def schema_drift_outcome(query: str, source: str, url: str, exc: SchemaDrift) -> AccessBlocker:
+    return AccessBlocker(
+        query=query,
+        coverage=Coverage(queried=[source], errored={source: "schema-drift"}),
+        mechanism=Blocker.SERVER_ERROR,
+        url=url,
+        detail=f"{exc} -- NOT an absence.",
+    )
+
+
 def snapshot_regression_outcome(query: str, source: str, url: str,
                                 exc: SnapshotRegression) -> AccessBlocker:
     return AccessBlocker(

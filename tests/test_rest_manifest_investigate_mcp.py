@@ -459,7 +459,7 @@ def test_put_record_coverage_across_drivers_and_bulk_sources(tmp_path, monkeypat
 
     # fara
     fdir = tmp_path / "f_rec"
-    fara.index_fara_rows(fara.conn_for(fdir), fara.parse_fara_payload('"Foreign Principal","Registration Number","Registrant Name"\n"Gov X","555","Lobby Y"\n'))
+    fara.index_fara_rows(fara.conn_for(fdir), fara.parse_fara_payload('"Foreign Principal","Country/Location Represented","Registration Number","Registrant Name"\n"Gov X","X","555","Lobby Y"\n'))
     f_out = fara.search("Gov X", store=s, limiter=L, cache_dir=fdir, use_cache=False)
     assert s.get_record(f_out.results[0].meta["record_id"])["payload"]["reg_number"] == "555"
 

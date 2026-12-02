@@ -15,6 +15,7 @@ import re
 import sqlite3
 
 from ..core.bulk import (
+    SchemaDrift,
     SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
@@ -30,6 +31,9 @@ from ..core.bulk import (
     mark_bulk_indexed,
     open_index_db,
     refuse_snapshot,
+    require_columns,
+    require_populated,
+    schema_drift_outcome,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -42,7 +46,7 @@ from ..core.store import Store, open_store
 
 SOURCE = "brokers"
 STATE_FEEDS = {
-    "CA": "https://cppa.ca.gov/data_broker_registry/data_brokers.csv",
+    "CA": "https://cppa.ca.gov/data_broker_registry/registry.csv",
     "VT": "https://sos.vermont.gov/media/databrokers.csv",
     "TX": "https://www.sos.state.tx.us/statdoc/data-brokers.csv",
     "OR": "https://dfr.oregon.gov/business/reg/Documents/data-brokers.csv",
@@ -94,6 +98,15 @@ CREATE INDEX IF NOT EXISTS idx_brokers_norm ON data_brokers(name_norm);
 """
 
 
+#: The broker name is the one column every state registry must carry: the
+#: search matches on it (DBA and website are optional per state). Accepted
+#: normalised header keys; a CSV without any of them is schema drift (#44).
+REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "Broker Name": ("broker_name", "business_name", "name", "organization_name", "legal_name",
+                    "data_broker_name"),
+}
+
+
 def normalize_broker_name(name: str) -> str:
     s = _LEGAL_SUFFIX_RE.sub(" ", (name or "").lower())
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
@@ -114,6 +127,7 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
         if not isinstance(data, dict) or "brokers" not in data or not isinstance(data["brokers"], list):
             raise ValueError("data-brokers JSON missing `brokers` list")
         out: list[dict] = []
+        n_json = sum(1 for row in data["brokers"] if isinstance(row, dict))
         for row in data["brokers"]:
             if not isinstance(row, dict):
                 continue
@@ -131,6 +145,7 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
                     "website": str(row.get("website") or ""),
                     "address": str(row.get("address") or ""),
                 })
+        require_populated(f"{default_state} data-broker registry", n_json, {"Broker Name": len(out)})
         return out
 
     if "\x00" in text:
@@ -138,18 +153,23 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
     try:
         reader = csv.DictReader(io.StringIO(text))
         headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_"): h for h in (reader.fieldnames or []) if h}
-        name_col = next((headers[k] for k in ("broker_name", "business_name", "name", "organization_name", "legal_name") if k in headers), None)
-        if not name_col:
-            raise ValueError(f"Unrecognized data-broker CSV headers: {reader.fieldnames}")
-        dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name") if k in headers), None)
-        reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number") if k in headers), None)
+        require_columns(f"{default_state} data-broker registry CSV", headers, REQUIRED_COLUMNS)
+        name_col = next(headers[k] for k in REQUIRED_COLUMNS["Broker Name"] if k in headers)
+        dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name",
+                                              "doing_business_as_dba_if_applicable") if k in headers), None)
+        reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number", "broker_id") if k in headers), None)
         dt_col = next((headers[k] for k in ("registration_date", "reg_date", "effective_date", "date_registered") if k in headers), None)
-        web_col = next((headers[k] for k in ("website", "url", "domain", "website_url") if k in headers), None)
+        web_col = next((headers[k] for k in ("website", "url", "domain", "website_url", "data_broker_primary_website") if k in headers), None)
         st_col = next((headers[k] for k in ("state", "registry_state") if k in headers), None)
-        addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address") if k in headers), None)
+        addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address",
+                                                   "data_broker_primary_street_address") if k in headers), None)
 
         out = []
+        total = 0
         for row in reader:
+            if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
+                continue
+            total += 1
             nm = str(row.get(name_col) or "").strip()
             if not nm:
                 continue
@@ -167,6 +187,7 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
             })
     except csv.Error as e:
         raise ValueError(f"invalid data-brokers CSV payload: {e}") from e
+    require_populated(f"{default_state} data-broker registry", total, {"Broker Name": len(out)})
     return out
 
 
@@ -275,6 +296,12 @@ def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path
                 progress_cb(f"[{SOURCE}] {exc}")
             return _fail(refuse_snapshot(conn, limiter, SOURCE, f"brokers:{st_code}",
                                          snapshot_regression_outcome(query, SOURCE, STATE_FEEDS[st_code], exc),
+                                         body or ""))
+        except SchemaDrift as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, f"brokers:{st_code}",
+                                         schema_drift_outcome(query, SOURCE, STATE_FEEDS[st_code], exc),
                                          body or ""))
         except ValueError as e:
             return _fail(refuse_snapshot(conn, limiter, SOURCE, f"brokers:{st_code}", AccessBlocker(
