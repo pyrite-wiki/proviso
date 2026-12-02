@@ -1719,7 +1719,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"source:   OCR ({_pdf_provenance['pages_ocred']} pages) "
                           f"-- NOT verbatim, NOT human-verified")
                 else:
-                    print(f"source:   PDF text layer ({_pdf_provenance.get('chars', 0):,} chars, exact)")
+                    _via = f", {_pdf_provenance['backend']}" if _pdf_provenance.get("backend") else ""
+                    print(f"source:   PDF text layer ({_pdf_provenance.get('chars', 0):,} chars, exact{_via})")
             _delta = (f"{stats['reduction_pct']}% reduction" if not stats.get("expanded")
                       else f"EXPANDED by {stats['extracted_tokens_est'] - stats['raw_tokens_est']:,} tok "
                            f"-- the source was already small")

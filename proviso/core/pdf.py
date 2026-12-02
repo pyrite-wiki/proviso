@@ -29,8 +29,14 @@ from pathlib import Path
 TEXT_LAYER_MIN_CHARS = 200
 
 
+_INSTALL_OCR_HINT = (
+    "Install OCR binaries — macOS: `brew install poppler tesseract` | "
+    "Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`."
+)
+
+
 class PdfToolMissing(RuntimeError):
-    """A required binary is not installed."""
+    """A required binary or library is not installed."""
 
 
 class PdfReadFailed(RuntimeError):
@@ -41,11 +47,71 @@ def have(tool: str) -> bool:
     return shutil.which(tool) is not None
 
 
+def have_pypdf() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pypdf") is not None
+
+
+def active_text_backend() -> str | None:
+    if have("pdftotext"):
+        return "pdftotext"
+    if have_pypdf():
+        return "pypdf"
+    return None
+
+
+def _pypdf_text_layer(path: Path) -> str:
+    """Extract embedded PDF text layer via pure-Python `pypdf`."""
+    import logging
+    import warnings
+    try:
+        import pypdf
+        from pypdf.errors import PyPdfError
+    except ImportError as e:
+        raise PdfToolMissing(
+            "Neither `pdftotext` (poppler) nor Python package `pypdf` is installed. "
+            "Install `pypdf` (`pip install pypdf`) or poppler (`brew install poppler` / "
+            "`sudo apt-get install poppler-utils`)."
+        ) from e
+
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reader = pypdf.PdfReader(str(path), strict=False)
+            if reader.is_encrypted:
+                try:
+                    dec_res = reader.decrypt("")
+                except Exception as dec_err:
+                    raise PdfReadFailed(
+                        f"{path.name} is encrypted and could not be decrypted ({dec_err}). "
+                        "The document was NOT read."
+                    ) from dec_err
+                if not dec_res:
+                    raise PdfReadFailed(
+                        f"{path.name} is password-protected; embedded text cannot be read."
+                    )
+            pages_txt: list[str] = []
+            for page in reader.pages:
+                try:
+                    txt = page.extract_text(extraction_mode="layout")
+                except Exception:
+                    txt = page.extract_text()
+                pages_txt.append(txt or "")
+            return "\f".join(pages_txt)
+    except (PdfReadFailed, PdfToolMissing):
+        raise
+    except (PyPdfError, OSError, ValueError, KeyError, IndexError, TypeError, RecursionError) as e:
+        raise PdfReadFailed(
+            f"pypdf could not parse {path.name} ({type(e).__name__}: {e}). "
+            "The PDF stream is corrupt or unsupported; this is NOT an empty document."
+        ) from e
+
+
 def text_layer(path: Path, timeout: int = 120) -> str:
     """Extract the embedded text layer. Exact, fast, lossless."""
     if not have("pdftotext"):
-        raise PdfToolMissing(
-            "pdftotext not found. Install poppler: brew install poppler")
+        return _pypdf_text_layer(path)
     try:
         r = subprocess.run(["pdftotext", "-layout", str(path), "-"],
                            capture_output=True, timeout=timeout)
@@ -58,6 +124,13 @@ def text_layer(path: Path, timeout: int = 120) -> str:
             f"pdftotext timed out after {timeout}s on {path.name}. The text layer "
             "was NOT read; this says nothing about what the document contains."
         ) from e
+    if r.returncode != 0 and not r.stdout.strip():
+        err_detail = r.stderr.decode("utf-8", errors="replace").strip()
+        raise PdfReadFailed(
+            f"pdftotext failed on {path.name} (exit {r.returncode}"
+            + (f": {err_detail}" if err_detail else "")
+            + "). The document was NOT read."
+        )
     return r.stdout.decode("utf-8", errors="replace")
 
 
@@ -114,15 +187,34 @@ def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
     provenance['source'] is 'text-layer' or 'ocr'. When it is 'ocr', the text
     was never human-verified and every artifact derived from it must say so.
     """
+    backend = active_text_backend() or "custom"
     txt = text_layer(path)
     if len(txt.strip()) >= TEXT_LAYER_MIN_CHARS:
-        return txt, {"source": "text-layer", "ocr": False, "human_verified": False,
-                     "chars": len(txt)}
+        return txt, {
+            "source": "text-layer",
+            "backend": backend,
+            "ocr": False,
+            "human_verified": True,
+            "chars": len(txt),
+        }
 
-    prov = {"source": "none", "ocr": False, "human_verified": False,
-            "text_layer_chars": len(txt.strip())}
+    prov = {
+        "source": "none",
+        "backend": backend,
+        "ocr": False,
+        "human_verified": False,
+        "text_layer_chars": len(txt.strip()),
+    }
     if not allow_ocr:
         return txt, prov
+
+    missing_ocr = [t for t in ("pdftoppm", "tesseract") if not have(t)]
+    if missing_ocr:
+        raise PdfToolMissing(
+            f"Scanned/image-only PDF ({prov['text_layer_chars']} embedded text chars < "
+            f"{TEXT_LAYER_MIN_CHARS} threshold via {backend}), and OCR binary "
+            f"{', '.join(missing_ocr)} is not installed. {_INSTALL_OCR_HINT}"
+        )
 
     ocr_txt, ocr_prov = ocr(path, max_pages=max_pages)
     prov.update(ocr_prov)

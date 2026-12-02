@@ -97,3 +97,129 @@ def test_remote_pdf_is_refetched_as_bytes(monkeypatch):
     from proviso.core import extract
     src = inspect.getsource(extract.extract_target)
     assert "binary=True" in src, "remote PDF path must re-fetch as bytes"
+
+
+def _make_minimal_pdf(lines: list[str]) -> bytes:
+    """Construct a valid single-page ASCII PDF with embedded Helvetica text (zero external deps)."""
+    ops = ["BT", "/F1 11 Tf", "72 740 Td", "14 TL"]
+    for ln in lines:
+        esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        ops.append(f"({esc}) Tj T*")
+    ops.append("ET")
+    stream = ("\n".join(ops) + "\n").encode("latin1")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"endstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for idx, body in enumerate(objs, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{idx} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref_off = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n".encode("ascii"))
+    return bytes(buf)
+
+
+def test_pypdf_fallback_extracts_born_digital_pdf_when_pdftotext_missing(tmp_path, monkeypatch):
+    """When `pdftotext` is absent, pure-Python `pypdf` extracts exact text with `human_verified=True`."""
+    lines = [
+        "SEC. 11101. CONTRACT AUTHORIZATION 70CDCR26FR0000001 Amount $313,769,023",
+        "Federal contractor performance record verbatim identifier verification paragraph.",
+        "Additional statutory findings and audit documentation preserved cleanly across lines.",
+        "District court filing reference 5:21-cv-02497-EJD under procurement docket review.",
+    ]
+    p = tmp_path / "contract.pdf"
+    p.write_bytes(_make_minimal_pdf(lines))
+
+    monkeypatch.setattr(pdf, "have", lambda tool: False)
+    txt, prov = pdf.read(p, allow_ocr=False)
+    assert prov["source"] == "text-layer"
+    assert prov["backend"] == "pypdf"
+    assert prov["ocr"] is False
+    assert prov["human_verified"] is True
+    assert "70CDCR26FR0000001" in txt
+    assert "$313,769,023" in txt
+
+
+def test_pdftotext_preferred_when_available(tmp_path, monkeypatch):
+    """`pdftotext` stays the primary text-layer backend when present on PATH."""
+    p = tmp_path / "fake.pdf"
+    p.write_bytes(b"%PDF-1.4\n")
+    called_pypdf = []
+
+    monkeypatch.setattr(pdf, "have", lambda tool: tool == "pdftotext")
+    monkeypatch.setattr(pdf, "_pypdf_text_layer", lambda path: called_pypdf.append(path) or "")
+
+    class _Proc:
+        returncode = 0
+        stdout = ("Verbatim pdftotext output line " * 20).encode("utf-8")
+        stderr = b""
+
+    monkeypatch.setattr(pdf.subprocess, "run", lambda *a, **k: _Proc())
+    txt, prov = pdf.read(p, allow_ocr=False)
+    assert prov["source"] == "text-layer"
+    assert prov["backend"] == "pdftotext"
+    assert prov["ocr"] is False
+    assert prov["human_verified"] is True
+    assert not called_pypdf
+
+
+def test_scanned_pdf_without_ocr_binaries_returns_actionable_install_blocker(tmp_path, monkeypatch):
+    """Scanned/stub PDF (<200 chars) without OCR binaries fails closed with macOS & Ubuntu hints."""
+    p = tmp_path / "stamp.pdf"
+    p.write_bytes(_make_minimal_pdf(["STAMP"]))
+    monkeypatch.setattr(pdf, "have", lambda tool: False)
+
+    txt, prov, blk = pdf.read_with_outcome(p, str(p), allow_ocr=True)
+    assert txt is None and prov is None
+    assert blk is not None
+    assert "brew install poppler tesseract" in blk.detail
+    assert "apt-get install poppler-utils tesseract-ocr" in blk.detail
+
+
+def test_owner_encrypted_pdf_reads_cleanly_and_user_encrypted_pdf_blocks(tmp_path, monkeypatch):
+    """Empty-user-password (owner-locked) PDFs decrypt cleanly; user-password PDFs block."""
+    import io
+    import pypdf
+
+    raw = _make_minimal_pdf([
+        "SEC. 11101. OWNER ENCRYPTED FILING 70CDCR26FR0000001 Amount $313,769,023",
+        "Preserves embedded text when permissions are owner-restricted with empty user password.",
+        "Must decrypt cleanly without falling back to lossy OCR or failing falsely.",
+    ])
+
+    def _encrypt_pdf(user_pw: str, owner_pw: str) -> bytes:
+        r = pypdf.PdfReader(io.BytesIO(raw))
+        w = pypdf.PdfWriter()
+        w.append(r)
+        w.encrypt(user_password=user_pw, owner_password=owner_pw, algorithm="RC4-128")
+        out = io.BytesIO()
+        w.write(out)
+        return out.getvalue()
+
+    monkeypatch.setattr(pdf, "have", lambda tool: False)
+
+    owner_only = tmp_path / "owner_locked.pdf"
+    owner_only.write_bytes(_encrypt_pdf("", "court-owner-secret"))
+    txt, prov, blk = pdf.read_with_outcome(owner_only, str(owner_only), allow_ocr=True)
+    assert blk is None
+    assert prov["source"] == "text-layer"
+    assert prov["backend"] == "pypdf"
+    assert prov["human_verified"] is True
+    assert "70CDCR26FR0000001" in txt
+
+    user_locked = tmp_path / "user_locked.pdf"
+    user_locked.write_bytes(_encrypt_pdf("top-secret-password", "owner-secret"))
+    txt2, prov2, blk2 = pdf.read_with_outcome(user_locked, str(user_locked), allow_ocr=True)
+    assert txt2 is None and prov2 is None
+    assert blk2 is not None
+    assert blk2.coverage.errored == {"extract": "pdf-read-failed"}
+    assert "password-protected" in blk2.detail
