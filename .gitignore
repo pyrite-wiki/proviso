@@ -8,3 +8,5 @@ __pycache__/
 uv.lock
 deploy/.obscura/
 .coverage
+# Raw friction notes are private; see docs/feedback.md
+FEEDBACK.local.md

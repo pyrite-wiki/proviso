@@ -4,6 +4,13 @@ All notable changes to `proviso` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- **Friction log.** A documented, private-by-default destination for usability friction: `FEEDBACK.local.md` in the working directory (gitignored), or the path in `PROVISO_FEEDBACK`. `FEEDBACK.example.md` is the template, `docs/feedback.md` the protocol (what you tried, what happened, what you expected, severity; public reports go to GitHub issues, redacted, via the new `friction` issue template).
+- **`proviso feedback "text" [--severity low|medium|high]`** appends a timestamped entry (created `0600`; warns if the destination is in a git checkout that would track it). It never opens the store.
+- The bundled `proviso-usage` skill points agents at this protocol.
+
 ## [0.1.0a1] - 2026-12-01
 
 ### Added

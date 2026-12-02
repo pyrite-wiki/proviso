@@ -17,6 +17,7 @@ When adding or modifying a source:
 Use the GitHub issue templates in `.github/ISSUE_TEMPLATE/`:
 
 - **`false-negative.md` (highest priority):** Include the exact command, full outcome/coverage output, the URL/query showing the record exists, and what you were investigating when the wrong identifier or endpoint failed.
+- **`friction.md`:** Usability friction that did not produce a wrong answer. Redact first; the private-log protocol is in [docs/feedback.md](docs/feedback.md).
 - **`new-source.md`:** Name the concrete research question the source answers, its access shape, and what a scoped absence means.
 
 ## Tests & packaging checks
