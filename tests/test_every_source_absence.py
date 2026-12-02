@@ -834,3 +834,225 @@ def test_non_solicitation_queries_still_reach_the_api(monkeypatch, query):
                     use_cache=False)
     assert posted, f"{query!r} never reached the API"
     assert not isinstance(out, VerifiedAbsence)
+
+
+# --- Issue #44: renamed upstream row fields must never become VerifiedAbsence -
+
+def _prefix_keys(row: dict, prefix: str = "x_") -> dict:
+    return {f"{prefix}{k}": v for k, v in row.items()}
+
+
+def _guarded_kev(**kw):
+    from proviso.sources import kev
+    return kev.search("Ivanti", **kw)
+
+
+def _guarded_lda_bill(**kw):
+    from proviso.sources import lda
+    return lda.search(client_name="Purdue", bill="H.R. 2994", **kw)
+
+
+def _guarded_nonprofit_by_ein_year(**kw):
+    from proviso.sources import nonprofit
+    return nonprofit.by_ein("52-2166327", year=2024, **kw)
+
+
+def _guarded_samgov_attachments(**kw):
+    from proviso.sources import samgov
+    return samgov.attachments("opp123", **kw)
+
+
+def _guarded_osv_search(**kw):
+    from proviso.sources import osv
+    return osv.search("jinja2", ecosystem="PyPI", version="2.4.1", epss=False, **kw)
+
+
+def _guarded_osv_lockfile(**kw):
+    from proviso.sources import osv
+    req = pathlib.Path(tempfile.mkdtemp()) / "requirements.txt"
+    req.write_text("jinja2==2.4.1\n", encoding="utf-8")
+    return osv.query_lockfile(req, epss=False, **kw)
+
+
+def _guarded_sec_roster(**kw):
+    from proviso.sources import sec
+    return sec.submissions("CoreCivic", **kw)
+
+
+def _guarded_sec_forms(**kw):
+    from proviso.sources import sec
+    return sec.submissions("0001070985", forms="10-K", **kw)
+
+
+def _guarded_courtlistener_docket_grep(**kw):
+    from proviso.sources import courtlistener
+    return courtlistener.docket("dcd:1:26-cv-01352", grep_pattern="INJUNCTION", **kw)
+
+
+_GUARDED_RENAMED_PAYLOADS = [
+    (
+        "kev.search",
+        _guarded_kev,
+        lambda: {
+            "title": "CISA KEV",
+            "vulnerabilities": [
+                _prefix_keys({
+                    "cveID": f"CVE-2024-{i:04d}",
+                    "vendorProject": "Ivanti",
+                    "product": "Connect Secure",
+                    "vulnerabilityName": "Command Injection",
+                    "shortDescription": "Critical bug",
+                    "knownRansomwareCampaignUse": "Known",
+                })
+                for i in range(50)
+            ],
+        },
+    ),
+    (
+        "lda.search[bill]",
+        _guarded_lda_bill,
+        lambda: {
+            "count": 50,
+            "next": None,
+            "previous": None,
+            "results": [
+                _prefix_keys({
+                    "filing_uuid": f"uuid-{i}",
+                    "lobbying_activities": [{"description": "H.R. 2994"}],
+                })
+                for i in range(50)
+            ],
+        },
+    ),
+    (
+        "nonprofit.by_ein[year]",
+        _guarded_nonprofit_by_ein_year,
+        lambda: {
+            "organization": {"ein": 522166327, "name": "DONORS TRUST INC"},
+            "filings_with_data": [
+                _prefix_keys({"tax_prd_yr": 2024, "formtype": 0, "totrevenue": 1000})
+                for _ in range(50)
+            ],
+            "filings_without_data": [],
+        },
+    ),
+    (
+        "samgov.attachments",
+        _guarded_samgov_attachments,
+        lambda: {
+            "_embedded": {
+                "opportunityAttachmentList": [
+                    _prefix_keys({
+                        "attachments": [{"resourceId": f"res-{i}", "name": "sow.pdf"}],
+                    })
+                    for i in range(50)
+                ]
+            }
+        },
+    ),
+    (
+        "osv.search",
+        _guarded_osv_search,
+        lambda: {
+            "results": [{
+                "vulns": [
+                    _prefix_keys({"id": f"GHSA-0000-0000-{i:04d}", "modified": "2026-01-01T00:00:00Z"})
+                    for i in range(50)
+                ]
+            }]
+        },
+    ),
+    (
+        "osv.query_lockfile",
+        _guarded_osv_lockfile,
+        lambda: {
+            "results": [{
+                "vulns": [
+                    _prefix_keys({"id": f"GHSA-0000-0000-{i:04d}", "modified": "2026-01-01T00:00:00Z"})
+                    for i in range(50)
+                ]
+            }]
+        },
+    ),
+    (
+        "sec.submissions[roster]",
+        _guarded_sec_roster,
+        lambda: {
+            str(i): {"cik_str": 100000 + i, "x_ticker": f"T{i:04d}", "x_title": "CORECIVIC, INC."}
+            for i in range(1050)
+        },
+    ),
+    (
+        "sec.submissions[forms]",
+        _guarded_sec_forms,
+        lambda: {
+            "name": "CORECIVIC, INC.",
+            "filings": {
+                "recent": {
+                    "accessionNumber": [f"0001070985-26-{i:06d}" for i in range(50)],
+                    "x_form": ["10-K"] * 50,
+                }
+            },
+        },
+    ),
+    (
+        "courtlistener.docket[grep]",
+        _guarded_courtlistener_docket_grep,
+        lambda: {
+            "count": 1,
+            "results": [{
+                "docket_id": 73218916,
+                "caseName": "Common Cause v. DOJ",
+                "docketNumber": "1:26-cv-01352",
+                "dateModified": "2026-09-18",
+                "recap_documents": [
+                    _prefix_keys({
+                        "entry_number": i,
+                        "date_filed": "2026-09-16",
+                        "description": "MOTION FOR PRELIMINARY INJUNCTION",
+                    })
+                    for i in range(50)
+                ],
+            }],
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "label,call,make_payload",
+    _GUARDED_RENAMED_PAYLOADS,
+    ids=[row[0] for row in _GUARDED_RENAMED_PAYLOADS],
+)
+def test_renamed_row_fields_are_never_an_absence(label, call, make_payload, no_network):
+    """Guarded sources that filter rows client-side must never turn 50 renamed-key rows into VerifiedAbsence.
+
+    Before issue #44, client-side filters read row keys with `.get()`, silently
+    dropped every row when upstream renamed the schema, and certified a clean
+    `VerifiedAbsence` over rows proviso never actually searched.
+    """
+    import json as _json
+
+    body = _json.dumps(make_payload())
+    _patch_fetch(
+        no_network,
+        lambda url, *, source, query="", **kw: (
+            ("<html><body></body></html>", None)
+            if (label == "courtlistener.docket[grep]" and "/api/rest/v4/search/" not in url)
+            else (body, None)
+        ),
+    )
+    import proviso.sources.osv as osv_src
+    no_network.setattr(
+        osv_src,
+        "post_json",
+        lambda url, pl, *, source, query="", **kw: (body, None),
+    )
+
+    out = call(use_cache=False)
+    assert not isinstance(out, VerifiedAbsence), (
+        f"{label} certified VerifiedAbsence over 50 rows whose keys were all renamed: {out}"
+    )
+    assert isinstance(out, AccessBlocker), (
+        f"{label} expected AccessBlocker on renamed row schema, got {type(out).__name__}: {out}"
+    )

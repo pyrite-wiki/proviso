@@ -26,7 +26,7 @@ from ..core.archive import archive
 from ..core.http import fetch
 from ..core.limits import Limiter
 from ..core.results import Blocker, Result
-from ..core.source import RecognizedEmpty, Unanswerable, run_source
+from ..core.source import RecognizedEmpty, Unanswerable, require_row_fields, run_source
 from ..core.store import Store, open_store
 
 SOURCE = "samgov"
@@ -289,6 +289,7 @@ def attachments(opp_id: str, download: bool = False,
             att_groups = (emb or {}).get("opportunityAttachmentList") or d.get("opportunityAttachmentList") or []
             if not isinstance(att_groups, list):
                 raise ValueError("`opportunityAttachmentList` is not a list")
+            require_row_fields(att_groups, ("attachments", "resourceId"), source=SOURCE, any_of=True)
             files: list[dict] = []
             for g in att_groups:
                 if isinstance(g, dict) and isinstance(g.get("attachments"), list):

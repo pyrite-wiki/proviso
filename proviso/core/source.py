@@ -90,6 +90,42 @@ def json_rows(data, key: str = "results", total_key: str | None = "count"):
                                            if total_key and total is not None else ""))
 
 
+def require_row_fields(rows, required: tuple[str, ...], *, source: str,
+                       min_fraction: float = 0.5, any_of: bool = False) -> None:
+    """Fail closed when upstream renames the row fields client-side filters read.
+
+    Sources that download a list of rows and filter them in Python with
+    ``row.get("field")`` silently drop every row if upstream renames a key,
+    turning a schema change into a ``RecognizedEmpty`` / ``VerifiedAbsence``.
+    Checking key presence across dict rows before filtering turns a renamed
+    schema into ``ValueError`` (which ``run_source`` reports as an
+    ``AccessBlocker``) instead of a silent false negative.
+
+    A key counts as present when it exists in the row dict even if its value
+    is empty or ``None`` (a missing key is the schema signal; an empty value
+    is not). Zero dict rows is a no-op so each source's existing empty-corpus
+    handling stays in charge.
+    """
+    n = 0
+    n_ok = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        n += 1
+        if any_of:
+            ok = any(k in r for k in required)
+        else:
+            ok = all(k in r for k in required)
+        if ok:
+            n_ok += 1
+    if n == 0:
+        return
+    if (n_ok / n) < min_fraction:
+        raise ValueError(
+            f"{source}: {n_ok}/{n} rows carry {required} -- upstream row schema changed; NOT an absence"
+        )
+
+
 def is_single_quoted_phrase(query: str) -> bool:
     """True when `query` is wrapped as a single exact phrase `"..."` with no inner quotes."""
     q = (query or "").strip()

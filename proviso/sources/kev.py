@@ -17,7 +17,7 @@ from urllib.parse import urlencode
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
 from ..core.results import Result
-from ..core.source import RecognizedEmpty, json_rows, run_source
+from ..core.source import RecognizedEmpty, json_rows, require_row_fields, run_source
 from ..core.store import Store, open_store
 
 SOURCE = "kev"
@@ -48,6 +48,11 @@ def _parse_kev(body: str, *, query: str, vendor: str | None, product: str | None
     rows = json_rows(data, "vulnerabilities", total_key=None)
     if isinstance(rows, RecognizedEmpty):
         return rows
+
+    require_row_fields(rows, ("cveID",), source=SOURCE)
+    require_row_fields(rows, ("vendorProject", "product"), source=SOURCE, any_of=True)
+    if ransomware_only:
+        require_row_fields(rows, ("knownRansomwareCampaignUse",), source=SOURCE)
 
     q_low = (query or "").strip().lower()
     v_low = (vendor or "").strip().lower()

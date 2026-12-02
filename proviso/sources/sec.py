@@ -32,6 +32,7 @@ from ..core.source import (
     Unanswerable,
     ensure_exact_phrase,
     is_single_quoted_phrase,
+    require_row_fields,
     run_source,
 )
 from ..core.store import Store, cache_key, open_store
@@ -247,6 +248,7 @@ def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
                 raise ValueError(f"expected JSON object or list, got {type(raw).__name__}")
             vals = list(raw.values()) if isinstance(raw, dict) else raw
             dict_entries = [r for r in vals if isinstance(r, dict)]
+            require_row_fields(dict_entries, ("cik_str", "ticker", "title"), source=SOURCE)
             roster = [
                 {"cik": f"{int(r['cik_str']):010d}",
                  "ticker": str(r.get("ticker") or "").upper(),
@@ -354,6 +356,14 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
 
             if not acc_list:
                 return RecognizedEmpty(f"CIK {cik} ({name}): filings.recent.accessionNumber: []")
+            if want_forms and (
+                not isinstance(recent.get("form"), list)
+                or len(recent["form"]) < len(acc_list) * 0.5
+            ):
+                raise ValueError(
+                    f"{SOURCE}: filings.recent carries {len(acc_list)} accessionNumber(s) "
+                    "without a matching `form` list -- upstream row schema changed; NOT an absence"
+                )
 
             cik_int = int(cik)
             out: list[Result] = []
