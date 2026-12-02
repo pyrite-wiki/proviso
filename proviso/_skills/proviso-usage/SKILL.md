@@ -30,7 +30,7 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 
 1. **Read `ASKED` (or `asked` in JSON):** Exact-phrase semantics depend on quoting (`"..."`) on `courtlistener` and `sec`, and are unsupported (`FUZZY`) on sources like `web`, `fedreg`, `nonprofit`, `crossref`, `gdelt`. A `VerifiedAbsence` on `"Mercer"` does not exclude `"Merser"`.
 2. **Know which sources produce real counts:**
-   - **Real countable totals (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `exclusions`, `gleif`, `nonprofit`, `epa`, `openfda`, `cfpb`, `brokers`, `socrata`, `arcgis`; plus `courtlistener` and `sec` **only when quoted**.
+   - **Real countable totals (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `exclusions`, `gleif`, `nonprofit`, `epa`, `openfda`, `cfpb`, `brokers`, `packages`, `socrata`, `arcgis`; plus `courtlistener` and `sec` **only when quoted**.
    - **Uncountable / fuzzy (`counts: false`):** `icij`, `crossref`, `web`, `news`, `gdelt`, `wayback` (truncated CDX cap), plus optional `docs`. Cite `total_matches` only when the source reports it cleanly; when trimmed by `--limit` without a corpus total, the CLI prints `N of M fetched (trimmed by --limit; corpus total not reported)`.
 3. **Read coverage & entity caveats:** Inspect `coverage` (`queried` / `responsive` / `errored`) and `entity_caveat` warnings (`usaspending`, `fec`, `nonprofit`, `sec`, `sanctions` / `exclusions` `possible_match` vs `exact_match`).
 
@@ -66,6 +66,7 @@ $CS usaspending "GEO Group" --agency ICE --sum                # obligated dollar
 $CS samgov "detention" --active-only                          # pre-award solicitations, RFIs, J&As
 $CS exclusions "Acme Corp"                                    # SAM.gov Federal Debarment & Suspension registry
 $CS gleif "CoreCivic" --exact                                 # GLEIF Global LEI & parent hierarchy
+$CS packages "httpx" --registry pypi                         # Verify package existence & slopsquat age (<30d) on PyPI/npm/crates.io
 $CS courtlistener '"CoreCivic"' --type r                      # quoted phrase for real docket count
 $CS courtlistener "Purdue Pharma" --exact                     # auto-quote multi-word phrase on CourtListener
 $CS courtlistener --docket dcd:1:26-cv-01352                  # full docket entries + Last Updated bound

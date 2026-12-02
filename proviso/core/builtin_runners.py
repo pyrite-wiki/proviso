@@ -1099,3 +1099,29 @@ def _run_exclusions(
             cache_dir=_cache_dir_opt(cache_dir),
             use_cache=use_cache,
         )
+
+
+def _run_packages(
+    query: str = "",
+    *,
+    registry: str | None = None,
+    ecosystem: str | None = None,
+    limit: int = 10,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import packages
+
+    reg = registry if registry not in (None, "") else ecosystem
+    cap = max(1, int(limit or 10))
+    with _transport_ctx(transport):
+        return packages.search(
+            query,
+            registry=reg,
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )

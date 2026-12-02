@@ -291,6 +291,20 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
             "sourcecountry": "United States", "language": "English",
         }],
     }),
+    "packages.search": json.dumps({
+        "info": {
+            "name": "httpx",
+            "version": "0.28.1",
+            "summary": "The next generation HTTP client.",
+            "package_url": "https://pypi.org/project/httpx/",
+            "yanked": False,
+        },
+        "ownership": {"roles": [{"role": "Owner", "user": "tomchristie"}]},
+        "releases": {
+            "0.7.0": [{"upload_time_iso_8601": "2019-07-19T14:23:35Z"}],
+            "0.28.1": [{"upload_time_iso_8601": "2025-11-01T10:00:00Z"}],
+        },
+    }),
     "rest.query": json.dumps({
         "count": 1,
         "results": [{"title": "Probe Dataset", "name": "probe-dataset", "notes": "Probe summary"}],
@@ -394,6 +408,7 @@ def iter_fetch_modules() -> list[object]:
     from ..sources import exclusions as excl_src
     from ..sources import sec as sec_src
     from ..sources import gleif as gleif_src
+    from ..sources import packages as pkg_src
     from ..sources import fara as fara_src
     from ..sources import icij as icij_src
     from ..sources import brokers as brok_src
@@ -405,7 +420,7 @@ def iter_fetch_modules() -> list[object]:
     from ..engines import web as web_src
 
     targets: list[object] = [
-        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, sx_src, web_src,
+        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, pkg_src, sx_src, web_src,
         fara_src, icij_src, brok_src, soc_src, wb_src, crt_src, epa_src,
     ]
     for mod_name, mod in list(sys.modules.items()):
@@ -592,6 +607,9 @@ def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
             elif spec.name == "gleif":
                 from ..sources import gleif
                 out = gleif.search("CoreCivic", exact=True, limit=2, store=s_live, limiter=L_live, use_cache=False)
+            elif spec.name == "packages":
+                from ..sources import packages
+                out = packages.search("httpx", registry="pypi", store=s_live, limiter=L_live, use_cache=False)
             elif spec.canary_query and spec.run is not None:
                 out = spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
             else:
@@ -703,6 +721,14 @@ class _FixtureTransport:
                         },
                     }
                 }), None
+        if self.label == "packages.search" and not self.positive:
+            return None, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[source], errored={source: "404"}),
+                mechanism=Blocker.NOT_FOUND,
+                url=url,
+                detail="conformance test: HTTP 404 package not found",
+            )
         return _fixture_body(self.spec, self.label, positive=self.positive, url=url), None
 
     def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):

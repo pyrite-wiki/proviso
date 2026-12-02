@@ -112,6 +112,10 @@ Concise usage, epistemic limits, and real-world traps for all **28 built-in sour
 - **Flags:** `crtsh "%.example.gov" --active-only --limit`.
 - **Traps & rules:** Empty results trigger a control lookup (`?id=1`) before certifying `VerifiedAbsence`. Self-signed internal certificates and unencrypted HTTP services are never in public CT logs.
 
+### `packages` (PyPI, npm, and crates.io Slopsquatting Guard; `counts: true`)
+- **Flags:** `packages <name> --registry pypi|npm|crates|all` (`--registry` accepts comma-separated lists; auto-detects `pypi:`, `npm:`, `crates:`, `@scope/pkg`, and `pkg:<eco>/<name>` purls).
+- **Traps & rules:** Normalizes names per PEP 503 (PyPI) and `-`/`_` equivalence (crates.io); `ASKED` records the normalized identifier. Raises a `<30d` `entity_caveat` on freshly registered packages. `VerifiedAbsence` holds at retrieval timestamp only (cannot prevent post-check slopsquatting or separate deleted PyPI projects). `crates.io` `403` (missing User-Agent) stays `AccessBlocker`, never `VerifiedAbsence`.
+
 ### `brokers` (State Data-Broker Registries CA/VT/TX/OR; `counts: true`)
 - **Flags:** `brokers <query> --state all|CA|VT|TX|OR --exact --refresh --cache-dir --limit`.
 - **Traps & rules:** Normalizes legal suffixes/DBAs (`--exact` enforces exact normalized name/DBA equality). Covers only statutory broker registries in CA, VT, TX, and OR.

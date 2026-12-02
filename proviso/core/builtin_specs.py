@@ -175,6 +175,10 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "ransomware_only": "bool — only KEVs with known ransomware campaign use",
         "nvd": "bool — query NIST NVD CVE 2.0 API instead of CISA KEV catalog",
     },
+    "packages": {
+        "registry": "pypi | npm | crates | all (comma-separated allowed; alias: ecosystem)",
+        "ecosystem": "alias for registry",
+    },
     "crtsh": {
         "active_only": "bool — exclude expired certificates",
     },
@@ -243,7 +247,7 @@ PACK_DESCRIPTIONS: dict[str, str] = {
     "courts-legal": "Federal court dockets and Federal Register rules, notices, and executive orders",
     "us-state-local": "State court dockets, Socrata & ArcGIS portals, cadastral parcels, and data-broker registries",
     "environment-health": "EPA ECHO environmental compliance and FDA medical-device/drug recalls",
-    "consumer-cyber": "CFPB consumer complaints, CISA KEV advisories, and Certificate Transparency logs",
+    "consumer-cyber": "CFPB consumer complaints, CISA KEV advisories, Certificate Transparency logs, and public package registries",
 }
 
 SOURCE_PACKS: dict[str, str] = {
@@ -281,6 +285,7 @@ SOURCE_PACKS: dict[str, str] = {
     "cfpb": "consumer-cyber",
     "kev": "consumer-cyber",
     "crtsh": "consumer-cyber",
+    "packages": "consumer-cyber",
 }
 
 
@@ -1608,6 +1613,45 @@ def build_builtin_specs(
             ),
             run=_r._run_gdelt,
             conformance_probes=(_P("gdelt.search", "probe"),),
+        ),
+        _spec(
+            name="packages",
+            policy_name="packages",
+            summary="Public software registry existence & slopsquatting check (PyPI, npm, crates.io)",
+            cli_help="Check package existence & age on PyPI, npm, and crates.io",
+            corpus="Public open-source package registries: PyPI, npm, and crates.io.",
+            not_searched=(
+                "Private/internal enterprise package indexes, JFrog Artifactory / Nexus mirrors, and vendor channels",
+                "Git URLs, local wheels/tarballs, and packages removed/deleted before retrieval (PyPI returns 404 for both deleted and never-registered names)",
+                "Deep static source-code malware analysis or build-script inspection inside tarballs",
+            ),
+            caveats=(
+                "A VerifiedAbsence is strictly timestamp-bounded: anyone can register an unregistered package name afterward (slopsquatting).",
+                "A Hit proves registry existence only, not benign intent — inspect age (<30 days), release count, and maintainers before trusting.",
+            ),
+            exact_match_supported=True,
+            counts=True,
+            tier=1,
+            driver="rest",
+            query_arg=_Q(
+                "query",
+                "required",
+                help="package name (supports pypi:name, npm:@scope/pkg, crates:name, or pkg:eco/name)",
+            ),
+            limit_default=10,
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    "--registry",
+                    aliases=("ecosystem",),
+                    help="registry filter: pypi, npm, crates, all, or comma-separated (default: pypi, auto-npm for @scope/pkg)",
+                    option_help="pypi | npm | crates | all (comma-separated allowed; alias: ecosystem)",
+                ),
+            ),
+            run=_r._run_packages,
+            conformance_probes=(
+                _P("packages.search", "httpx", options={"registry": "pypi"}),
+            ),
         ),
     ]
 

@@ -211,6 +211,23 @@ POLICIES: dict[str, Policy] = {
         windows=[(60, 20), (3600, 400)], min_interval_s=0.5,
         note="GDELT DOC 2.0 global news article discovery API.",
     ),
+    # Public package registries (PyPI, npm, crates.io) slopsquatting guard (#37).
+    "packages": Policy(
+        windows=[(60, 60)], min_interval_s=0.35,
+        note="Public package existence lookups across PyPI, npm, and crates.io (<=1 req/s per host bucket).",
+    ),
+    "packages_pypi": Policy(
+        windows=[(60, 45), (3600, 1200)], min_interval_s=1.0,
+        note="PyPI JSON API polite pool (Contact UA; <=1 req/s).",
+    ),
+    "packages_npm": Policy(
+        windows=[(60, 45), (3600, 1200)], min_interval_s=1.0,
+        note="npm registry packument policy (<=1 req/s).",
+    ),
+    "packages_crates": Policy(
+        windows=[(60, 45), (3600, 1200)], min_interval_s=1.0,
+        note="crates.io API crawler policy (identifying Contact UA required; <=1 req/s).",
+    ),
 }
 
 DEFAULT_POLICY = Policy(windows=[(60, 20)], min_interval_s=0.5)

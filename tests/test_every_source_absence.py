@@ -191,6 +191,11 @@ def _gdelt(**kw):
     return gdelt.search("anything", **kw)
 
 
+def _packages(**kw):
+    from proviso.sources import packages
+    return packages.search("anything", registry="pypi", **kw)
+
+
 def _montana_cadastral(**kw):
     from proviso.core.registry import get_spec, include_optional_plugins
     with include_optional_plugins():
@@ -316,6 +321,7 @@ ENTRY_POINTS = [
     ("icij.search", _icij),
     ("brokers.search", _brokers),
     ("gdelt.search", _gdelt),
+    ("packages.search", _packages),
     ("montana_cadastral.run", _montana_cadastral),
     ("nyc_contracts.run", _nyc_contracts),
     ("chicago_contracts.run", _chicago_contracts),
@@ -536,6 +542,13 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
     }
 
     def _fetch(url, *, source, query="", **kw):
+        if source == "packages":
+            return None, AccessBlocker(
+                query=query,
+                mechanism=Blocker.NOT_FOUND,
+                url=url,
+                detail="HTTP 404: package not found",
+            )
         if url.endswith("/lei-records/549300PROBESUB000139"):
             return None, AccessBlocker(
                 query=query,
