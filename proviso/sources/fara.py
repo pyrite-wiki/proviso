@@ -248,6 +248,61 @@ def index_fara_rows(conn: sqlite3.Connection, rows: list[dict]) -> int:
     return len(rows)
 
 
+def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
+                   force_refresh: bool = False, query: str = "fara",
+                   progress_cb=None):
+    """Ensure local DOJ FARA bulk table is populated. Returns `(ok, err_outcome)`."""
+    def _has_local() -> bool:
+        count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
+        if count_row and count_row[0] > 0:
+            return True
+        meta_row = conn.execute(
+            "SELECT 1 FROM bulk_indexed_meta WHERE dataset_key = ?",
+            (SOURCE,),
+        ).fetchone()
+        return bool(meta_row)
+
+    if _has_local() and not force_refresh:
+        return True, None
+    with bulk_lock(cache_dir):
+        if not force_refresh and _has_local():
+            return True, None
+        allowed, retry, why = limiter.reserve(SOURCE)
+        if not allowed:
+            return False, RateLimited(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
+                source=SOURCE,
+                retry_after_s=int(retry) if retry else None,
+                detail=why,
+            )
+        if progress_cb:
+            progress_cb(f"[{SOURCE}] fetching {FARA_PRINCIPALS_URL}...")
+        body, err = fetch(FARA_PRINCIPALS_URL, source=SOURCE, query=query, timeout=45.0)
+        limiter.note_outcome(SOURCE, err)
+        if err:
+            return False, err
+        try:
+            rows = parse_fara_payload(body or "")
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] indexing {len(rows)} FARA rows...")
+            if rows:
+                index_fara_rows(conn, rows)
+            else:
+                mark_bulk_indexed(conn, SOURCE, 0)
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] done ({len(rows)} rows)")
+        except ValueError as e:
+            return False, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
+                mechanism=Blocker.SERVER_ERROR,
+                url=FARA_PRINCIPALS_URL,
+                detail=f"{e} -- NOT an absence.",
+            )
+    return True, None
+
+
 def search(query: str = "", *, principal: str | None = None,
            registrant: str | None = None, country: str | None = None,
            reg_number: str | None = None, active_only: bool = False,
@@ -304,42 +359,11 @@ def search(query: str = "", *, principal: str | None = None,
         root = cache_dir or bulk_root(SOURCE, "PROVISO_FARA_DIR")
         conn = conn_for(cache_dir)
         try:
-            count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
-            has_local = bool(count_row and count_row[0] > 0)
-
-            if refresh or not has_local:
-                with bulk_lock(root):
-                    if not refresh:
-                        count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
-                        has_local = bool(count_row and count_row[0] > 0)
-                    if refresh or not has_local:
-                        allowed, retry, why = limiter.reserve(SOURCE)
-                        if not allowed:
-                            return RateLimited(
-                                query=label,
-                                coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                                source=SOURCE,
-                                retry_after_s=int(retry) if retry else None,
-                                detail=why,
-                            )
-                        body, err = fetch(FARA_PRINCIPALS_URL, source=SOURCE, query=label, timeout=45.0)
-                        limiter.note_outcome(SOURCE, err)
-                        if err:
-                            return err
-                        try:
-                            rows = parse_fara_payload(body or "")
-                            if rows:
-                                index_fara_rows(conn, rows)
-                            else:
-                                mark_bulk_indexed(conn, SOURCE, 0)
-                        except ValueError as e:
-                            return AccessBlocker(
-                                query=label,
-                                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
-                                mechanism=Blocker.SERVER_ERROR,
-                                url=FARA_PRINCIPALS_URL,
-                                detail=f"{e} -- NOT an absence.",
-                            )
+            _ok, err = ensure_indexed(
+                conn, root, limiter, force_refresh=refresh, query=label
+            )
+            if err is not None:
+                return err
 
             clauses = []
             sql_params: list[str] = []

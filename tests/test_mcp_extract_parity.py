@@ -97,6 +97,8 @@ def test_mcp_extract_parity_cdp_script_grep_and_browser_flag(tmp_path, monkeypat
     ex_props = schemas["proviso_extract"]["properties"]
     assert "browser" in ex_props and ex_props["browser"]["type"] == "boolean"
     assert "no_ocr" in ex_props and ex_props["no_ocr"]["type"] == "boolean"
+    from proviso.core import extract as core_extract
+    assert ex_props["max_chars"]["default"] == core_extract.DEFAULT_EXTRACT_MAX_CHARS
 
     ssr_shell = (
         "<html><head><script src='/app.js'></script></head><body><nav>"
@@ -171,8 +173,127 @@ def test_mcp_extract_parity_cdp_script_grep_and_browser_flag(tmp_path, monkeypat
             store=s,
             limiter=Limiter(s),
         )
-        assert blocked["isError"] is True
-        assert json.loads(blocked["content"][0]["text"])["mechanism"] == "http-403"
+        assert blocked["isError"] is False
+        blocked_body = json.loads(blocked["content"][0]["text"])
+        assert blocked_body["outcome"] == "AccessBlocker"
+        assert blocked_body["mechanism"] == "http-403"
+        assert "coverage" in blocked_body
+    finally:
+        s.close()
+
+
+def test_mcp_search_and_extract_outcome_envelope_parity(tmp_path, monkeypatch):
+    """proviso_search and proviso_extract share uniform Outcome envelopes (isError=False) vs tool errors (isError=True)."""
+    from proviso.core.results import AccessBlocker, AwaitingHuman, Blocker, Coverage, GateType, RateLimited
+
+    s = Store(tmp_path / "parity.db")
+    try:
+        # 1. RateLimited parity (exhausted window)
+        lim = Limiter(s)
+        for _ in range(30):
+            s.record_call("host:example.gov")
+        for _ in range(30):
+            s.record_call("usaspending")
+
+        ex_rl = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://example.gov/doc.html", "text": True, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        sr_rl = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {"source": "usaspending", "query": "CoreCivic", "use_cache": False, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        for res in (ex_rl, sr_rl):
+            assert res["isError"] is False
+            body = json.loads(res["content"][0]["text"])
+            assert body["outcome"] == "RateLimited"
+            assert "query" in body and "coverage" in body
+            assert body["retry_after_s"] is not None
+
+        # 2. AccessBlocker parity (HTTP 403 / wall)
+        monkeypatch.setattr(
+            core_http,
+            "fetch",
+            lambda url, **kw: (
+                None,
+                AccessBlocker(query=url, mechanism=Blocker.FORBIDDEN, url=url, detail="HTTP 403"),
+            ),
+        )
+        ex_blk = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://other.example.gov/file.html", "text": True, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        sr_blk = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {"source": "fedreg", "query": "detention", "use_cache": False, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        for res in (ex_blk, sr_blk):
+            assert res["isError"] is False
+            body = json.loads(res["content"][0]["text"])
+            assert body["outcome"] == "AccessBlocker"
+            assert body["mechanism"] == "http-403"
+            assert "query" in body and "coverage" in body
+
+        # 3. AwaitingHuman parity
+        monkeypatch.setattr(
+            core_browser,
+            "fetch",
+            lambda url, **kw: (
+                "",
+                AwaitingHuman(
+                    query=url,
+                    coverage=Coverage(queried=["oscn"], errored={"oscn": "human-gate"}),
+                    gate_type=GateType.CAPTCHA,
+                    url=url,
+                    resume_token="tok-parity-1",
+                    instructions="Solve gate",
+                ),
+            ),
+        )
+        ex_gate = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://www.oscn.net/dockets/Results.aspx", "browser": True, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        assert ex_gate["isError"] is False
+        gate_body = json.loads(ex_gate["content"][0]["text"])
+        assert gate_body["outcome"] == "AwaitingHuman"
+        assert gate_body["resume_token"] == "tok-parity-1"
+        assert "coverage" in gate_body
+
+        # 4. Usage / local-file / BrowserToolMissing errors stay isError=True
+        missing_target = mcp_server.call_mcp_tool("proviso_extract", {"target": ""}, store=s, limiter=lim)
+        assert missing_target["isError"] is True
+
+        missing_file = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": str(tmp_path / "missing.pdf"), "text": True},
+            store=s,
+            limiter=lim,
+        )
+        assert missing_file["isError"] is True
+
+        def _raise_missing(*a, **kw):
+            raise core_browser.BrowserToolMissing("playwright missing")
+
+        monkeypatch.setattr(core_browser, "fetch", _raise_missing)
+        missing_browser = mcp_server.call_mcp_tool(
+            "proviso_extract",
+            {"target": "https://www.oscn.net/dockets/Results.aspx", "browser": True, "wait_max_s": 0},
+            store=s,
+            limiter=lim,
+        )
+        assert missing_browser["isError"] is True
+        assert "BrowserToolMissing" in json.loads(missing_browser["content"][0]["text"])["error"]
     finally:
         s.close()
 
@@ -186,5 +307,15 @@ def test_mcp_call_tool_contains_unexpected_exceptions(tmp_path, monkeypatch):
         assert res["isError"] is True
         body = json.loads(res["content"][0]["text"])
         assert "RuntimeError: boom" in body["error"]
+
+        for bad_mc in (-1, -50, True, "abc"):
+            bad_res = mcp_server.call_mcp_tool(
+                "proviso_extract",
+                {"target": "https://example.gov/doc.html", "max_chars": bad_mc},
+                store=s,
+                limiter=Limiter(s),
+            )
+            assert bad_res["isError"] is True
+            assert "max_chars" in json.loads(bad_res["content"][0]["text"])["error"]
     finally:
         s.close()

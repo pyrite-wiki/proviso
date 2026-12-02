@@ -20,6 +20,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 try:
     import fcntl
@@ -64,6 +65,30 @@ def bulk_root(source: str, env_var: str | None = None) -> Path:
     if env_get("PROVISO_BULK_DIR"):
         return Path(env_get("PROVISO_BULK_DIR")) / source
     return Path.home() / ".proviso" / f"{source}_bulk"
+
+
+BULK_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "fara": ("PROVISO_FARA_DIR",),
+    "sanctions": ("PROVISO_SANCTIONS_CACHE", "PROVISO_SANCTIONS_DIR"),
+    "icij": ("PROVISO_ICIJ_DIR",),
+    "brokers": ("PROVISO_BROKERS_DIR",),
+    "fec": ("PROVISO_FEC_CACHE", "PROVISO_FEC_DIR"),
+}
+INVESTIGATE_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij")
+ALL_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij", "brokers", "fec")
+_BROKER_STATES: tuple[str, ...] = ("CA", "VT", "TX", "OR")
+_SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu")
+_FEC_FILES: frozenset[str] = frozenset({"cm", "pas2", "oth"})
+
+
+def resolve_bulk_dir(source: str, cache_dir: Path | None = None) -> Path:
+    """Resolve the active cache directory for `source` using canonical env precedence."""
+    if cache_dir is not None:
+        return Path(cache_dir)
+    for ev in BULK_ENV_VARS.get(source, ()):
+        if (env_get(ev) or "").strip():
+            return bulk_root(source, ev)
+    return bulk_root(source)
 
 
 _BULK_THREADS_GUARD = threading.Lock()
@@ -157,13 +182,16 @@ def bulk_freshness_caveat(
 
 def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                        timeout: float = 180.0, force: bool = False,
-                       max_bytes: int = 500 * 1024 * 1024):
+                       max_bytes: int = 500 * 1024 * 1024,
+                       progress_cb: Callable[[str], None] | None = None):
     """Stream `url` to `dest` atomically via a `.part` file with SSRF and size checks.
 
     Returns (path, None) on success or (None, Outcome) on failure/block/429.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not force and dest.exists() and dest.stat().st_size > 0:
+        if progress_cb:
+            progress_cb(f"[{source}] using cached {dest.name} ({dest.stat().st_size} bytes)")
         return dest, None
     priv_allowed = _private_hosts_allowed(source=source)
     if not priv_allowed:
@@ -208,6 +236,9 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                 detail=f"Bulk Content-Length ({cl_hdr} bytes) exceeds {max_bytes // (1024 * 1024)} MB cap")
         tmp = dest.with_suffix(dest.suffix + ".part")
         seen_bytes = 0
+        if progress_cb:
+            size_hint = f" ({cl_hdr} bytes)" if cl_hdr and str(cl_hdr).strip().isdigit() else ""
+            progress_cb(f"[{source}] downloading {dest.name}{size_hint}...")
         try:
             with open(tmp, "wb") as fh:
                 for chunk in r.iter_bytes():
@@ -218,6 +249,8 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                         )
                     fh.write(chunk)
             tmp.rename(dest)
+            if progress_cb:
+                progress_cb(f"[{source}] downloaded {dest.name} ({seen_bytes} bytes)")
         except ValueError as ve:
             tmp.unlink(missing_ok=True)
             return None, AccessBlocker(
@@ -379,3 +412,269 @@ def finalize_bulk_query(
             cov.cache_write_refused = str(e)
 
     return Hit(query=query, coverage=cov, results=results, probes=[probe])
+
+
+def _ro_table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return bool(row)
+
+
+def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str, Any]:
+    """Strictly read-only inspection of local bulk SQLite readiness for `source`.
+
+    Never creates directories, lockfiles, `index.db`, or WAL/SHM sidecars.
+    """
+    root = resolve_bulk_dir(source, cache_dir)
+    db_path = root / "index.db"
+    base: dict[str, Any] = {
+        "source": source,
+        "cache_dir": str(root),
+        "dir_exists": root.is_dir(),
+        "index_db_exists": db_path.is_file(),
+        "index_bytes": db_path.stat().st_size if db_path.is_file() else 0,
+        "bulk_ready": False,
+        "bulk_indexed_at": None,
+        "datasets": {},
+    }
+    if not db_path.is_file():
+        return base
+
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+    except sqlite3.Error:
+        return base
+
+    try:
+        has_meta = _ro_table_exists(conn, "bulk_indexed_meta")
+        meta_rows: dict[str, tuple[float, int]] = {}
+        if has_meta:
+            for dk, ts, rc in conn.execute(
+                "SELECT dataset_key, indexed_at, row_count FROM bulk_indexed_meta"
+            ).fetchall():
+                meta_rows[str(dk)] = (float(ts), int(rc or 0))
+
+        if source == "fara":
+            row_cnt = 0
+            if _ro_table_exists(conn, "fara_principals"):
+                row_cnt = int(conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()[0] or 0)
+            if "fara" in meta_rows:
+                ts, rc = meta_rows["fara"]
+                base["bulk_ready"] = True
+                base["bulk_indexed_at"] = ts
+                base["datasets"] = {"fara": {"ready": True, "indexed_at": ts, "row_count": max(rc, row_cnt)}}
+            elif row_cnt > 0:
+                base["bulk_ready"] = True
+                base["datasets"] = {"fara": {"ready": True, "indexed_at": None, "row_count": row_cnt}}
+        elif source == "icij":
+            node_cnt = 0
+            if _ro_table_exists(conn, "icij_nodes"):
+                node_cnt = int(conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()[0] or 0)
+            if "icij" in meta_rows and node_cnt > 0:
+                ts, rc = meta_rows["icij"]
+                base["bulk_ready"] = True
+                base["bulk_indexed_at"] = ts
+                base["datasets"] = {"icij": {"ready": True, "indexed_at": ts, "row_count": max(rc, node_cnt)}}
+            else:
+                base["datasets"] = {"icij": {"ready": False, "indexed_at": meta_rows.get("icij", (None, 0))[0], "row_count": node_cnt}}
+        elif source == "brokers":
+            has_tbl = _ro_table_exists(conn, "data_brokers")
+            state_counts: dict[str, int] = {}
+            if has_tbl:
+                for st_code, cnt in conn.execute(
+                    "SELECT state, COUNT(*) FROM data_brokers GROUP BY state"
+                ).fetchall():
+                    state_counts[str(st_code).upper()] = int(cnt or 0)
+            ds: dict[str, Any] = {}
+            ready_ts: list[float] = []
+            all_states_ok = True
+            for st_code in _BROKER_STATES:
+                if st_code in meta_rows:
+                    ts, rc = meta_rows[st_code]
+                    cnt = max(rc, state_counts.get(st_code, 0))
+                    ds[st_code] = {"ready": True, "indexed_at": ts, "row_count": cnt}
+                    ready_ts.append(ts)
+                elif state_counts.get(st_code, 0) > 0:
+                    ds[st_code] = {"ready": True, "indexed_at": None, "row_count": state_counts[st_code]}
+                else:
+                    all_states_ok = False
+                    ds[st_code] = {"ready": False, "indexed_at": None, "row_count": 0}
+            base["datasets"] = ds
+            base["bulk_ready"] = all_states_ok
+            if all_states_ok and len(ready_ts) == len(_BROKER_STATES):
+                base["bulk_indexed_at"] = min(ready_ts)
+        elif source == "sanctions":
+            ds = {}
+            sanc_rows: dict[str, tuple[float, int, int]] = {}
+            if _ro_table_exists(conn, "sanctions_indexed_files"):
+                for ln, ts, ec, ac in conn.execute(
+                    "SELECT list_name, indexed_at, entity_count, alias_count FROM sanctions_indexed_files"
+                ).fetchall():
+                    sanc_rows[str(ln).lower()] = (float(ts), int(ec or 0), int(ac or 0))
+            ready_ts = []
+            all_ok = True
+            for lst in _SANCTIONS_LISTS:
+                if lst in sanc_rows and sanc_rows[lst][1] > 0:
+                    ts, ec, ac = sanc_rows[lst]
+                    ds[lst] = {"ready": True, "indexed_at": ts, "entity_count": ec, "alias_count": ac}
+                    ready_ts.append(ts)
+                else:
+                    all_ok = False
+                    ec = sanc_rows[lst][1] if lst in sanc_rows else 0
+                    ds[lst] = {"ready": False, "indexed_at": sanc_rows[lst][0] if lst in sanc_rows else None, "entity_count": ec}
+            base["datasets"] = ds
+            base["bulk_ready"] = all_ok
+            if all_ok and ready_ts:
+                base["bulk_indexed_at"] = min(ready_ts)
+        elif source == "fec":
+            by_cycle: dict[int, dict[str, tuple[float, int]]] = {}
+            if _ro_table_exists(conn, "fec_indexed_files"):
+                for f_name, cyc, ts, rc in conn.execute(
+                    "SELECT file, cycle, indexed_at, row_count FROM fec_indexed_files"
+                ).fetchall():
+                    c_int = int(cyc)
+                    by_cycle.setdefault(c_int, {})[str(f_name).lower()] = (float(ts or 0.0), int(rc or 0))
+            complete_ts: list[float] = []
+            ds_cycles: dict[str, Any] = {}
+            for cyc, files in sorted(by_cycle.items()):
+                is_comp = _FEC_FILES <= set(files)
+                ds_cycles[str(cyc)] = {
+                    "ready": is_comp,
+                    "files": sorted(files),
+                    "row_counts": {k: v[1] for k, v in sorted(files.items())},
+                }
+                if is_comp:
+                    complete_ts.append(max(v[0] for k, v in files.items() if k in _FEC_FILES))
+            base["datasets"] = ds_cycles
+            base["bulk_ready"] = bool(complete_ts)
+            if complete_ts:
+                base["bulk_indexed_at"] = max(complete_ts)
+    except sqlite3.Error:
+        return base
+    finally:
+        conn.close()
+    return base
+
+
+def inspect_all_bulk_statuses() -> dict[str, dict[str, Any]]:
+    """Return read-only bulk readiness diagnostics across all 5 bulk sources."""
+    return {src: inspect_bulk_status(src) for src in ALL_BULK_SOURCES}
+
+
+def warm_bulk_source(
+    source: str,
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+    refresh: bool = False,
+    cycles: tuple[int, ...] = (2024,),
+    cache_dir: Path | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Download and index the local SQLite database for a single bulk source."""
+    from .store import open_store
+
+    src = (source or "").strip().lower()
+    if src not in ALL_BULK_SOURCES:
+        raise ValueError(f"Unknown bulk source {source!r}; expected one of {', '.join(ALL_BULK_SOURCES)}.")
+
+    with open_store(store) as active_store:
+        active_limiter = limiter or Limiter(active_store)
+        root = resolve_bulk_dir(src, cache_dir)
+        if progress_cb:
+            progress_cb(f"[{src}] checking local bulk index at {root}...")
+
+        err: Any = None
+        if src == "fara":
+            from ..sources import fara as fara_src
+            conn = fara_src.conn_for(cache_dir)
+            try:
+                _ok, err = fara_src.ensure_indexed(
+                    conn, root, active_limiter,
+                    force_refresh=refresh, query="warm:fara", progress_cb=progress_cb,
+                )
+            finally:
+                conn.close()
+        elif src == "icij":
+            from ..sources import icij as icij_src
+            conn = icij_src.conn_for(cache_dir)
+            try:
+                _ok, err = icij_src.ensure_indexed(
+                    conn, root, active_limiter,
+                    force_refresh=refresh, query="warm:icij", progress_cb=progress_cb,
+                )
+            finally:
+                conn.close()
+        elif src == "brokers":
+            from ..sources import brokers as brokers_src
+            conn = brokers_src.conn_for(cache_dir)
+            try:
+                _ok, err = brokers_src.ensure_indexed(
+                    conn, root, active_limiter,
+                    force_refresh=refresh, query="warm:brokers", progress_cb=progress_cb,
+                )
+            finally:
+                conn.close()
+        elif src == "sanctions":
+            from ..sources import sanctions as sanc_src
+            conn = sanc_src.conn_for(cache_dir)
+            try:
+                for lst in _SANCTIONS_LISTS:
+                    ok, _ts, e = sanc_src.ensure_list_indexed(
+                        lst, conn, root, active_limiter,
+                        force_refresh=refresh, progress_cb=progress_cb,
+                    )
+                    if not ok:
+                        err = e
+                        break
+            finally:
+                conn.close()
+        elif src == "fec":
+            from ..sources import fec as fec_src
+            conn = fec_src.conn_for(cache_dir)
+            try:
+                for cyc in (cycles or (2024,)):
+                    for base in ("cm", "pas2", "oth"):
+                        ok, e = fec_src.ensure_indexed(
+                            base, int(cyc), conn, root, active_limiter,
+                            force_refresh=refresh, progress_cb=progress_cb,
+                        )
+                        if not ok:
+                            err = e
+                            break
+                    if err is not None:
+                        break
+            finally:
+                conn.close()
+
+    status = inspect_bulk_status(src, cache_dir=cache_dir)
+    res: dict[str, Any] = {**status, "ok": err is None and bool(status["bulk_ready"])}
+    if err is not None:
+        res["outcome"] = err.to_dict() if hasattr(err, "to_dict") else str(err)
+    return res
+
+
+def warm_bulk_sources(
+    sources: list[str] | tuple[str, ...] | None = None,
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+    refresh: bool = False,
+    cycles: tuple[int, ...] = (2024,),
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Warm multiple bulk sources sequentially and return aggregate status."""
+    targets = list(sources) if sources else list(INVESTIGATE_BULK_SOURCES)
+    reports: dict[str, dict[str, Any]] = {}
+    for src in targets:
+        reports[src] = warm_bulk_source(
+            src, store=store, limiter=limiter, refresh=refresh, cycles=cycles, progress_cb=progress_cb
+        )
+    return {
+        "targets": targets,
+        "all_ok": all(r["ok"] for r in reports.values()),
+        "sources": reports,
+    }

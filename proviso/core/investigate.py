@@ -118,6 +118,28 @@ def _invoke_plugin_run(
     return run_fn(query, **kwargs)
 
 
+def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -> Any:
+    """Return the first non-None option value across `primary` and `aliases`."""
+    for key in (primary, *aliases):
+        if key in ex and ex[key] is not None:
+            return ex[key]
+    return default
+
+
+def _as_bool(v: Any, default: bool = False) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("false", "0", "no", "off", ""):
+            return False
+        if s in ("true", "1", "yes", "on"):
+            return True
+    return bool(v)
+
+
 def _run_single_source_with_store(
     source_name: str,
     query: str,
@@ -216,15 +238,15 @@ def _run_single_source_with_store(
             return courtlistener.docket(
                 str(ex["docket"]),
                 since=ex.get("since"),
-                grep_pattern=ex.get("grep"),
+                grep_pattern=_opt(ex, "grep", "docket_grep"),
                 store=store,
                 limiter=limiter,
                 use_cache=use_cache,
             )
-        cl_kind = str(ex.get("type") or ex.get("kind") or "r")
+        cl_kind = str(_opt(ex, "type", "kind", default="r"))
         return courtlistener.search(
             query, cl_kind, ex.get("court"), store, limiter, use_cache,
-            cursor=ex.get("cursor"),
+            cursor=ex.get("cursor"), exact=_as_bool(ex.get("exact"), False),
         )
 
     def _usaspending() -> Outcome:
@@ -235,9 +257,10 @@ def _run_single_source_with_store(
                 str(ex["idv"]), limit=cap, page=int(ex.get("page") or 1),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
-        if ex.get("transactions"):
+        tx_id = _opt(ex, "transactions", "modifications")
+        if tx_id:
             return usaspending.transactions(
-                str(ex["transactions"]), limit=cap, page=int(ex.get("page") or 1),
+                str(tx_id), limit=cap, page=int(ex.get("page") or 1),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
         if "keywords" in ex:
@@ -246,8 +269,8 @@ def _run_single_source_with_store(
             by_rec = bool(ex["by_recipient"])
         else:
             by_rec = True
-        date_from = ex.get("date_from")
-        date_to = ex.get("date_to")
+        date_from = _opt(ex, "date_from", "from")
+        date_to = _opt(ex, "date_to", "to")
         agency = ex.get("agency")
         group = str(ex.get("group") or "contracts").strip()
         if group not in usaspending.AWARD_GROUPS:
@@ -297,12 +320,12 @@ def _run_single_source_with_store(
                 str(ex["attachments"]), download=bool(ex.get("download", False)),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
-        opp_id = ex.get("detail") or ex.get("opp_id")
+        opp_id = _opt(ex, "detail", "opp_id")
         if opp_id:
             return samgov.detail(str(opp_id), store=store, limiter=limiter, use_cache=use_cache)
         return samgov.search(
             query, active_only=bool(ex.get("active_only", False)),
-            notice_type=ex.get("notice_type"),
+            notice_type=_opt(ex, "notice_type", "type"),
             limit=cap, page=int(ex.get("page") or 1),
             store=store, limiter=limiter, use_cache=use_cache,
         )
@@ -366,7 +389,7 @@ def _run_single_source_with_store(
         )
 
     def _sanctions() -> Outcome:
-        lc = str(ex.get("list_choice") or "all").strip().lower()
+        lc = str(_opt(ex, "list_choice", "list", default="all")).strip().lower()
         if lc not in ("all", "ofac", "eu"):
             return AccessBlocker(
                 query=query,
@@ -393,7 +416,7 @@ def _run_single_source_with_store(
         "web": lambda: web.search(
             query,
             ex.get("categories", "general"),
-            int(ex.get("page", 1)),
+            int(ex.get("page") or 1),
             ex.get("base"),
             store,
             limiter,
@@ -401,28 +424,30 @@ def _run_single_source_with_store(
             provider=ex.get("provider", "auto"),
             limit=cap,
             freshness=ex.get("freshness"),
-            goggles=ex.get("goggles"),
+            goggles=([_opt(ex, "goggles", "goggle")]
+                     if isinstance(_opt(ex, "goggles", "goggle"), str)
+                     else _opt(ex, "goggles", "goggle")),
             allow_goggle_files=allow_goggle_files,
         ),
         "oscn": _oscn,
         "courtlistener": _courtlistener,
         "propublica": lambda: propublica_disclosures.search(query, store, limiter, use_cache),
         "usaspending": _usaspending,
-        "crossref": lambda: crossref.search(query, cap, store, limiter, use_cache),
+        "crossref": lambda: crossref.search(query, int(_opt(ex, "rows", default=cap)), store, limiter, use_cache),
         "fedreg": lambda: federal_register.search(
             query,
-            doc_type=ex.get("doc_type"),
+            doc_type=_opt(ex, "doc_type", "type"),
             agency=ex.get("agency"),
-            date_from=ex.get("date_from"),
-            date_to=ex.get("date_to"),
-            per_page=cap,
+            date_from=_opt(ex, "date_from", "from"),
+            date_to=_opt(ex, "date_to", "to"),
+            per_page=int(_opt(ex, "per_page", default=cap)),
             page=int(ex.get("page") or 1),
             store=store,
             limiter=limiter,
             use_cache=use_cache,
         ),
         "docs": lambda: docs.search(
-            query, ex.get("site", "claude-code"), int(ex.get("fetch_top", 0)),
+            query, ex.get("site", "claude-code"), int(ex.get("fetch_top") or 0),
             store, limiter, use_cache,
         ),
         "lda": _lda,
@@ -444,16 +469,17 @@ def _run_single_source_with_store(
         ),
         "sec": lambda: (
             sec.submissions(
-                str(ex.get("company") or ex.get("cik")), forms=ex.get("forms"),
+                str(_opt(ex, "company", "cik")), forms=ex.get("forms"),
                 limit=cap, store=store, limiter=limiter, use_cache=use_cache,
             )
-            if (ex.get("company") or ex.get("cik"))
+            if _opt(ex, "company", "cik")
             else sec.fulltext(
-                query,
+                str(_opt(ex, "fulltext") or query),
                 forms=ex.get("forms"),
-                date_from=ex.get("date_from"),
-                date_to=ex.get("date_to"),
+                date_from=_opt(ex, "date_from", "from"),
+                date_to=_opt(ex, "date_to", "to"),
                 entity=ex.get("entity"),
+                exact=_as_bool(ex.get("exact"), False),
                 page=int(ex.get("page") or 1),
                 limit=cap,
                 store=store,
@@ -479,8 +505,8 @@ def _run_single_source_with_store(
         "wayback": lambda: wayback.search(
             query,
             match_type=str(ex.get("match_type") or "exact"),
-            date_from=ex.get("date_from"),
-            date_to=ex.get("date_to"),
+            date_from=_opt(ex, "date_from", "from"),
+            date_to=_opt(ex, "date_to", "to"),
             status_code=ex.get("status_code"),
             collapse_digest=bool(ex.get("collapse_digest", False)),
             limit=cap,
@@ -505,7 +531,7 @@ def _run_single_source_with_store(
             query,
             vendor=ex.get("vendor"),
             product=ex.get("product"),
-            cve_id=ex.get("cve_id"),
+            cve_id=_opt(ex, "cve_id", "cve"),
             ransomware_only=bool(ex.get("ransomware_only", False)),
             nvd=bool(ex.get("nvd", False)),
             limit=cap,
@@ -524,7 +550,7 @@ def _run_single_source_with_store(
         "epa": lambda: epa.search(
             query,
             state=ex.get("state"),
-            zip_code=ex.get("zip_code"),
+            zip_code=_opt(ex, "zip_code", "zip"),
             violators_only=bool(ex.get("violators_only", False)),
             limit=cap,
             store=store,
@@ -552,7 +578,7 @@ def _run_single_source_with_store(
         ),
         "icij": lambda: icij.search(
             query,
-            node_type=str(ex.get("node_type") or "all"),
+            node_type=str(_opt(ex, "node_type", "type", default="all")),
             jurisdiction=ex.get("jurisdiction"),
             dataset=ex.get("dataset"),
             refresh=bool(ex.get("refresh", False)),
@@ -751,6 +777,23 @@ def _run_batch(
     return {name: ordered[name] for name, _ in tasks}
 
 
+_PHRASE_CAPABLE_SOURCES: frozenset[str] = frozenset({"sec", "courtlistener"})
+_BOOL_QUERY_RE = re.compile(r"\b(?:AND|OR|NOT)\b")
+COLD_BULK_DETAIL = (
+    "local bulk index not yet warmed; run `proviso bulk warm` "
+    "or pass --include-cold-bulk"
+)
+
+
+def _needs_entity_phrase_exact(query: str) -> bool:
+    q = (query or "").strip()
+    if len(q.split()) < 2:
+        return False
+    if q.startswith('"') or '"' in q or _BOOL_QUERY_RE.search(q):
+        return False
+    return True
+
+
 def run_investigation(
     query: str,
     *,
@@ -761,20 +804,39 @@ def run_investigation(
     limiter: Limiter | None = None,
     use_cache: bool = True,
     max_workers: int = 4,
+    include_cold_bulk: bool = False,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
+    from .bulk import inspect_bulk_status
+
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
 
         requested = list(sources) if sources else list(DEFAULT_SOURCES)
+        use_exact_entity = _needs_entity_phrase_exact(query)
+
+        active_sources: list[str] = []
+        skipped_cold_bulk: list[str] = []
+        for src in requested:
+            sp = get_spec(src)
+            if (
+                not include_cold_bulk
+                and sp is not None
+                and sp.driver == "bulk"
+                and not inspect_bulk_status(src)["bulk_ready"]
+            ):
+                skipped_cold_bulk.append(src)
+            else:
+                active_sources.append(src)
+
         primary_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = [
             (
                 src,
-                lambda s, l, src=src: run_single_source(
-                    src, query, limit=limit, store=s, limiter=l, use_cache=use_cache
+                lambda s, l, src=src, src_extra=({"exact": True} if (use_exact_entity and src in _PHRASE_CAPABLE_SOURCES) else None): run_single_source(
+                    src, query, limit=limit, store=s, limiter=l, use_cache=use_cache, extra=src_extra
                 ),
             )
-            for src in requested
+            for src in active_sources
         ]
         clean_domain = _normalize_domain(domain) if domain else ""
         if clean_domain:
@@ -833,16 +895,22 @@ def run_investigation(
     all_outcomes: dict[str, Outcome] = {**outcomes, **pivot_outcomes}
     hit_sources = [k for k, o in all_outcomes.items() if isinstance(o, Hit)]
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
-    incomplete_sources = {
+    incomplete_sources: dict[str, dict[str, str]] = {
         k: {"type": type(o).__name__, "detail": getattr(o, "detail", "")}
         for k, o in all_outcomes.items()
         if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman))
     }
+    for src in skipped_cold_bulk:
+        incomplete_sources[src] = {
+            "type": "ColdBulkSkipped",
+            "detail": COLD_BULK_DETAIL,
+        }
 
     return {
         "query": query,
         "domain": clean_domain or None,
         "sources_queried": list(outcomes.keys()),
+        "skipped_cold_bulk": skipped_cold_bulk,
         "pivots": pivots,
         "outcomes": {k: o.to_dict() for k, o in outcomes.items()},
         "pivot_outcomes": {k: o.to_dict() for k, o in pivot_outcomes.items()},
@@ -861,6 +929,8 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         f"== Investigate == {report['query']!r}",
         f"sources queried: {', '.join(report['sources_queried'])}",
     ]
+    if report.get("skipped_cold_bulk"):
+        lines.append(f"skipped cold bulk: {', '.join(report['skipped_cold_bulk'])}")
     summ = report["summary"]
     lines.append(
         f"hits: {len(summ['hit_sources'])}  |  verified absences: {len(summ['verified_absence_sources'])}  |  incomplete: {len(summ['incomplete_sources'])}"

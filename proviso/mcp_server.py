@@ -23,6 +23,7 @@ from .core import archive as _archive
 from .core.archive import default_archive_path
 from .core import doctor as _doctor
 from .core import extract as _extract
+from .core import feedback as _feedback
 from .core import gates as _gates
 from .core import http as _http
 from .core import investigate as _investigate
@@ -31,12 +32,14 @@ from .core.limits import Limiter, POLICIES
 from .core.registry import (
     all_specs,
     available_optional_plugins,
+    enabled_packs,
     get_spec,
     include_optional_plugins,
     known_packs,
+    set_pack_enabled,
 )
-from .core.results import Hit, RateLimited
-from .core.store import Store
+from .core.results import Hit
+from .core.store import Store, db_location
 
 _MCP_SENSITIVE_PARTS = frozenset({
     ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
@@ -78,6 +81,79 @@ def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
     )
 
 PROTOCOL_VERSION = "2025-03-26"
+
+MCP_INSTRUCTIONS = (
+    "proviso is an evidentiary public-records research server. Follow this contract strictly:\n"
+    "1. Five typed Outcomes (every Outcome returns with isError=false via `outcome`): "
+    "`Hit` (records found), `VerifiedAbsence` (bounded zero-result proof), `AccessBlocker` "
+    "(403/404/WAF/SPA/bad-id -- NEVER an absence), `RateLimited` (budget/429/incomplete coverage "
+    "-- check `proviso_limits`, do not tight-loop), and `AwaitingHuman` (CAPTCHA/login gate with "
+    "`resume_token`; inspect via `proviso_gate_get`).\n"
+    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (exact query string + params; "
+    "`exact_match_supported=false` means token/fuzzy match) bounded by `not_searched` and `caveats`. "
+    "Never state an unqualified negative.\n"
+    "3. Counts & phrases: cite `total_matches` only when present (`counts=true`), never `len(results)` "
+    "trimmed by `limit`. Pass `options={\"exact\": true}` (or quote `'\"Phrase\"'`) on `sec`/`courtlistener`.\n"
+    "4. Discovery & bulk: call `proviso_sources(source=...)` before passing `options`; check `bulk_ready` "
+    "(`proviso_investigate` skips cold bulk sources unless `include_cold_bulk=true` or warmed via "
+    "`proviso bulk warm`). Toggle optional packs with `proviso_pack_manage`, configure SEC contact info with "
+    "`proviso config set contact-email`, and log friction via `proviso_feedback`.\n"
+    "5. Verbatim extraction: use `proviso_extract` for quotes/IDs/PDFs (check `provenance.source==\"ocr\"`). "
+    "Never bypass walls. Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
+)
+
+MCP_RESOURCES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "proviso://skill/proviso-usage",
+        "proviso-usage",
+        "Epistemic contract, typed Outcome rules, CLI/MCP workflows, and verbatim extraction guide (SKILL.md).",
+        "SKILL.md",
+    ),
+    (
+        "proviso://references/sources",
+        "proviso-sources-reference",
+        "Per-source syntax, identifier formats, counting rules, and caveats across built-in and optional sources.",
+        "references/sources.md",
+    ),
+)
+
+
+def skill_asset_dir() -> Path:
+    """Return bundled `_skills/proviso-usage` (or repo `skills/proviso-usage` in editable checkouts)."""
+    pkg_root = Path(__file__).resolve().parent
+    bundled = pkg_root / "_skills" / "proviso-usage"
+    if (bundled / "SKILL.md").is_file():
+        return bundled
+    return pkg_root.parent / "skills" / "proviso-usage"
+
+
+def list_mcp_resources() -> list[dict[str, Any]]:
+    """Return MCP resource descriptors exposed via `resources/list`."""
+    return [
+        {
+            "uri": uri,
+            "name": name,
+            "description": desc,
+            "mimeType": "text/markdown",
+        }
+        for uri, name, desc, _rel in MCP_RESOURCES
+    ]
+
+
+def read_mcp_resource(uri: str) -> list[dict[str, Any]]:
+    """Read an allowlisted MCP markdown resource without initializing store.db."""
+    base = skill_asset_dir()
+    for res_uri, _name, _desc, rel_path in MCP_RESOURCES:
+        if uri == res_uri:
+            target = base / rel_path
+            if not target.is_file():
+                raise FileNotFoundError(f"Bundled resource file missing: {rel_path}")
+            return [{
+                "uri": res_uri,
+                "mimeType": "text/markdown",
+                "text": target.read_text(encoding="utf-8"),
+            }]
+    raise KeyError(uri)
 
 
 def list_mcp_tools() -> list[dict[str, Any]]:
@@ -133,6 +209,11 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "domain": {"type": "string", "description": "Optional domain to run crtsh + wayback + TLS pivots."},
                     "limit": {"type": "integer", "default": 5},
                     "use_cache": {"type": "boolean", "default": True},
+                    "include_cold_bulk": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Download/query un-warmed local bulk sources (fara, sanctions, icij) instead of skipping them cleanly.",
+                    },
                     "compact": {"type": "boolean", "default": True, "description": "Return compact digest (top-3 hits + asked + caveats per source) instead of full raw tree."},
                     "wait_max_s": {"type": "number", "default": 5.0},
                 },
@@ -140,7 +221,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_extract",
-            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text.",
+            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman) with isError=false.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -151,7 +232,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "ids": {"type": "boolean", "default": False},
                     "tables": {"type": "boolean", "default": False},
                     "text": {"type": "boolean", "default": False},
-                    "max_chars": {"type": "integer", "default": 12000, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
+                    "max_chars": {"type": "integer", "default": _extract.DEFAULT_EXTRACT_MAX_CHARS, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
                 },
@@ -184,11 +265,31 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_gate_list",
-            "description": "List open awaiting_human CAPTCHA/login gates with tokens, sources, and URLs.",
+            "description": "List CAPTCHA/login gates filtered by state (default: awaiting_human; also done, cancelled, or all) and optional source.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["awaiting_human", "done", "cancelled", "all"],
+                        "default": "awaiting_human",
+                        "description": "Filter by gate state (default: awaiting_human).",
+                    },
+                    "source": {"type": "string", "description": "Optional source name filter."},
+                },
+            },
+        },
+        {
+            "name": "proviso_gate_get",
+            "description": "Inspect a humanomation gate job by resume_token (awaiting_human, done, or cancelled), including its archived files and parsed Outcome when completed.",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["token"],
+                "properties": {
+                    "token": {"type": "string", "description": "Gate resume_token from AwaitingHuman."},
+                },
             },
         },
         {
@@ -223,6 +324,52 @@ def list_mcp_tools() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+            },
+        },
+        {
+            "name": "proviso_feedback",
+            "description": (
+                "Append a private, owner-only (0600) timestamped usability friction note to "
+                "FEEDBACK.local.md (or $PROVISO_FEEDBACK) without opening store.db."
+            ),
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "What you tried, what happened, and what you expected (keep local/private; redact before public GitHub issues).",
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "default": "medium",
+                        "description": "Friction severity: low (papercut), medium (cost time), high (blocked task or risked wrong conclusion).",
+                    },
+                },
+            },
+        },
+        {
+            "name": "proviso_pack_manage",
+            "description": (
+                "Enable or disable an opt-in shipped source pack (e.g. 'us-state-local', 'federal-open-data', "
+                "'vendor-docs', or 'all'), persisting to enabled-packs.json and refreshing active sources immediately."
+            ),
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["pack", "enable"],
+                "properties": {
+                    "pack": {
+                        "type": "string",
+                        "description": "Optional source pack slug (e.g. 'us-state-local', 'federal-open-data', 'vendor-docs', or 'all').",
+                    },
+                    "enable": {
+                        "type": "boolean",
+                        "description": "True to enable the pack, False to disable it.",
+                    },
+                },
             },
         },
     ]
@@ -290,6 +437,7 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
         "query": report.get("query"),
         "domain": report.get("domain"),
         "sources_queried": report.get("sources_queried"),
+        "skipped_cold_bulk": report.get("skipped_cold_bulk") or [],
         "pivots": report.get("pivots"),
         "summary": report.get("summary"),
         "results_by_source": compact_outcomes,
@@ -347,8 +495,21 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
     source = str(args.get("source") or "").strip()
     query = str(args.get("query") or "")
     extra = dict(args["options"]) if isinstance(args.get("options"), dict) else None
-    if extra is not None and isinstance(extra.get("goggles"), str):
-        extra["goggles"] = [extra["goggles"]]
+    if extra is not None:
+        if extra.get("cache_dir") not in (None, ""):
+            return _text_result(
+                {
+                    "error": (
+                        "Refused: 'cache_dir' cannot be set via MCP proviso_search options "
+                        "(use PROVISO_BULK_DIR or source-specific env vars)."
+                    )
+                },
+                is_error=True,
+            )
+        if isinstance(extra.get("goggles"), str):
+            extra["goggles"] = [extra["goggles"]]
+        if isinstance(extra.get("goggle"), str):
+            extra["goggle"] = [extra["goggle"]]
     if not source or (not query and not extra):
         return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
     limit = max(1, int(args.get("limit") or 10))
@@ -380,6 +541,7 @@ def _tool_investigate(args: dict[str, Any], *, store: Store, limiter: Limiter) -
         store=store,
         limiter=limiter,
         use_cache=bool(args.get("use_cache", True)),
+        include_cold_bulk=bool(args.get("include_cold_bulk", False)),
     )
     if bool(args.get("compact", True)):
         return _text_result(_compact_investigation_report(report))
@@ -397,7 +559,30 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
             return _text_result({"error": path_err}, is_error=True)
 
     raw_max_chars = args.get("max_chars")
-    max_chars = 12000 if raw_max_chars is None else max(0, int(raw_max_chars))
+    if raw_max_chars is not None:
+        if isinstance(raw_max_chars, bool):
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+        try:
+            max_chars = int(raw_max_chars)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+        if max_chars < 0:
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+    else:
+        max_chars = _extract.DEFAULT_EXTRACT_MAX_CHARS
+
+    raw_ocr_pages = args.get("ocr_pages")
+    if raw_ocr_pages is not None:
+        if isinstance(raw_ocr_pages, bool):
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+        try:
+            ocr_pages = int(raw_ocr_pages)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+        if ocr_pages < 0:
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+    else:
+        ocr_pages = 50
 
     res = _extract.extract_target(
         target,
@@ -410,7 +595,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         max_chars=max_chars,
         use_browser=bool(args.get("browser", False)),
         allow_ocr=not bool(args.get("no_ocr", False)),
-        ocr_pages=int(args.get("ocr_pages") or 50),
+        ocr_pages=ocr_pages,
         http_fetch=_http.fetch,
         read_pdf_fn=_pdf.read_with_outcome,
     )
@@ -418,12 +603,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         return _text_result({"error": f"File not found: {target}"}, is_error=True)
     out = res.get("outcome")
     if out is not None:
-        if isinstance(out, RateLimited):
-            return _text_result(
-                {"error": "rate_limited", "source": out.source, "retry_after_s": out.retry_after_s, "detail": out.detail},
-                is_error=True,
-            )
-        return _text_result(out.to_dict(), is_error=True)
+        return _text_result(out.to_dict())
     out_payload = {"target": target, **res["payload"], "savings": res["stats"]}
     if res.get("archived"):
         out_payload["archived"] = res["archived"]
@@ -458,8 +638,34 @@ def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
     return _text_result({"limits": rows})
 
 
-def _tool_gate_list(*, store: Store) -> dict[str, Any]:
-    return _text_result({"gates": _gates.list_gates(store)})
+def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None = None) -> dict[str, Any]:
+    params = dict(args or {})
+    state = str(params.get("state") or "awaiting_human").strip().lower()
+    if state not in ("awaiting_human", "done", "cancelled", "all"):
+        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, or all."}, is_error=True)
+    source = str(params.get("source") or "").strip() or None
+    if store is None and not db_location().path.is_file():
+        return _text_result({"gates": []})
+    if store is None:
+        with Store() as tmp_store:
+            return _text_result({"gates": _gates.list_gates(tmp_store, state=state, source=source)})
+    return _text_result({"gates": _gates.list_gates(store, state=state, source=source)})
+
+
+def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[str, Any]:
+    token = str(args.get("token") or "").strip()
+    if not token:
+        return _text_result({"error": "'token' is required"}, is_error=True)
+    if store is None and not db_location().path.is_file():
+        return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
+    if store is None:
+        with Store() as tmp_store:
+            job = tmp_store.get_job(token)
+    else:
+        job = store.get_job(token)
+    if not job:
+        return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
+    return _text_result(job)
 
 
 def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
@@ -496,6 +702,89 @@ def _tool_doctor(*, store: Store | None = None) -> dict[str, Any]:
     return _text_result(_doctor.collect_diagnostics(store=store))
 
 
+def _tool_feedback(args: dict[str, Any]) -> dict[str, Any]:
+    text = str(args.get("text") or "").strip()
+    severity = args.get("severity", "medium")
+    if severity is not None and (not isinstance(severity, str) or severity not in _feedback.SEVERITIES):
+        return _text_result(
+            {"error": f"severity must be one of {', '.join(_feedback.SEVERITIES)}"},
+            is_error=True,
+        )
+    try:
+        explicit = (os.environ.get(_feedback.ENV) or "").strip()
+        try:
+            res = _feedback.append_entry(text, severity)
+        except OSError:
+            if explicit:
+                raise
+            fallback_path = Path.home() / ".proviso" / _feedback.DEFAULT_NAME
+            res = _feedback.append_entry(text, severity, path=fallback_path)
+    except (ValueError, OSError) as e:
+        return _text_result({"error": str(e)}, is_error=True)
+    payload: dict[str, Any] = {
+        "path": res["path"],
+        "created": res["created"],
+        "severity": severity,
+        "tracked": res["tracked"],
+    }
+    if res["tracked"]:
+        payload["warning"] = (
+            f"{res['path']} is inside a git checkout and not gitignored; "
+            "raw notes may name your task and local paths. Add it to .gitignore or set PROVISO_FEEDBACK."
+        )
+    return _text_result(payload)
+
+
+def _tool_pack_manage(args: dict[str, Any]) -> dict[str, Any]:
+    pack = str(args.get("pack") or "").strip().lower()
+    enable = args.get("enable")
+    if not isinstance(enable, bool):
+        return _text_result(
+            {"error": f"'enable' must be a JSON boolean (true or false), got {enable!r}"},
+            is_error=True,
+        )
+    try:
+        persisted_packs = set_pack_enabled(pack, enable)
+    except ValueError as e:
+        return _text_result({"error": str(e)}, is_error=True)
+
+    effective = sorted(enabled_packs())
+    opt_rows = available_optional_plugins()
+    warn_msg = None
+    if not enable and (
+        pack in effective
+        or "all" in effective
+        or "*" in effective
+        or (pack == "all" and bool(effective))
+    ):
+        warn_msg = (
+            "enabled-packs.json was updated on disk, but PROVISO_ENABLED_PACKS "
+            "in the process environment keeps the pack active for this process."
+        )
+    out: dict[str, Any] = {
+        "action": "enable" if enable else "disable",
+        "pack": pack,
+        "persisted_enabled_packs": persisted_packs,
+        "effective_enabled_packs": effective,
+        "active_sources": [s.name for s in all_specs()],
+        "optional_plugins": opt_rows,
+    }
+    if warn_msg:
+        out["warning"] = warn_msg
+    return _text_result(out)
+
+
+_NO_STORE_TOOLS: frozenset[str] = frozenset({
+    "proviso_sources",
+    "proviso_archive_verify",
+    "proviso_doctor",
+    "proviso_gate_list",
+    "proviso_gate_get",
+    "proviso_feedback",
+    "proviso_pack_manage",
+})
+
+
 def call_mcp_tool(
     name: str,
     arguments: dict[str, Any] | None = None,
@@ -506,14 +795,18 @@ def call_mcp_tool(
     """Execute one named MCP tool synchronously against core proviso modules."""
     args = dict(arguments or {})
 
-    readonly_no_store = {
+    no_store_handlers = {
         "proviso_sources": lambda: _tool_sources(args),
         "proviso_archive_verify": lambda: _tool_archive_verify(args),
         "proviso_doctor": lambda: _tool_doctor(store=store),
+        "proviso_gate_list": lambda: _tool_gate_list(args, store=store),
+        "proviso_gate_get": lambda: _tool_gate_get(args, store=store),
+        "proviso_feedback": lambda: _tool_feedback(args),
+        "proviso_pack_manage": lambda: _tool_pack_manage(args),
     }
-    if name in readonly_no_store:
+    if name in no_store_handlers:
         try:
-            return readonly_no_store[name]()
+            return no_store_handlers[name]()
         except Exception as e:
             return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
 
@@ -540,7 +833,6 @@ def call_mcp_tool(
         "proviso_extract": lambda: _tool_extract(args, store=store, limiter=call_limiter),
         "proviso_record": lambda: _tool_record(args, store=store),
         "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
-        "proviso_gate_list": lambda: _tool_gate_list(store=store),
         "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=store),
     }
     fn = handlers.get(name)
@@ -575,12 +867,45 @@ def handle_jsonrpc_message(
             "id": msg_id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True}, "resources": {}},
                 "serverInfo": {"name": "proviso", "version": __version__},
+                "instructions": MCP_INSTRUCTIONS,
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": list_mcp_resources()}}
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resourceTemplates": []}}
+    if method == "resources/read":
+        params = message.get("params") or {}
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if not isinstance(uri, str) or not uri.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: 'uri' string is required"},
+            }
+        try:
+            contents = read_mcp_resource(uri.strip())
+        except KeyError:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32002,
+                    "message": f"Resource not found: {uri}",
+                    "data": {"uri": uri},
+                },
+            }
+        except FileNotFoundError as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32603, "message": f"Internal error: {e}"},
+            }
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"contents": contents}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": list_mcp_tools()}}
     if method == "tools/call":
@@ -600,6 +925,16 @@ def handle_jsonrpc_message(
     }
 
 
+_STORE_TOOLS: frozenset[str] = frozenset({
+    "proviso_search",
+    "proviso_investigate",
+    "proviso_extract",
+    "proviso_record",
+    "proviso_limits",
+    "proviso_gate_cancel",
+})
+
+
 def serve_stdio(
     in_stream: TextIO | None = None,
     out_stream: TextIO | None = None,
@@ -611,11 +946,18 @@ def serve_stdio(
     reader = in_stream or sys.stdin
     writer = out_stream or sys.stdout
     owns_store = store is None
-    store = store or Store()
-    if limiter is None:
-        limiter = Limiter(store)
-        limiter.wait_for_spacing = True
-        limiter.wait_max_s = 5.0
+    active_store = store
+    active_limiter = limiter
+
+    def _ensure_session_store() -> tuple[Store, Limiter]:
+        nonlocal active_store, active_limiter
+        if active_store is None:
+            active_store = Store()
+        if active_limiter is None:
+            active_limiter = Limiter(active_store)
+            active_limiter.wait_for_spacing = True
+            active_limiter.wait_max_s = 5.0
+        return active_store, active_limiter
 
     try:
         for line in reader:
@@ -634,14 +976,41 @@ def serve_stdio(
                 writer.flush()
                 continue
 
-            resp = handle_jsonrpc_message(msg, store=store, limiter=limiter)
+            if not isinstance(msg, dict):
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                }
+                writer.write(json.dumps(err) + "\n")
+                writer.flush()
+                continue
+
+            call_store = active_store
+            call_limiter = active_limiter
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            tool_name = str(params.get("name") or "") if method == "tools/call" else ""
+            if method == "tools/call" and tool_name in _STORE_TOOLS:
+                call_store, call_limiter = _ensure_session_store()
+
+            resp = handle_jsonrpc_message(msg, store=call_store, limiter=call_limiter)
             if resp is not None:
                 writer.write(json.dumps(resp, default=str) + "\n")
                 writer.flush()
+                if (
+                    method == "tools/call"
+                    and tool_name == "proviso_pack_manage"
+                    and isinstance(resp.get("result"), dict)
+                    and not resp["result"].get("isError")
+                ):
+                    notif = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+                    writer.write(json.dumps(notif) + "\n")
+                    writer.flush()
         return 0
     finally:
-        if owns_store:
-            store.close()
+        if owns_store and active_store is not None:
+            active_store.close()
 
 
 def main() -> int:

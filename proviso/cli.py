@@ -314,7 +314,7 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
         if not a.query:
             print("courtlistener needs a query (or --docket <court>:<number>)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(courtlistener.search(a.query, a.type, a.court, store, limiter, use_cache, cursor=a.cursor),
+        return _emit(courtlistener.search(a.query, a.type, a.court, store, limiter, use_cache, cursor=a.cursor, exact=a.exact),
                      a.json or a.format == "json", a.limit)
 
     if a.cmd == "usaspending":
@@ -414,7 +414,16 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
                                    limiter=limiter, use_cache=use_cache), a.json, a.limit)
 
     if a.cmd == "sec":
+        from .core.env import warn_once
+        from .core.http import using_placeholder_sec_ua
         from .sources import sec as sec_src
+        if using_placeholder_sec_ua():
+            warn_once(
+                "sec:placeholder-contact-email",
+                "SEC EDGAR requests are using the shared placeholder User-Agent (bob@example.com), "
+                "which SEC Fair Access may 403-throttle. Set your own once via: "
+                "`proviso config set contact-email you@domain.com` (or export PROVISO_CONTACT_EMAIL).",
+            )
         if a.company:
             return _emit(sec_src.submissions(a.company, forms=a.forms, limit=a.limit, store=store,
                                              limiter=limiter, use_cache=use_cache), a.json, a.limit)
@@ -423,8 +432,8 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
             print("sec needs a query, --fulltext <query>, or --company <name|ticker|CIK>", file=sys.stderr)
             return EXIT_USAGE
         return _emit(sec_src.fulltext(q, forms=a.forms, date_from=a.date_from, date_to=a.date_to,
-                                      entity=a.entity, page=a.page, limit=a.limit, store=store,
-                                      limiter=limiter, use_cache=use_cache), a.json, a.limit)
+                                      entity=a.entity, exact=a.exact, page=a.page, limit=a.limit,
+                                      store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
 
     if a.cmd == "fara":
         from .sources import fara as fara_src
@@ -474,7 +483,8 @@ def _collect_value_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
     return frozenset(flags)
 
 
-def main(argv=None) -> int:
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
+    """Build the top-level ArgumentParser and dynamic plugin map."""
     p = argparse.ArgumentParser(prog="proviso",
                                 description="Federated research client with typed outcomes.")
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
@@ -519,6 +529,8 @@ def main(argv=None) -> int:
                    help="--docket only: filter docket entries by regex")
     c.add_argument("--format", choices=["rich", "json"], default="rich",
                    help="json is equivalent to the global --json")
+    c.add_argument("--exact", action="store_true",
+                   help="wrap query in phrase quotes for exact-phrase matching")
     c.add_argument("--cursor",
                    help="next page: pass meta.next_cursor from a prior result "
                         "(v4 pages by cursor, not page number)")
@@ -647,6 +659,8 @@ def main(argv=None) -> int:
     sc.add_argument("--entity", help="filter --fulltext to a CIK or entity name")
     sc.add_argument("--from", dest="date_from", help="filing date on/after YYYY-MM-DD")
     sc.add_argument("--to", dest="date_to", help="filing date on/before YYYY-MM-DD")
+    sc.add_argument("--exact", action="store_true",
+                    help="wrap full-text query in phrase quotes for exact-phrase EFTS matching")
     sc.add_argument("--page", type=int, default=1)
     _limit(sc)
 
@@ -778,7 +792,18 @@ def main(argv=None) -> int:
     inv.add_argument("query", help="target entity, contractor, or organization name")
     inv.add_argument("--sources", help="comma-separated sources to query (default: core investigative suite)")
     inv.add_argument("--domain", help="optional domain to include crtsh, wayback, and TLS subdomain pivots")
+    inv.add_argument("--include-cold-bulk", action="store_true",
+                     help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
     _limit(inv, default=5)
+
+    bk = sub.add_parser("bulk", help="inspect or pre-warm local SQLite bulk source indexes (fara, sanctions, icij, brokers, fec)")
+    bks = bk.add_subparsers(dest="bulk_cmd", required=True)
+    bks.add_parser("status", help="read-only readiness status of local bulk SQLite indexes")
+    bkw = bks.add_parser("warm", help="download and build local SQLite bulk index(es) before investigating")
+    bkw.add_argument("sources", nargs="*", help="bulk source names (default: investigate suite fara sanctions icij)")
+    bkw.add_argument("--all", action="store_true", help="warm all 5 bulk sources (fara, sanctions, icij, brokers, fec)")
+    bkw.add_argument("--refresh", action="store_true", help="force re-download and re-index even if already warm")
+    bkw.add_argument("--cycles", default="2024", help="comma-separated FEC election cycles when warming fec (default: 2024)")
 
     mp = sub.add_parser("mcp", help="MCP JSON-RPC 2.0 server over stdio")
     mp.add_argument("--list-tools", action="store_true", help="print MCP tool schemas as JSON and exit")
@@ -841,9 +866,14 @@ def main(argv=None) -> int:
     b.add_argument("--wait-ms", type=int, default=4000)
     b.add_argument("--save", help="write the HTML here and archive it")
 
-    g = sub.add_parser("gate", help="humanomation: list, resume, and cancel human gates")
+    g = sub.add_parser("gate", help="humanomation: list, inspect, resume, and cancel human gates")
     gs = g.add_subparsers(dest="gate_cmd", required=True)
-    gs.add_parser("list")
+    gl = gs.add_parser("list", help="list gate jobs (default: awaiting_human)")
+    gl.add_argument("--state", choices=["awaiting_human", "done", "cancelled", "all"],
+                    default="awaiting_human", help="filter gates by state (default: awaiting_human)")
+    gl.add_argument("--source", default=None, help="optional source filter")
+    gg = gs.add_parser("get", help="inspect a gate job by resume_token")
+    gg.add_argument("token", help="gate resume_token")
     gu = gs.add_parser("ui", help="open the gate worklist in a browser (easiest path)")
     gu.add_argument("--port", type=int, default=8787)
     gu.add_argument("--no-open", action="store_true", help="print the URL, do not launch a browser")
@@ -861,7 +891,10 @@ def main(argv=None) -> int:
     ex.add_argument("--ids", action="store_true", help="extract government identifiers")
     ex.add_argument("--tables", action="store_true", help="extract tables as rows")
     ex.add_argument("--text", action="store_true", help="readable text, chrome stripped")
-    ex.add_argument("--max-chars", type=int, default=0)
+    ex.add_argument("--max-chars", type=int, default=None,
+                    help="max text characters (0 for unlimited; default: 12000 in terminal, unlimited with --json)")
+    ex.add_argument("--no-truncate", action="store_true",
+                    help="print full extracted text in terminal without display truncation (alias for --max-chars 0)")
     ex.add_argument("--browser", action="store_true", help="fetch via browser tier")
     ex.add_argument("--no-ocr", action="store_true",
                     help="do not OCR a scanned PDF; report it as unreadable instead")
@@ -902,6 +935,14 @@ def main(argv=None) -> int:
     fb.add_argument("text", nargs="+",
                     help="what you tried, what happened, what you expected (use '-' to read stdin)")
     fb.add_argument("--severity", choices=["low", "medium", "high"], help="how much it cost you")
+    cfg = sub.add_parser("config", help="show or set persistent user defaults (e.g. contact-email) without opening store.db")
+    cfgs = cfg.add_subparsers(dest="config_cmd", required=True)
+    cfgs.add_parser("show", help="show effective config values and contact-email source (read-only)")
+    cfgs_set = cfgs.add_parser("set", help="persist a config value cleanly (0600 JSON)")
+    cfgs_set.add_argument("key", help="config key (e.g. contact-email)")
+    cfgs_set.add_argument("value", help="config value")
+    cfgs_unset = cfgs.add_parser("unset", help="remove a persisted config key")
+    cfgs_unset.add_argument("key", help="config key (e.g. contact-email)")
     sub.add_parser("doctor", help="read-only check of keys, binaries, web backend, storage, gates, and archive")
     ar = sub.add_parser("archive", help="inspect and verify locally archived evidence files")
     ars = ar.add_subparsers(dest="archive_cmd", required=True)
@@ -951,6 +992,12 @@ def main(argv=None) -> int:
             _limit(_dp)
             _dynamic_plugins[_sp.name] = _sp
 
+    return p, _dynamic_plugins
+
+
+def main(argv=None) -> int:
+    p, _dynamic_plugins = build_parser()
+
     _raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" in _raw_argv:
         _dd = _raw_argv.index("--")
@@ -989,6 +1036,8 @@ def main(argv=None) -> int:
     ))
     if a.wait_max < 0:
         p.error("--wait-max must be 0 or more seconds")
+    if getattr(a, "cmd", None) == "extract" and a.max_chars is not None and a.max_chars < 0:
+        p.error("--max-chars must be 0 or more")
 
     if a.cmd == "feedback":
         # Before `Store()` below: logging friction must not open or create a store.
@@ -1007,6 +1056,140 @@ def main(argv=None) -> int:
             print(json.dumps({"path": res["path"], "created": res["created"]}, indent=2))
         else:
             print(f"Appended to {res['path']}")
+        return 0
+
+    if a.cmd == "config":
+        # Before `Store()` below: config management must never create or open store.db.
+        from .core import config as _cfg
+        from .core.http import contact_email_info, using_placeholder_sec_ua
+        if a.config_cmd == "show":
+            p_cfg = _cfg.config_path()
+            vals = _cfg.load_config()
+            email, src = contact_email_info()
+            rep = {
+                "path": str(p_cfg),
+                "exists": p_cfg.is_file(),
+                "values": vals,
+                "effective": {
+                    "contact_email": email,
+                    "contact_email_source": src,
+                    "placeholder_sec_ua": using_placeholder_sec_ua(),
+                },
+            }
+            if a.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(f"config:   {rep['path']} ({'exists' if rep['exists'] else 'not created'})")
+                print(f"contact:  {email} (source={src}, placeholder={rep['effective']['placeholder_sec_ua']})")
+                if vals:
+                    for k, v in sorted(vals.items()):
+                        print(f"  {k} = {v}")
+            return 0
+        if a.config_cmd == "set":
+            try:
+                p_cfg, vals = _cfg.set_config_value(a.key, a.value)
+            except (ValueError, OSError) as e:
+                print(f"config set: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            if a.json:
+                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+            else:
+                print(f"Updated {p_cfg}: {a.key} -> {vals}")
+            return 0
+        if a.config_cmd == "unset":
+            try:
+                p_cfg, vals = _cfg.unset_config_value(a.key)
+            except (ValueError, OSError) as e:
+                print(f"config unset: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            if a.json:
+                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+            else:
+                print(f"Updated {p_cfg}: unset {a.key}")
+            return 0
+
+    if a.cmd == "bulk" and a.bulk_cmd == "status":
+        # Before `Store()` below: `bulk status` is strictly read-only and never creates store.db or *_bulk.
+        from .core import bulk as _bulk
+        statuses = _bulk.inspect_all_bulk_statuses()
+        if a.json:
+            print(json.dumps(statuses, indent=2))
+        else:
+            print("== Local bulk source indexes ==\n")
+            for src_name in _bulk.ALL_BULK_SOURCES:
+                st = statuses[src_name]
+                state = "WARM" if st["bulk_ready"] else "COLD"
+                sz = f", {st['index_bytes']} bytes" if st["index_db_exists"] else ""
+                print(f"  {src_name:<12} {state:<5} ({st['cache_dir']}{sz})")
+        return 0
+
+    if a.cmd == "sources":
+        # Before `Store()` below: `sources` catalog inspection must never create store.db.
+        from .core.registry import all_specs, get_spec, known_packs
+        if getattr(a, "packs", False):
+            packs = known_packs()
+            counts = {b: len(all_specs(pack=b)) for b in packs}
+            if a.json:
+                print(json.dumps(
+                    [{"pack": b, "description": desc, "count": counts[b]} for b, desc in sorted(packs.items())],
+                    indent=2,
+                ))
+                return 0
+            print("== Source packs ==\n")
+            for b, desc in sorted(packs.items()):
+                print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
+            return 0
+        if a.source:
+            spec = get_spec(a.source)
+            if spec is None:
+                known = ", ".join(s.name for s in all_specs())
+                print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
+                return EXIT_USAGE
+            specs = [spec]
+        else:
+            if a.pack and a.pack.strip().lower() not in known_packs():
+                valid = ", ".join(sorted(known_packs()))
+                print(f"sources: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
+                return EXIT_USAGE
+            specs = all_specs(pack=a.pack)
+        if a.json:
+            if a.brief:
+                payload = specs[0].to_brief_dict() if a.source else [s.to_brief_dict() for s in specs]
+            else:
+                payload = specs[0].to_dict() if a.source else [s.to_dict() for s in specs]
+            print(json.dumps(payload, indent=2))
+            return 0
+        if a.brief:
+            from .core.bulk import inspect_bulk_status
+            print("== Registered sources (brief index) ==\n")
+            for s in specs:
+                auth = s.requires_key or "none"
+                bulk_tag = ""
+                if s.driver == "bulk":
+                    st = inspect_bulk_status(s.name)
+                    bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+                print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth}{bulk_tag} — {s.summary}")
+            return 0
+        from .core.bulk import inspect_bulk_status
+        print("== Registered sources & epistemic boundaries ==\n")
+        for s in specs:
+            exact = ("yes" if s.exact_match_supported is True
+                     else "no (FUZZY)" if s.exact_match_supported is False
+                     else "query-dependent")
+            cnt = "yes (countable)" if s.counts else "no (not countable)"
+            bulk_tag = ""
+            if s.driver == "bulk":
+                st = inspect_bulk_status(s.name)
+                bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+            print(f"{s.name:<15} [{s.policy_name}]{bulk_tag} — {s.summary}")
+            print(f"  corpus:       {s.corpus}")
+            print(f"  counts:       {cnt}   |   exact match: {exact}")
+            if s.requires_key:
+                print(f"  auth/key:     {s.requires_key}")
+            print(f"  NOT searched: {'; '.join(s.not_searched)}")
+            for c_ in s.caveats:
+                print(f"  caveat:       !! {c_}")
+            print()
         return 0
 
     if a.cmd == "store" and a.store_cmd == "migrate":
@@ -1073,11 +1256,9 @@ def main(argv=None) -> int:
         if a.skill_cmd == "install":
             from pathlib import Path as _SkillPath
             import shutil as _shutil
+            from .mcp_server import skill_asset_dir
 
-            pkg_root = _SkillPath(__file__).resolve().parent
-            repo_skill = pkg_root.parent / "skills" / "proviso-usage"
-            bundled_skill = pkg_root / "_skills" / "proviso-usage"
-            src_dir = repo_skill if (repo_skill / "SKILL.md").is_file() else bundled_skill
+            src_dir = skill_asset_dir()
             if not (src_dir / "SKILL.md").is_file():
                 print("skill install: bundled proviso-usage skill not found", file=sys.stderr)
                 return EXIT_INTERNAL_ERROR
@@ -1120,6 +1301,23 @@ def main(argv=None) -> int:
             return 0
         return EXIT_USAGE
 
+    if a.cmd == "mcp":
+        # Before `Store()` below: `proviso mcp` uses lazy store creation like `proviso-mcp`.
+        from . import mcp_server
+        if a.list_tools:
+            print(json.dumps(mcp_server.list_mcp_tools(), indent=2))
+            return 0
+        if a.call:
+            try:
+                call_args = json.loads(a.args or "{}")
+            except json.JSONDecodeError as e:
+                print(f"mcp --args: invalid JSON: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            res = mcp_server.call_mcp_tool(a.call, call_args)
+            print(json.dumps(res, indent=2, default=str))
+            return EXIT_USAGE if res.get("isError") else 0
+        return mcp_server.serve_stdio()
+
     store = Store()
     try:
         limiter = Limiter(store)
@@ -1143,6 +1341,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         report = _inv.run_investigation(
             a.query, sources=sources, domain=a.domain,
             limit=a.limit or 5, store=store, limiter=limiter, use_cache=use_cache,
+            include_cold_bulk=bool(a.include_cold_bulk),
         )
         if a.json:
             print(json.dumps(report, indent=2, default=str))
@@ -1156,22 +1355,6 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         if summ["verified_absence_sources"]:
             return EXIT_VERIFIED_ABSENCE
         return 0
-
-    if a.cmd == "mcp":
-        from . import mcp_server
-        if a.list_tools:
-            print(json.dumps(mcp_server.list_mcp_tools(), indent=2))
-            return 0
-        if a.call:
-            try:
-                call_args = json.loads(a.args or "{}")
-            except json.JSONDecodeError as e:
-                print(f"mcp --args: invalid JSON: {e}", file=sys.stderr)
-                return EXIT_USAGE
-            res = mcp_server.call_mcp_tool(a.call, call_args, store=store, limiter=limiter)
-            print(json.dumps(res, indent=2, default=str))
-            return EXIT_USAGE if res.get("isError") else 0
-        return mcp_server.serve_stdio(store=store, limiter=limiter)
 
     if a.cmd == "plugin":
         from pathlib import Path as _PlugPath
@@ -1420,20 +1603,35 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             from .core.gateui import serve
             return serve(store, open_browser=not a.no_open, port=a.port)
         if a.gate_cmd == "list":
-            rows = gates.list_gates(store)
+            rows = gates.list_gates(store, state=a.state, source=a.source)
             if a.json:
                 print(json.dumps(rows, indent=2, default=str)); return 0
             if not rows:
-                print("No open gates."); return 0
-            print(f"{len(rows)} gate(s) awaiting a human:\n")
+                print(f"No gates in state={a.state!r}."); return 0
+            print(f"{len(rows)} gate(s) (state={a.state}):\n")
             for j in rows:
                 p = j["payload"]
                 req = f"  (task: {p['requested_by']})" if p.get("requested_by") else ""
-                print(f"  {j['token']}  [{p.get('gate_type','?')}]  {j['source']}{req}")
+                print(f"  {j['token']}  [{j['state']}] [{p.get('gate_type','?')}]  {j['source']}{req}")
                 print(f"    {p.get('url','')}")
                 if p.get("capture"):
                     print(f"    capture: {', '.join(p['capture'])}")
-            return EXIT_AWAITING_HUMAN
+            return EXIT_AWAITING_HUMAN if a.state == "awaiting_human" else 0
+        if a.gate_cmd == "get":
+            job = store.get_job(a.token)
+            if not job:
+                print(f"gate get: no gate with token {a.token!r}", file=sys.stderr)
+                return EXIT_NO_LOCAL_DATA
+            if a.json:
+                print(json.dumps(job, indent=2, default=str))
+            else:
+                p = job.get("payload") or {}
+                print(f"gate:   {job['token']} [{job['state']}]  source={job['source']}")
+                print(f"url:    {p.get('url', '')}")
+                res_obj = job.get("result") or {}
+                if res_obj.get("outcome"):
+                    print(f"outcome: {res_obj['outcome'].get('outcome')} (cached={res_obj.get('cached')})")
+            return 0
         if a.gate_cmd == "cancel":
             older_s = None
             if a.older_than:
@@ -1465,6 +1663,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         from .core import extract as _x
         from .core.http import fetch as _fetch
 
+        unlimited = bool(a.no_truncate or a.max_chars == 0)
+        extract_max_chars = 0 if (unlimited or a.max_chars is None) else a.max_chars
+        display_cap: int | None = None if unlimited else (
+            a.max_chars if a.max_chars is not None else _x.DEFAULT_EXTRACT_MAX_CHARS
+        )
+
         res = _x.extract_target(
             a.target,
             store=store,
@@ -1473,7 +1677,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             want_ids=a.ids,
             want_tables=a.tables,
             want_text=a.text,
-            max_chars=a.max_chars,
+            max_chars=extract_max_chars,
             use_browser=a.browser,
             allow_ocr=not a.no_ocr,
             ocr_pages=a.ocr_pages,
@@ -1535,14 +1739,14 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 print(f"  table {i}: {len(t)} rows | {' | '.join(t[0][:5])}")
             if "text" in payload:
                 txt = payload["text"]
-                cap = a.max_chars or 4000
-                if len(txt) > cap:
-                    print(txt[:cap])
-                    print(f"\n[TRUNCATED for display: {len(txt):,} chars total, "
-                          f"{len(txt) - cap:,} not shown. Use --json for the full text, "
-                          f"or --max-chars N to raise this cap.]")
-                else:
-                    print(txt)
+                total_chars = int(payload.get("total_chars", len(txt)))
+                shown = txt[:display_cap] if (display_cap is not None and len(txt) > display_cap) else txt
+                print(shown)
+                if total_chars > len(shown):
+                    omitted = total_chars - len(shown)
+                    print(f"\n[TRUNCATED for display: {total_chars:,} chars total, "
+                          f"{omitted:,} not shown. Use --json or --max-chars 0 (--no-truncate) "
+                          f"for the full text, or --max-chars N to raise this cap.]")
         return 0
 
     if a.cmd == "record":
@@ -1650,6 +1854,47 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"  note:      {r['note']}")
         return 0
 
+    if a.cmd == "bulk" and a.bulk_cmd == "warm":
+        from .core import bulk as _bulk
+        if a.all:
+            targets = list(_bulk.ALL_BULK_SOURCES)
+        elif a.sources:
+            targets = [s.strip().lower() for s in a.sources if s.strip()]
+        else:
+            targets = list(_bulk.INVESTIGATE_BULK_SOURCES)
+        bad = [t for t in targets if t not in _bulk.ALL_BULK_SOURCES]
+        if bad:
+            print(
+                f"bulk warm: unknown bulk source(s) {', '.join(bad)} "
+                f"(valid: {', '.join(_bulk.ALL_BULK_SOURCES)})",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            cycles_tuple = tuple(int(c.strip()) for c in str(a.cycles).split(",") if c.strip()) or (2024,)
+        except ValueError:
+            print(f"bulk warm: invalid --cycles {a.cycles!r}; expected comma-separated years (e.g. 2024)", file=sys.stderr)
+            return EXIT_USAGE
+        rep = _bulk.warm_bulk_sources(
+            targets,
+            store=store,
+            limiter=limiter,
+            refresh=bool(a.refresh),
+            cycles=cycles_tuple,
+            progress_cb=lambda m: print(f"proviso: {m}", file=sys.stderr),
+        )
+        if a.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            for sname in targets:
+                info = rep["sources"][sname]
+                state = "WARM" if info["ok"] else "FAILED"
+                print(f"  {sname:<12} {state}  ({info['cache_dir']})")
+                if not info["ok"] and info.get("outcome"):
+                    det = info["outcome"].get("detail") if isinstance(info["outcome"], dict) else info["outcome"]
+                    print(f"    {det}", file=sys.stderr)
+        return 0 if rep["all_ok"] else EXIT_ACCESS_BLOCKER
+
     if a.cmd == "store":
         if a.store_cmd == "prune":
             from .core import gates as _gates
@@ -1695,64 +1940,6 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                       "\n  never a paywall, an auth boundary, or personal data):"
                       "\n    ~/.proviso/allowed_hosts.json"
                       '\n    {"sos.example.gov": "State SOS -- public business registry"}')
-        return 0
-
-    if a.cmd == "sources":
-        from .core.registry import all_specs, get_spec, known_packs
-        if getattr(a, "packs", False):
-            packs = known_packs()
-            counts = {b: len(all_specs(pack=b)) for b in packs}
-            if a.json:
-                print(json.dumps(
-                    [{"pack": b, "description": desc, "count": counts[b]} for b, desc in sorted(packs.items())],
-                    indent=2,
-                ))
-                return 0
-            print("== Source packs ==\n")
-            for b, desc in sorted(packs.items()):
-                print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
-            return 0
-        if a.source:
-            spec = get_spec(a.source)
-            if spec is None:
-                known = ", ".join(s.name for s in all_specs())
-                print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
-                return EXIT_USAGE
-            specs = [spec]
-        else:
-            if a.pack and a.pack.strip().lower() not in known_packs():
-                valid = ", ".join(sorted(known_packs()))
-                print(f"sources: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
-                return EXIT_USAGE
-            specs = all_specs(pack=a.pack)
-        if a.json:
-            if a.brief:
-                payload = specs[0].to_brief_dict() if a.source else [s.to_brief_dict() for s in specs]
-            else:
-                payload = specs[0].to_dict() if a.source else [s.to_dict() for s in specs]
-            print(json.dumps(payload, indent=2))
-            return 0
-        if a.brief:
-            print("== Registered sources (brief index) ==\n")
-            for s in specs:
-                auth = s.requires_key or "none"
-                print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth} — {s.summary}")
-            return 0
-        print("== Registered sources & epistemic boundaries ==\n")
-        for s in specs:
-            exact = ("yes" if s.exact_match_supported is True
-                     else "no (FUZZY)" if s.exact_match_supported is False
-                     else "query-dependent")
-            cnt = "yes (countable)" if s.counts else "no (not countable)"
-            print(f"{s.name:<15} [{s.policy_name}] — {s.summary}")
-            print(f"  corpus:       {s.corpus}")
-            print(f"  counts:       {cnt}   |   exact match: {exact}")
-            if s.requires_key:
-                print(f"  auth/key:     {s.requires_key}")
-            print(f"  NOT searched: {'; '.join(s.not_searched)}")
-            for c_ in s.caveats:
-                print(f"  caveat:       !! {c_}")
-            print()
         return 0
 
     return EXIT_USAGE

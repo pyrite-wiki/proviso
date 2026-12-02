@@ -181,6 +181,79 @@ def index_brokers(conn: sqlite3.Connection, rows: list[dict], *, state: str | No
     return len(rows)
 
 
+def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path,
+                         limiter: Limiter, *, force_refresh: bool = False,
+                         query: str = "brokers", progress_cb=None):
+    """Ensure one state's data-broker table is indexed. Returns `(ok, err)`."""
+    if st_code not in STATE_FEEDS:
+        return True, None
+    st_row = conn.execute(
+        "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
+        (st_code,),
+    ).fetchone()
+    if st_row and st_row[0] > 0 and not force_refresh:
+        return True, None
+    with bulk_lock(cache_dir):
+        if not force_refresh:
+            st_row = conn.execute(
+                "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
+                (st_code,),
+            ).fetchone()
+            if st_row and st_row[0] > 0:
+                return True, None
+        allowed, retry, why = limiter.reserve(SOURCE)
+        if not allowed:
+            return False, RateLimited(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
+                source=SOURCE,
+                retry_after_s=int(retry) if retry else None,
+                detail=why,
+            )
+        if progress_cb:
+            progress_cb(f"[{SOURCE}] fetching {st_code} registry ({STATE_FEEDS[st_code]})...")
+        body, err = fetch(STATE_FEEDS[st_code], source=SOURCE, query=f"{st_code}:{query}", timeout=30.0)
+        limiter.note_outcome(SOURCE, err)
+        if err:
+            return False, err
+        try:
+            rows = parse_brokers_payload(body or "", default_state=st_code)
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] indexing {len(rows)} {st_code} rows...")
+            if rows:
+                index_brokers(conn, rows, state=st_code)
+            else:
+                with conn:
+                    conn.execute("DELETE FROM data_brokers WHERE state = ?", (st_code,))
+                mark_bulk_indexed(conn, st_code, 0)
+        except ValueError as e:
+            return False, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
+                mechanism=Blocker.SERVER_ERROR,
+                url=STATE_FEEDS[st_code],
+                detail=f"{e} -- NOT an absence.",
+            )
+    return True, None
+
+
+def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
+                   states: tuple[str, ...] = tuple(STATE_FEEDS),
+                   force_refresh: bool = False, query: str = "brokers",
+                   progress_cb=None):
+    """Ensure all `states` data-broker tables are indexed. Returns `(ok, err)`."""
+    for st_code in states:
+        ok, err = ensure_state_indexed(
+            st_code, conn, cache_dir, limiter,
+            force_refresh=force_refresh, query=query, progress_cb=progress_cb,
+        )
+        if not ok:
+            return False, err
+    if progress_cb:
+        progress_cb(f"[{SOURCE}] done ({', '.join(states)})")
+    return True, None
+
+
 def search(query: str, *, state: str = "all", exact_only: bool = False,
            refresh: bool = False, limit: int = 25, store: Store | None = None,
            limiter: Limiter | None = None, cache_dir: Path | None = None,
@@ -225,51 +298,12 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
         conn = conn_for(cache_dir)
         try:
             target_states = tuple(STATE_FEEDS) if st_filter == "ALL" else (st_filter,)
-            for st_code in target_states:
-                if st_code not in STATE_FEEDS:
-                    continue
-                st_row = conn.execute(
-                    "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
-                    (st_code,),
-                ).fetchone()
-                st_has_rows = bool(st_row and st_row[0] > 0)
-                if st_has_rows and not refresh:
-                    continue
-                with bulk_lock(root):
-                    if not refresh:
-                        st_row = conn.execute(
-                            "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
-                            (st_code,),
-                        ).fetchone()
-                        if st_row and st_row[0] > 0:
-                            continue
-                    allowed, retry, why = limiter.reserve(SOURCE)
-                    if not allowed:
-                        return RateLimited(
-                            query=q_clean,
-                            coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                            source=SOURCE,
-                            retry_after_s=int(retry) if retry else None,
-                            detail=why,
-                        )
-                    body, err = fetch(STATE_FEEDS[st_code], source=SOURCE, query=f"{st_code}:{q_clean}", timeout=30.0)
-                    limiter.note_outcome(SOURCE, err)
-                    if err:
-                        return err
-                    try:
-                        rows = parse_brokers_payload(body or "", default_state=st_code)
-                        if rows:
-                            index_brokers(conn, rows, state=st_code)
-                        else:
-                            mark_bulk_indexed(conn, st_code, 0)
-                    except ValueError as e:
-                        return AccessBlocker(
-                            query=q_clean,
-                            coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
-                            mechanism=Blocker.SERVER_ERROR,
-                            url=STATE_FEEDS[st_code],
-                            detail=f"{e} -- NOT an absence.",
-                        )
+            _ok, err = ensure_indexed(
+                conn, root, limiter,
+                states=target_states, force_refresh=refresh, query=q_clean,
+            )
+            if err is not None:
+                return err
 
             if exact_only:
                 clauses = ["(name_norm = ? OR dba_norm = ?)"]

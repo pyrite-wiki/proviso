@@ -318,6 +318,87 @@ def index_icij_data(conn: sqlite3.Connection, nodes: list[dict], rels: list[dict
     return len(nodes)
 
 
+def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
+                   force_refresh: bool = False, query: str = "icij",
+                   progress_cb=None):
+    """Ensure local ICIJ Offshore Leaks SQLite tables are populated. Returns `(ok, err)`."""
+    count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
+    if count_row and count_row[0] > 0 and not force_refresh:
+        return True, None
+    with bulk_lock(cache_dir):
+        if not force_refresh:
+            count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
+            if count_row and count_row[0] > 0:
+                return True, None
+        allowed, retry, why = limiter.reserve(SOURCE)
+        if not allowed:
+            return False, RateLimited(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
+                source=SOURCE,
+                retry_after_s=int(retry) if retry else None,
+                detail=why,
+            )
+        if fetch is _DEFAULT_HTTP_FETCH:
+            zip_dest = cache_dir / "full-oldb.LATEST.zip"
+            dl_path, err = download_bulk_file(
+                ICIJ_BULK_URL,
+                zip_dest,
+                source=SOURCE,
+                query=query,
+                force=force_refresh,
+                max_bytes=500 * 1024 * 1024,
+                progress_cb=progress_cb,
+            )
+            limiter.note_outcome(SOURCE, err)
+            if err:
+                return False, err
+            try:
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] indexing ICIJ CSV archive...")
+                cnt = index_icij_zip_file(conn, dl_path)
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] done ({cnt} nodes)")
+            except (ValueError, zipfile.BadZipFile) as e:
+                return False, AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
+                    mechanism=Blocker.SERVER_ERROR,
+                    url=ICIJ_BULK_URL,
+                    detail=f"{e} -- NOT an absence.",
+                )
+        else:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] fetching {ICIJ_BULK_URL}...")
+            body, err = fetch(
+                ICIJ_BULK_URL,
+                source=SOURCE,
+                query=query,
+                binary=True,
+                timeout=120.0,
+                max_bytes=500 * 1024 * 1024,
+            )
+            limiter.note_outcome(SOURCE, err)
+            if err:
+                return False, err
+            try:
+                nodes, rels = parse_icij_payload(body or b"")
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] indexing {len(nodes)} ICIJ nodes...")
+                index_icij_data(conn, nodes, rels)
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] done ({len(nodes)} nodes)")
+            except ValueError as e:
+                return False, AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
+                    mechanism=Blocker.SERVER_ERROR,
+                    url=ICIJ_BULK_URL,
+                    detail=f"{e} -- NOT an absence.",
+                )
+    return True, None
+
+
 def search(query: str, *, node_type: str = "all", jurisdiction: str | None = None,
            dataset: str | None = None, refresh: bool = False, limit: int = 25,
            store: Store | None = None, limiter: Limiter | None = None,
@@ -362,66 +443,11 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
         conn = conn_for(cache_dir)
         results: list[Result] = []
         try:
-            count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
-            if refresh or not (count_row and count_row[0] > 0):
-                with bulk_lock(root):
-                    count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
-                    if refresh or not (count_row and count_row[0] > 0):
-                        allowed, retry, why = limiter.reserve(SOURCE)
-                        if not allowed:
-                            return RateLimited(
-                                query=q_clean,
-                                coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                                source=SOURCE,
-                                retry_after_s=int(retry) if retry else None,
-                                detail=why,
-                            )
-                        if fetch is _DEFAULT_HTTP_FETCH:
-                            zip_dest = root / "full-oldb.LATEST.zip"
-                            dl_path, err = download_bulk_file(
-                                ICIJ_BULK_URL,
-                                zip_dest,
-                                source=SOURCE,
-                                query=q_clean,
-                                force=refresh,
-                                max_bytes=500 * 1024 * 1024,
-                            )
-                            limiter.note_outcome(SOURCE, err)
-                            if err:
-                                return err
-                            try:
-                                index_icij_zip_file(conn, dl_path)
-                            except (ValueError, zipfile.BadZipFile) as e:
-                                return AccessBlocker(
-                                    query=q_clean,
-                                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
-                                    mechanism=Blocker.SERVER_ERROR,
-                                    url=ICIJ_BULK_URL,
-                                    detail=f"{e} -- NOT an absence.",
-                                )
-                        else:
-                            body, err = fetch(
-                                ICIJ_BULK_URL,
-                                source=SOURCE,
-                                query=q_clean,
-                                binary=True,
-                                timeout=120.0,
-                                max_bytes=500 * 1024 * 1024,
-                            )
-                            limiter.note_outcome(SOURCE, err)
-                            if err:
-                                return err
-                            try:
-                                nodes, rels = parse_icij_payload(body or b"")
-                                index_icij_data(conn, nodes, rels)
-                            except ValueError as e:
-                                return AccessBlocker(
-                                    query=q_clean,
-                                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
-                                    mechanism=Blocker.SERVER_ERROR,
-                                    url=ICIJ_BULK_URL,
-                                    detail=f"{e} -- NOT an absence.",
-                                )
+            _ok, err = ensure_indexed(
+                conn, root, limiter, force_refresh=refresh, query=q_clean
+            )
+            if err is not None:
+                return err
 
             clauses = ["name_norm LIKE ?"]
             params: list[str] = [f"%{q_norm}%"]

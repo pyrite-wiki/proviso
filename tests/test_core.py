@@ -461,12 +461,60 @@ def test_extract_announces_display_truncation(tmp_path, capsys):
     when parsing failed -- data loss that looks like success."""
     from proviso.cli import main
     f = tmp_path / "big.txt"
-    f.write_text("x" * 9000)
+    f.write_text("x" * 15000)
     main(["extract", str(f), "--text"])
     out = capsys.readouterr().out
     assert "TRUNCATED for display" in out
-    assert "9,000 chars total" in out
+    assert "15,000 chars total" in out
+    assert "3,000 not shown" in out
     assert "--json" in out, "must name the way to get the full text"
+    assert "--max-chars 0" in out
+
+
+def test_extract_prints_survivor_under_12k_without_truncation(tmp_path, capsys):
+    """Survivors <= 12,000 chars (e.g. 6,823 or 9,000 chars) print without truncation."""
+    from proviso.cli import main
+    for size in (6823, 9000):
+        f = tmp_path / f"doc_{size}.txt"
+        f.write_text("x" * size)
+        assert main(["extract", str(f), "--text"]) == 0
+        out = capsys.readouterr().out
+        assert "TRUNCATED for display" not in out
+        assert ("x" * size) in out
+
+
+def test_extract_max_chars_zero_and_no_truncate_disable_cap(tmp_path, capsys):
+    """--max-chars 0 and --no-truncate disable CLI truncation cleanly."""
+    from proviso.cli import main
+    f = tmp_path / "huge.txt"
+    f.write_text("y" * 20000)
+    for flag in (["--max-chars", "0"], ["--no-truncate"]):
+        assert main(["extract", str(f), "--text", *flag]) == 0
+        out = capsys.readouterr().out
+        assert "TRUNCATED for display" not in out
+        assert ("y" * 20000) in out
+
+
+def test_extract_explicit_positive_max_chars_still_announces_truncation(tmp_path, capsys):
+    """Explicit --max-chars N < total_chars must still emit the truncation banner."""
+    from proviso.cli import main
+    f = tmp_path / "mid.txt"
+    f.write_text("z" * 9000)
+    assert main(["extract", str(f), "--text", "--max-chars", "500"]) == 0
+    out = capsys.readouterr().out
+    assert "TRUNCATED for display" in out
+    assert "9,000 chars total" in out
+    assert "8,500 not shown" in out
+
+
+def test_extract_negative_max_chars_exits_usage(tmp_path):
+    """Negative --max-chars fails fast with argparse usage error (exit 2)."""
+    from proviso.cli import main
+    f = tmp_path / "neg.txt"
+    f.write_text("hello")
+    with pytest.raises(SystemExit) as exc:
+        main(["extract", str(f), "--text", "--max-chars", "-1"])
+    assert exc.value.code == 2
 
 
 def test_global_flags_are_accepted_after_the_subcommand():

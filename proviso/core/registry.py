@@ -29,6 +29,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any, Callable
 
@@ -106,7 +107,7 @@ class SourceSpec:
 
     def to_brief_dict(self) -> dict:
         """Compact discovery summary omitting verbose boundary prose."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "summary": self.summary,
             "pack": self.pack,
@@ -116,10 +117,17 @@ class SourceSpec:
             "exact_match_supported": self.exact_match_supported,
             "counts": self.counts,
         }
+        if self.driver == "bulk":
+            from .bulk import inspect_bulk_status
+            st = inspect_bulk_status(self.name)
+            out["bulk_ready"] = st["bulk_ready"]
+            if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
+                out["bulk_indexed_at"] = st["bulk_indexed_at"]
+        return out
 
     def to_dict(self) -> dict:
         pol = POLICIES.get(self.policy_name)
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "policy_name": self.policy_name,
             "summary": self.summary,
@@ -141,6 +149,13 @@ class SourceSpec:
                 "cacheable": pol.cacheable,
             } if pol else None,
         }
+        if self.driver == "bulk":
+            from .bulk import inspect_bulk_status
+            st = inspect_bulk_status(self.name)
+            out["bulk_ready"] = st["bulk_ready"]
+            if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
+                out["bulk_indexed_at"] = st["bulk_indexed_at"]
+        return out
 
 
 REGISTRY: dict[str, SourceSpec] = {}
@@ -279,9 +294,26 @@ def set_pack_enabled(pack: str, enabled: bool) -> list[str]:
 
     updated = sorted(current)
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg.with_suffix(cfg.suffix + ".tmp")
-    tmp.write_text(json.dumps(updated, indent=2) + "\n")
-    tmp.replace(cfg)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cfg.parent,
+            prefix=f".{cfg.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(json.dumps(updated, indent=2) + "\n")
+        os.replace(tmp_name, cfg)
+    except BaseException:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     load_plugins(force=True)
     return updated
 

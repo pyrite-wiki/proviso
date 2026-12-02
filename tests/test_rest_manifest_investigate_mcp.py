@@ -253,17 +253,67 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
     """Phase 2 MCP server handles JSON-RPC lifecycle, tool dispatch, and stdio transport."""
     s, L = _kit(tmp_path)
 
-    # 1. Initialize + ping + notifications + unknown method
+    # 1. Initialize + instructions + resources + ping + notifications + unknown method
     init_resp = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     assert init_resp["result"]["protocolVersion"] == mcp_server.PROTOCOL_VERSION
     assert init_resp["result"]["serverInfo"]["name"] == "proviso"
+    assert init_resp["result"]["capabilities"] == {"tools": {"listChanged": True}, "resources": {}}
+    instr = init_resp["result"]["instructions"]
+    assert 800 <= len(instr) <= 1600
+    for term in (
+        "Hit",
+        "VerifiedAbsence",
+        "AccessBlocker",
+        "RateLimited",
+        "AwaitingHuman",
+        "not_searched",
+        "total_matches",
+        "proviso_sources",
+        "bulk_ready",
+        "proviso_pack_manage",
+        "proviso_feedback",
+        "proviso://skill/proviso-usage",
+        "proviso://references/sources",
+    ):
+        assert term in instr
+
+    res_list = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 101, "method": "resources/list"})
+    res_uris = {r["uri"]: r for r in res_list["result"]["resources"]}
+    assert set(res_uris) == {"proviso://skill/proviso-usage", "proviso://references/sources"}
+    assert all(r["mimeType"] == "text/markdown" for r in res_uris.values())
+
+    tmpl_list = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 102, "method": "resources/templates/list"})
+    assert tmpl_list["result"] == {"resourceTemplates": []}
+
+    root_dir = pathlib.Path(__file__).resolve().parent.parent
+    r_skill = mcp_server.handle_jsonrpc_message({
+        "jsonrpc": "2.0", "id": 103, "method": "resources/read",
+        "params": {"uri": "proviso://skill/proviso-usage"},
+    })
+    assert r_skill["result"]["contents"][0]["text"] == (
+        root_dir / "proviso" / "_skills" / "proviso-usage" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    r_refs = mcp_server.handle_jsonrpc_message({
+        "jsonrpc": "2.0", "id": 104, "method": "resources/read",
+        "params": {"uri": "proviso://references/sources"},
+    })
+    assert r_refs["result"]["contents"][0]["text"] == (
+        root_dir / "proviso" / "_skills" / "proviso-usage" / "references" / "sources.md"
+    ).read_text(encoding="utf-8")
+    for bad_uri in ("proviso://skill/nope", "proviso://../../etc/passwd"):
+        r_bad = mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0", "id": 105, "method": "resources/read", "params": {"uri": bad_uri},
+        })
+        assert r_bad["error"]["code"] == -32002
+    r_missing = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 106, "method": "resources/read", "params": {}})
+    assert r_missing["error"]["code"] == -32602
 
     assert mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     assert mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}
     unknown = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "no/such/method"})
     assert unknown["error"]["code"] == -32601
 
-    # 2. tools/list lists all 10 MCP tools
+    # 2. tools/list lists all MCP tools
     listed = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     tool_names = {t["name"] for t in listed["result"]["tools"]}
     assert {
@@ -274,9 +324,12 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
         "proviso_record",
         "proviso_limits",
         "proviso_gate_list",
+        "proviso_gate_get",
         "proviso_gate_cancel",
         "proviso_archive_verify",
         "proviso_doctor",
+        "proviso_feedback",
+        "proviso_pack_manage",
     } == tool_names
 
     # 3. tools/call on proviso_sources, proviso_extract, proviso_limits, proviso
@@ -328,7 +381,7 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
 
     # 5. CLI `mcp --list-tools` and `mcp --call proviso_limits`
     assert main(["mcp", "--list-tools"]) == 0
-    assert len(json.loads(capsys.readouterr().out)) == 10
+    assert "proviso_gate_get" in {t["name"] for t in json.loads(capsys.readouterr().out)}
     assert main(["mcp", "--call", "proviso_limits", "--args", '{"source": "web"}']) == 0
     lim_out = json.loads(capsys.readouterr().out)
     assert lim_out["isError"] is False
@@ -520,4 +573,151 @@ def test_no_python310_incompatible_fstring_backslashes():
                             if "\\" in seg:
                                 bad.append(f"{py.relative_to(root)}:{node.lineno}: {seg}")
     assert not bad, "Python 3.10-incompatible backslash inside f-string expression:\n" + "\n".join(bad)
+
+
+def test_exact_phrase_cli_mcp_and_investigate_entity_quoting(tmp_path, monkeypatch, capsys):
+    """#9: CLI --exact, MCP options.exact, and run_investigation auto-quote multi-word entities on sec/courtlistener."""
+    from proviso.cli import EXIT_VERIFIED_ABSENCE
+    seen: list[tuple[str, str]] = []
+
+    def _fake_fetch(url, *, source, query="", **kw):
+        seen.append((source, url))
+        if source == "sec":
+            return json.dumps({"hits": {"total": {"value": 0}, "hits": []}}), None
+        if source == "courtlistener":
+            return json.dumps({"count": 0, "results": []}), None
+        return "{}", None
+
+    from proviso.core import conformance as _conf
+    saved = _conf.patch_fetch_targets(_fake_fetch)
+    monkeypatch.setenv("PROVISO_DB", str(tmp_path / "exact_cli.db"))
+    try:
+        # CLI --exact
+        rc_sec = main(["--json", "sec", "Purdue Pharma", "--exact"])
+        assert rc_sec == EXIT_VERIFIED_ABSENCE
+        sec_j = json.loads(capsys.readouterr().out)
+        assert sec_j["asked"][0]["query"] == '"Purdue Pharma"'
+        assert sec_j["asked"][0]["exact_match_supported"] is True
+
+        rc_cl = main(["--json", "courtlistener", "Purdue Pharma", "--exact"])
+        assert rc_cl == EXIT_VERIFIED_ABSENCE
+        cl_j = json.loads(capsys.readouterr().out)
+        assert cl_j["asked"][0]["query"] == '"Purdue Pharma"'
+
+        # MCP options={"exact": True}
+        with Store(tmp_path / "exact_mcp.db") as st:
+            res = mcp_server.call_mcp_tool(
+                "proviso_search",
+                {"source": "sec", "query": "CoreCivic Holdings", "use_cache": False, "options": {"exact": True}},
+                store=st, limiter=Limiter(st),
+            )
+            assert res["isError"] is False
+            data = json.loads(res["content"][0]["text"])
+            assert data["asked"][0]["query"] == '"CoreCivic Holdings"'
+            assert data["asked"][0]["exact_match_supported"] is True
+
+            # run_investigation quotes multi-word entity automatically on sec/courtlistener
+            seen.clear()
+            rep = investigate.run_investigation(
+                "Purdue Pharma",
+                sources=["sec", "courtlistener"],
+                store=st,
+                limiter=Limiter(st),
+                use_cache=False,
+            )
+            assert rep["outcomes"]["sec"]["asked"][0]["query"] == '"Purdue Pharma"'
+            assert rep["outcomes"]["courtlistener"]["asked"][0]["query"] == '"Purdue Pharma"'
+            assert any("q=%22Purdue+Pharma%22" in u for src, u in seen if src == "sec")
+            assert any("q=%22Purdue%20Pharma%22" in u for src, u in seen if src == "courtlistener")
+
+            # Boolean query is NOT wrapped as a single phrase
+            seen.clear()
+            rep_bool = investigate.run_investigation(
+                "Purdue OR Sackler",
+                sources=["sec"],
+                store=st,
+                limiter=Limiter(st),
+                use_cache=False,
+            )
+            assert rep_bool["outcomes"]["sec"]["asked"][0]["query"] == "Purdue OR Sackler"
+    finally:
+        _conf._restore_fetches(saved)
+
+
+def test_investigate_skips_cold_bulk_unless_included_or_warmed(tmp_path, monkeypatch):
+    """#10: cold bulk sources are skipped safely without VerifiedAbsence unless warmed or --include-cold-bulk."""
+    from proviso.core import conformance as _conf
+    from proviso.sources import fara
+
+    seen: list[str] = []
+
+    def _fake_fetch(url, *, source, query="", **kw):
+        seen.append(source)
+        if source == "sec":
+            return json.dumps({"hits": {"total": {"value": 0}, "hits": []}}), None
+        if source == "fara":
+            return '"Foreign Principal","Country/Location Represented","Registration Number","Registrant Name"\n"Other","UK","1","R"\n', None
+        return "{}", None
+
+    saved = _conf.patch_fetch_targets(_fake_fetch)
+    try:
+        with Store(tmp_path / "cold_inv.db") as st:
+            lim = Limiter(st)
+            rep = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara", "sanctions", "icij"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+            )
+            assert seen == ["sec"]
+            assert rep["sources_queried"] == ["sec"]
+            assert rep["skipped_cold_bulk"] == ["fara", "sanctions", "icij"]
+            assert rep["summary"]["is_complete"] is False
+            for blk_src in ("fara", "sanctions", "icij"):
+                assert rep["summary"]["incomplete_sources"][blk_src]["type"] == "ColdBulkSkipped"
+                assert "proviso bulk warm" in rep["summary"]["incomplete_sources"][blk_src]["detail"]
+                assert "--include-cold-bulk" in rep["summary"]["incomplete_sources"][blk_src]["detail"]
+                assert blk_src not in rep["summary"]["verified_absence_sources"]
+
+            # MCP compact surface carries skipped_cold_bulk
+            mcp_res = mcp_server.call_mcp_tool(
+                "proviso_investigate",
+                {"query": "CoreCivic", "sources": ["sec", "fara"], "use_cache": False, "compact": True},
+                store=st,
+                limiter=lim,
+            )
+            assert mcp_res["isError"] is False
+            mcp_body = json.loads(mcp_res["content"][0]["text"])
+            assert mcp_body["skipped_cold_bulk"] == ["fara"]
+
+            # include_cold_bulk=True runs FARA directly
+            seen.clear()
+            rep_inc = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+                include_cold_bulk=True,
+            )
+            assert set(rep_inc["sources_queried"]) == {"sec", "fara"}
+            assert rep_inc["skipped_cold_bulk"] == []
+            assert "fara" in rep_inc["summary"]["verified_absence_sources"]
+
+            # Once FARA is warm (now indexed above!), default run_investigation queries it without include_cold_bulk
+            seen.clear()
+            rep_warm = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara", "icij"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+            )
+            assert set(rep_warm["sources_queried"]) == {"sec", "fara"}
+            assert rep_warm["skipped_cold_bulk"] == ["icij"]
+            assert "fara" not in seen  # answered purely from warmed SQLite!
+    finally:
+        _conf._restore_fetches(saved)
+
 
