@@ -7,7 +7,7 @@ Every `proviso` source registers a validated [`SourceSpec`](../proviso/core/regi
 Three generic drivers cover most government and public-records endpoints:
 - **`socrata`**: Tyler Data & Insights / SODA v2 open-data portals (`https://<domain>/resource/<dataset_id>.json`)
 - **`arcgis`**: Esri ArcGIS REST `FeatureServer` / `MapServer` layers
-- **`rest`**: Generic JSON REST search endpoints (`rows_path`, optional `total_path`)
+- **`rest`**: Generic JSON REST search endpoints (`rows_path`, optional `total_path`). For root-array endpoints (`"rows_path": "$"` or `""`), a bare `[]` is refused as an `AccessBlocker` by default because it has no envelope distinguishing empty results from an error; set `"empty_array_is_absence": true` only when the upstream API explicitly documents `[]` as its zero-results shape.
 
 ### Quick Scaffold with Schema Discovery
 
