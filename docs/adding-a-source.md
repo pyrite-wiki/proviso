@@ -79,4 +79,10 @@ proviso plugin check --all-optional   # include all shipped optional source pack
 proviso plugin check usaspending --live --report canary-report.json
 ```
 
-With `--live`, each canary queries a known positive and requires a `Hit` with at least one result; `VerifiedAbsence` fails as `drift-suspected` (unless the source is listed in `EXPECT_ABSENCE`), while transient rate limits or timeouts retry once after 5s and exit 0 with a warning. Hard failures (`drift-suspected`, `blocked`, `exception`) exit 1, and `--report PATH` writes a JSON summary report.
+With `--live`, each canary queries a known positive and requires a `Hit` with at least one result; `VerifiedAbsence` fails as `drift-suspected` (unless the source is listed in `EXPECT_ABSENCE`), while transient rate limits or timeouts retry once after 5s and exit 0 with a warning. Hard failures (`drift-suspected`, `blocked`, `exception`) exit 1, and `--report PATH` writes a JSON summary report with a `live_status` per source (`pass`, `fail`, `transient`, `skipped`, `needs-secret`).
+
+The known-positive query comes from, in order: a hard-coded call in `_invoke_live_canary`, the `LIVE_CANARY_PROBES` table in `proviso/core/conformance.py`, or a manifest's `canary_query`. Never rely on the conformance probes for this: they are designed to miss. Bulk canaries get a fresh cache directory (`{live_dir}`) so they download and index the real dataset. A shipped source without an explicit canary fails the test suite. Three other tables account for sources on purpose:
+
+- `LIVE_SKIP` (name -> reason): the canary is not run and is reported as `skipped`, never as a pass.
+- `LIVE_NEEDS_SECRET` (name -> env var): `auth-required` without the credential is reported as `needs-secret`; with the credential it is a hard `blocked`.
+- `LIVE_TRANSIENT_5XX` (name -> justification): HTTP 5xx is retried after 30s and then scored `transient`, for upstreams with evidence of routine 5xx.

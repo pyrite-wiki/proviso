@@ -37,6 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `counts_citable` boolean in `Hit` JSON output, the `scope:` header line, and `more: yes (pass --page N)` pagination hints. (#88)
 - `"empty_array_is_absence": true` boolean opt-in for declarative REST plugin manifests. (#91)
 - `sec_contact` (`configured` | `unset`) in `proviso doctor` and `effective.sec_contact_configured` in `proviso config show --json`. (#92)
+- `plugin check --live` reports a `live_status` per source (`pass`, `fail`, `transient`, `skipped`, `needs-secret`) and prints `[SKIP]` for explicit skips, which never count as passes. `LIVE_SKIP`, `LIVE_NEEDS_SECRET` (courtlistener: `COURTLISTENER_TOKEN`, now passed from a repository secret in the canary workflow) and `LIVE_TRANSIENT_5XX` (crt.sh) record each exception and its reason.
 - Probe metadata fields: `asked.params.ecosystem_source` (`flag`, `purl`, `prefix`, or `scoped-npm-name`) in `osv` and `entries_source` (`docket-page` or `recap_documents (partial)`) in `courtlistener --docket`. (#76, #82)
 
 ### Fixed (other)
@@ -46,6 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Documentation drift and automated facts check.** Updated source counts (`30` built-in, `36` with `--all-optional`), added `osv` and `packages` to the README table, listed all `13` MCP tools with read-only vs state-changing annotations, documented `Held` (exit `15`), `Blocker.TIMEOUT`, uncountable `icij`, all `6` bulk sources (including `exclusions`), Python/test counts, and pack wording, and added `tests/test_docs_facts.py`. (#79)
 - **Build commit resolution inside linked git worktrees.** `build_commit()` now resolves `.git` `commondir` (loose and packed refs) so `--version` and `doctor` retain the commit SHA in linked worktrees. (#80)
 - **Test-suite hardening and flaky tests.** Added an autouse non-loopback socket guard (`@pytest.mark.allow_network` opt-out), allowlist-scrubbed subprocess environments, a stricter absence sweep covering optional packs and `rest_manifest`, and a barrier-synchronized fairness test; routed the sanctions download stub by filename stem instead of temp-path substring to fix a ~1% flake; updated the alias end-to-end sanctions fixture timestamp from 2023 to `time.time()` so it remains fresh under the 24h max age and socket guard. (#85, #89, #90)
+- **Live canary runs real known-positive queries (#94).** The six bulk sources (fara, brokers, exclusions, sanctions, icij, fec) used to "fail" with a `VerifiedAbsence` in ~2 ms because their canary reused the empty-fixture index left by the offline checks. Every shipped source now has an explicit known-positive canary (`LIVE_CANARY_PROBES`), bulk canaries download and index the real dataset into a fresh directory, and the canary waits for politeness spacing instead of rate-limiting itself. lda, docs, oscn, socrata and arcgis canaries now query records that exist, the last two on real public datasets.
 
 ## [0.1.0a2] - 2026-12-02
 

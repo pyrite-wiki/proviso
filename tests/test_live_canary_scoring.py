@@ -285,7 +285,10 @@ def test_cli_plugin_check_live_report_exits_1_on_drift_and_0_on_transient(
     assert drift_report.is_file()
     rows = json.loads(drift_report.read_text(encoding="utf-8"))
     assert len(rows) == 1
-    assert set(rows[0].keys()) == {"name", "passed", "live_outcome", "live_failure_kind", "errors"}
+    assert set(rows[0].keys()) == {
+        "name", "passed", "live_status", "live_outcome", "live_failure_kind", "live_skip_reason", "errors",
+    }
+    assert rows[0]["live_status"] == "fail"
     assert rows[0]["name"] == "kev"
     assert rows[0]["passed"] is False
     assert rows[0]["live_outcome"] == "VerifiedAbsence"

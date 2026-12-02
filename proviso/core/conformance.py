@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -31,6 +32,7 @@ from . import limits as core_limits
 from .env import env_overrides
 from .limits import Limiter
 from .registry import (
+    ConformanceProbe,
     SourceSpec,
     all_specs,
     get_spec,
@@ -578,10 +580,148 @@ _sleep = time.sleep
 # are known positives where an absence signals upstream schema drift.
 EXPECT_ABSENCE: dict[str, str] = {}
 
+# Sources whose live canary is deliberately NOT run, mapping name -> reason. A
+# skipped canary is reported as `live_status="skipped"` (never as a pass) and
+# does not fail the run. Empty today: every bulk dataset fits a weekly GitHub
+# runner (measured 2026-12-02 with fresh caches: icij ~630 MB on disk in ~40 s,
+# fec cycle 2008 pas2+oth ~240 MB, sanctions ~110 MB, exclusions ~15 s, fara
+# and CA brokers < 5 MB). Add an entry here rather than letting a source fall
+# back to its conformance probe, which is designed to MISS.
+LIVE_SKIP: dict[str, str] = {}
+
+# Sources whose upstream requires a credential, mapping name -> env var. When
+# the credential is absent and the canary comes back `auth-required`, it is
+# reported as `live_status="needs-secret"` (an explicit skip, not a pass and not
+# a hard failure). With the credential present, `auth-required` is a hard
+# `blocked` failure: the token is wrong or revoked.
+LIVE_NEEDS_SECRET: dict[str, str] = {
+    # CourtListener's v4 search API answers anonymous requests with HTTP 401
+    # {"detail": "Authentication credentials were not provided."} (verified
+    # 2026-12-02); it used to be open (see sources/courtlistener.py docstring).
+    "courtlistener": "COURTLISTENER_TOKEN",
+}
+
+# Sources whose upstream HTTP 5xx is retried (after LIVE_5XX_RETRY_SLEEP_S) and,
+# if it persists, scored `transient` instead of `blocked`. Only for upstreams
+# with evidence of routine 5xx that is not drift; mapping name -> justification.
+LIVE_TRANSIENT_5XX: dict[str, str] = {
+    "crtsh": (
+        "crt.sh is a single best-effort Postgres-backed service: the 2026-12-02 CI canary got "
+        "a 5xx in 368 ms while the identical query succeeded locally the same hour (in 63 s), "
+        "and 8 identical requests minutes apart took 0.5-38 s. A 5xx there is load, not drift."
+    ),
+}
+
 LIVE_TRANSIENT_RETRY_SLEEP_S = 5.0
+LIVE_5XX_RETRY_SLEEP_S = 30.0
+# Politeness spacing the live canary waits for instead of failing as RateLimited
+# (bulk sources such as exclusions reserve twice: a listing request, then the
+# download, 1 s apart).
+LIVE_WAIT_MAX_S = 10.0
+
+# Explicit known-positive canaries, run through the source's own option
+# validation (`invoke_source_spec`). `{live_dir}` expands to a fresh directory
+# no offline fixture has written to, so bulk sources download and index the
+# real dataset. Every query here was verified live on 2026-12-02.
+LIVE_CANARY_PROBES: dict[str, ConformanceProbe] = {
+    # Bulk sources. Before this table they fell through to the conformance
+    # probe, whose cache_dir still held the EMPTY-fixture index from check 5,
+    # so they certified VerifiedAbsence in ~2 ms without touching the network.
+    "fara": ConformanceProbe("fara.live", "", {"country": "El Salvador", "cache_dir": "{live_dir}/fara"}),
+    "brokers": ConformanceProbe("brokers.live", "Acxiom", {"state": "CA", "cache_dir": "{live_dir}/brokers"}),
+    "exclusions": ConformanceProbe("exclusions.live", "Smith", {"cache_dir": "{live_dir}/exclusions"}),
+    "sanctions": ConformanceProbe("sanctions.live", "Intellexa", {"cache_dir": "{live_dir}/sanctions"}),
+    "icij": ConformanceProbe("icij.live", "Mossack Fonseca", {"cache_dir": "{live_dir}/icij"}),
+    "fec": ConformanceProbe(
+        "fec.live",
+        "",
+        {
+            # Purdue Pharma PAC -> Rogers for Congress (MI): 2 rows in pas2 2008,
+            # the pair tests/fixtures_fec_purdue_rogers.py was extracted from.
+            "from_committee": "C00370643",
+            "to_committee": "C00343863",
+            "cycles": "2008",
+            "cache_dir": "{live_dir}/fec",
+        },
+    ),
+    # REST sources whose conformance probe is a deliberate miss.
+    "lda": ConformanceProbe("lda.live", "", {"client": "Purdue Pharma", "year": 2008}),
+    "docs": ConformanceProbe("docs.live", "hooks", {"site": "claude-code"}),
+    "oscn": ConformanceProbe("oscn.live", "", {"county": "tulsa", "lname": "Smith", "year": 2024}),
+    "courtlistener": ConformanceProbe("courtlistener.live", "Purdue Pharma"),
+    # These passed on "probe"-style conformance queries only by coincidence;
+    # give them a query that is positive on purpose.
+    "crossref": ConformanceProbe("crossref.live", "Retraction Watch"),
+    "fedreg": ConformanceProbe("fedreg.live", "endangered species"),
+    "news": ConformanceProbe("news.live", "Supreme Court"),
+    "nonprofit": ConformanceProbe("nonprofit.live", "American Red Cross"),
+    "propublica": ConformanceProbe("propublica.live", "Bondi"),
+    "samgov": ConformanceProbe("samgov.live", "software"),
+    "sec": ConformanceProbe("sec.live", '"Purdue Pharma"'),
+    "usaspending": ConformanceProbe("usaspending.live", "Lockheed Martin"),
+    # Generic drivers: their conformance probes point at placeholder hosts.
+    "socrata": ConformanceProbe(
+        "socrata.live",
+        "OLIVIA",
+        {"domain": "data.cityofnewyork.us", "dataset": "25th-nujf"},  # NYC Popular Baby Names
+    ),
+    "arcgis": ConformanceProbe(
+        "arcgis.live",
+        "Springfield",
+        {
+            # Esri's long-lived public sample server, USA cities layer.
+            "layer_url": "https://sampleserver6.arcgisonline.com/arcgis/rest/services/USA/MapServer/0",
+            "field": "areaname",
+        },
+    ),
+}
+
+# Sources whose canary is hard-coded in `_invoke_live_canary`.
+_DIRECT_CANARIES = frozenset({
+    "openalex", "kev", "openfda", "cfpb", "epa", "wayback", "gdelt", "crtsh",
+    "montana_cadastral", "nyc_contracts", "web", "chicago_contracts",
+    "datagov_catalog", "gleif", "packages", "osv",
+})
 
 
-def _invoke_live_canary(spec: SourceSpec, ep_fn: Callable, s_live: Store, L_live: Limiter):
+def has_explicit_live_canary(spec: SourceSpec) -> bool:
+    """True when `spec`'s live canary is a deliberate known-positive or an explicit skip."""
+    return (
+        spec.name in _DIRECT_CANARIES
+        or spec.name in LIVE_CANARY_PROBES
+        or spec.name in LIVE_SKIP
+        or bool(spec.canary_query and spec.run is not None)
+    )
+
+
+def _live_secret_present(name: str) -> bool:
+    if name == "courtlistener":
+        from ..sources import courtlistener
+        return bool(courtlistener._token())
+    var = LIVE_NEEDS_SECRET.get(name)
+    return bool(var and (os.environ.get(var) or "").strip())
+
+
+def _run_live_probe(spec: SourceSpec, probe: ConformanceProbe, s_live: Store, L_live: Limiter,
+                    live_dir: Path):
+    from .investigate import invoke_source_spec
+
+    opts = {
+        k: (v.replace("{live_dir}", str(live_dir)) if isinstance(v, str) else v)
+        for k, v in (probe.options or {}).items()
+    }
+    with env_overrides(dict(probe.env or {})):
+        return invoke_source_spec(
+            spec, probe.query, limit=2, store=s_live, limiter=L_live, use_cache=False, extra=opts,
+        )
+
+
+def _invoke_live_canary(spec: SourceSpec, ep_fn: Callable, s_live: Store, L_live: Limiter,
+                        live_dir: Path | None = None):
+    if spec.name in LIVE_CANARY_PROBES:
+        if live_dir is None:
+            live_dir = Path(tempfile.mkdtemp(prefix=f"es_live_{spec.name}_"))
+        return _run_live_probe(spec, LIVE_CANARY_PROBES[spec.name], s_live, L_live, live_dir)
     if spec.name == "openalex":
         from ..sources import openalex
         return openalex.search("CISA", limit=2, store=s_live, limiter=L_live, use_cache=False)
@@ -637,7 +777,12 @@ def _score_live_outcome(
     *,
     min_results: int = 1,
 ) -> tuple[bool, str | None, str]:
-    """Score one live canary outcome as `(ok, live_failure_kind, live_outcome)`."""
+    """Score one live canary outcome as `(ok, live_failure_kind, live_outcome)`.
+
+    Failure kinds: `drift-suspected`, `blocked`, `exception` (hard), `transient`
+    (retried, exits 0 with a warning) and `needs-secret` (explicit skip: the
+    upstream wants a credential the runner does not have).
+    """
     if isinstance(out, Hit):
         outcome = f"Hit ({len(out.results)} hits)"
         if len(out.results) >= min_results:
@@ -655,8 +800,30 @@ def _score_live_outcome(
         outcome = f"AccessBlocker ({mech})"
         if out.mechanism in (Blocker.TIMEOUT, Blocker.NETWORK):
             return False, "transient", outcome
+        if out.mechanism == Blocker.SERVER_ERROR and spec.name in LIVE_TRANSIENT_5XX:
+            return False, "transient", outcome
+        if (
+            out.mechanism == Blocker.AUTH_WALL
+            and spec.name in LIVE_NEEDS_SECRET
+            and not _live_secret_present(spec.name)
+        ):
+            return False, "needs-secret", f"{outcome}; {LIVE_NEEDS_SECRET[spec.name]} not set"
         return False, "blocked", outcome
     return False, "blocked", type(out).__name__
+
+
+#: Failure kinds that are explicit skips: reported, never passed, never failing.
+LIVE_SKIP_KINDS = frozenset({"skipped", "needs-secret"})
+
+
+def _live_status(ok: bool, failure_kind: str | None) -> str:
+    if ok:
+        return "pass"
+    if failure_kind in LIVE_SKIP_KINDS:
+        return str(failure_kind)
+    if failure_kind == "transient":
+        return "transient"
+    return "fail"
 
 
 def _run_live_canary(
@@ -666,21 +833,45 @@ def _run_live_canary(
     *,
     min_results: int = 1,
 ) -> dict:
-    """Run one live read-only network canary for `spec` (retrying once on transient failure)."""
+    """Run one live read-only network canary for `spec` (retrying once on transient failure).
+
+    Returns `live_canary_ok` (True/False, or None for an explicit skip),
+    `live_status` (pass | fail | transient | skipped | needs-secret),
+    `live_outcome`, `live_failure_kind`, `live_elapsed_ms`, and
+    `live_skip_reason` for the two skip statuses.
+    """
     t0 = time.time()
+    if spec.name in LIVE_SKIP:
+        reason = LIVE_SKIP[spec.name]
+        return {
+            "live_canary_ok": None,
+            "live_status": "skipped",
+            "live_outcome": f"skipped: {reason}",
+            "live_failure_kind": "skipped",
+            "live_skip_reason": reason,
+            "live_elapsed_ms": 0,
+        }
+
     ok = False
     failure_kind: str | None = None
     outcome = ""
+    # A directory no offline fixture check has written to: bulk canaries must
+    # build their index from the real upstream, not reuse a fixture index.
+    live_dir = tmp_root / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
 
     for attempt in range(2):
         db_suffix = "" if attempt == 0 else "_retry"
         with Store(tmp_root / f"live_{spec.name}{db_suffix}.db") as s_live:
             L_live = Limiter(s_live)
+            L_live.wait_for_spacing = True
+            L_live.wait_max_s = LIVE_WAIT_MAX_S
             try:
-                out = _invoke_live_canary(spec, ep_fn, s_live, L_live)
+                out = _invoke_live_canary(spec, ep_fn, s_live, L_live, live_dir)
             except Exception as e:
                 return {
                     "live_canary_ok": False,
+                    "live_status": "fail",
                     "live_outcome": f"Exception: {type(e).__name__}: {e}",
                     "live_failure_kind": "exception",
                     "live_elapsed_ms": int((time.time() - t0) * 1000),
@@ -688,17 +879,26 @@ def _run_live_canary(
 
         ok, failure_kind, outcome = _score_live_outcome(spec, out, min_results=min_results)
         if failure_kind == "transient" and attempt == 0:
-            _sleep(LIVE_TRANSIENT_RETRY_SLEEP_S)
+            server_error = isinstance(out, AccessBlocker) and out.mechanism == Blocker.SERVER_ERROR
+            _sleep(LIVE_5XX_RETRY_SLEEP_S if server_error else LIVE_TRANSIENT_RETRY_SLEEP_S)
             continue
         break
 
     elapsed = int((time.time() - t0) * 1000)
-    return {
-        "live_canary_ok": ok,
+    status = _live_status(ok, failure_kind)
+    info = {
+        "live_canary_ok": None if status in LIVE_SKIP_KINDS else ok,
+        "live_status": status,
         "live_outcome": outcome,
         "live_failure_kind": failure_kind,
         "live_elapsed_ms": elapsed,
     }
+    if status == "needs-secret":
+        info["live_skip_reason"] = (
+            f"{spec.name} requires {LIVE_NEEDS_SECRET[spec.name]}; "
+            "set it (repository secret in CI) to run this canary"
+        )
+    return info
 
 
 class _DeadTransport:
@@ -1079,10 +1279,17 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
     }
 
     if live and eps:
-        live_info = _run_live_canary(spec, eps[0][2], tmp_root)
-        checks["live_canary_ok"] = bool(live_info["live_canary_ok"])
+        # Rebuild the fallback entry point against the fresh live directory so a
+        # `{tmp_dir}` cache_dir can never point at an offline fixture index.
+        live_eps = _entry_points_for(spec, tmp_root / "live") or eps
+        live_info = _run_live_canary(spec, live_eps[0][2], tmp_root)
         report["live"] = live_info
-        if not live_info["live_canary_ok"]:
+        if live_info["live_canary_ok"] is None:
+            # Explicit skip (LIVE_SKIP or needs-secret): reported, not passed, not failed.
+            report["live_skipped"] = live_info.get("live_skip_reason") or live_info["live_status"]
+        else:
+            checks["live_canary_ok"] = bool(live_info["live_canary_ok"])
+        if live_info["live_canary_ok"] is False:
             kind = live_info.get("live_failure_kind")
             suffix = f" [{kind}]" if kind else ""
             errors.append(f"live canary returned {live_info['live_outcome']}{suffix}")

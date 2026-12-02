@@ -1493,8 +1493,10 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     report_rows.append({
                         "name": r["name"],
                         "passed": bool(r["passed"]),
+                        "live_status": lv.get("live_status"),
                         "live_outcome": lv.get("live_outcome"),
                         "live_failure_kind": lv.get("live_failure_kind"),
+                        "live_skip_reason": lv.get("live_skip_reason"),
                         "errors": list(r.get("errors") or []),
                     })
                 report_path = _PlugPath(a.report)
@@ -1542,8 +1544,11 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                         file=sys.stderr,
                     )
                 return exit_code
+            skipped_live = [r["name"] for r in reports if r.get("live_skipped")]
             for r in reports:
                 status = "PASS" if r["passed"] else "FAIL"
+                if r["passed"] and r.get("live_skipped"):
+                    status = "SKIP"  # offline checks passed; live canary explicitly not run
                 print(f"[{status}] {r['name']:<20} (origin={r.get('origin','?')}, driver={r.get('driver','?')})")
                 for ck, ok in (r.get("checks") or {}).items():
                     print(f"       {'ok' if ok else '!!'} {ck}")
@@ -1552,10 +1557,18 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     kind = lv.get("live_failure_kind")
                     kind_tag = f" [{kind}]" if kind else ""
                     print(f"       live: {lv.get('live_outcome')}{kind_tag} ({lv.get('live_elapsed_ms')}ms)")
+                    if lv.get("live_skip_reason"):
+                        print(f"       SKIPPED: {lv['live_skip_reason']}")
                 for err in (r.get("errors") or []):
                     print(f"       ERROR: {err}")
             for le in load_errs:
                 print(f"[LOAD ERROR] {le['origin']}: {le['error']}", file=sys.stderr)
+            if skipped_live:
+                print(
+                    f"NOTE: {len(skipped_live)} live canary skip(s), not counted as passes "
+                    f"({', '.join(skipped_live)}).",
+                    file=sys.stderr,
+                )
             if transient_live and exit_code == 0:
                 print(
                     f"WARNING: {len(transient_live)} live canary transient failure(s) "
