@@ -385,21 +385,31 @@ def _run_fec(
     transport: Any = None,
 ) -> Outcome:
     from ..sources import fec
+    from .preflight import (
+        FEC_COMMITTEES_REQUIRED_DETAIL,
+        FEC_CYCLES_REQUIRED_DETAIL,
+        cycles_missing,
+        parse_fec_cycles,
+    )
 
-    if isinstance(cycles, (list, tuple)) and cycles:
-        cycle_nums = [int(y) for y in cycles]
-        c_from, c_to = min(cycle_nums), max(cycle_nums)
-    else:
-        try:
-            c_from, c_to = fec.parse_cycle_range(str(cycles or "2024"))
-        except ValueError as exc:
-            return AccessBlocker(
-                query=query,
-                coverage=Coverage(queried=["fec"], errored={"fec": "bad-option"}),
-                mechanism=Blocker.WRONG_ID_TYPE,
-                url="",
-                detail=f"fec: {exc}",
-            )
+    if cycles_missing(cycles):
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=["fec"], errored={"fec": "bad-option"}),
+            mechanism=Blocker.USAGE_ERROR,
+            url="",
+            detail=FEC_CYCLES_REQUIRED_DETAIL,
+        )
+    try:
+        c_from, c_to = parse_fec_cycles(cycles)
+    except ValueError as exc:
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=["fec"], errored={"fec": "bad-option"}),
+            mechanism=Blocker.USAGE_ERROR,
+            url="",
+            detail=f"fec: {exc}",
+        )
 
     cdir = _cache_dir_opt(cache_dir)
     with _transport_ctx(transport):
@@ -419,9 +429,9 @@ def _run_fec(
             return AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=["fec"], errored={"fec": "missing-committee-options"}),
-                mechanism=Blocker.WRONG_ID_TYPE,
+                mechanism=Blocker.USAGE_ERROR,
                 url="",
-                detail="fec requires options {'committee': ..., 'cycles': ...} or both 'from_committee' and 'to_committee'.",
+                detail=FEC_COMMITTEES_REQUIRED_DETAIL,
             )
         return fec.between(
             fc,

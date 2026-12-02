@@ -160,7 +160,12 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
         trimmed_from = len(outcome.results)
         outcome = replace(outcome, results=list(outcome.results[:limit]))
     if as_json:
-        print(json.dumps(outcome.to_dict(), indent=2, default=str))
+        payload = outcome.to_dict()
+        if trimmed_from is not None:
+            payload["trimmed"] = {"shown": len(outcome.results), "fetched": trimmed_from}
+            if payload.get("total_matches") is None:
+                payload["corpus_total_reported"] = False
+        print(json.dumps(payload, indent=2, default=str))
     else:
         kind = type(outcome).__name__
         print(f"== {kind} ==")
@@ -269,7 +274,7 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
             print(f"detail:    {outcome.detail}")
             det_low = (outcome.detail or "").lower()
             if "min interval" in det_low or "spacing" in det_low:
-                print("hint:      local politeness spacing between calls -- pass --wait or --wait-max 5 to wait automatically.")
+                print("hint:      local politeness spacing between calls -- omit --no-wait or pass --wait-max 5 to wait automatically.")
             elif (outcome.detail or "").startswith("HTTP 429"):
                 print("origin:    upstream HTTP 429 response (recorded as a shared block in `proviso limits`).")
             elif "recent velocity:" in det_low:
@@ -357,78 +362,21 @@ def _print_oscn_counties() -> int:
 
 
 def _cli_preflight(a: Any) -> int | None:
-    """Enforce CLI-only required argument combinations with ``EXIT_USAGE``."""
+    """Enforce per-source required argument combinations with ``EXIT_USAGE``."""
     cmd = a.cmd
-    if cmd == "oscn":
-        if getattr(a, "list_counties", False):
-            return _print_oscn_counties()
-        if not getattr(a, "case", None) and not getattr(a, "county", None):
-            print("--county is required (or use --list-counties)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "courtlistener":
-        if not getattr(a, "docket", None) and not getattr(a, "query", None):
-            print("courtlistener needs a query (or --docket <court>:<number>)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "usaspending":
-        if not any([a.query, a.detail, a.idv, a.transactions]):
-            print("usaspending needs a recipient name (or --detail / --idv / --transactions)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "fec":
-        from .sources import fec as fec_src
+    if cmd == "oscn" and getattr(a, "list_counties", False):
+        return _print_oscn_counties()
 
-        if not a.cycles:
-            print("fec needs --cycles, e.g. --cycles 2006-2014", file=sys.stderr)
-            return EXIT_USAGE
-        try:
-            fec_src.parse_cycle_range(a.cycles)
-        except ValueError as e:
-            print(f"fec: {e}", file=sys.stderr)
-            return EXIT_USAGE
-        if not a.committee and (not a.from_committee or not a.to_committee):
-            print("fec needs --from-committee and --to-committee (or --committee to look up an ID)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "lda":
-        if not a.client and not a.registrant:
-            print("lda needs --client and/or --registrant", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "samgov":
-        if not a.attachments and not a.detail and not a.query:
-            print("samgov needs a query (or --detail <opp-id> / --attachments <opp-id>)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "nonprofit":
-        if not a.ein and not a.query:
-            print("nonprofit needs an organization name (or --ein <EIN>)", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "sec":
-        if not a.company and not a.fulltext and not a.query:
-            print("sec needs a query, --fulltext <query>, or --company <name|ticker|CIK>", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "fara":
-        if not any([a.query, a.principal, a.registrant, a.country, a.reg_number]):
-            print(
-                "fara needs a query or at least one filter (--principal, --registrant, --country, --reg-number)",
-                file=sys.stderr,
-            )
-            return EXIT_USAGE
-    elif cmd == "openalex":
-        if not any([a.query, a.author, a.institution, a.funder, a.doi, a.year, a.retracted_only]):
-            print(
-                "openalex needs a query or at least one filter (--author, --institution, --funder, --doi, --year, --retracted-only)",
-                file=sys.stderr,
-            )
-            return EXIT_USAGE
-    elif cmd == "epa":
-        if not any([a.query, a.state, a.zip_code]):
-            print("epa needs a facility name query or --state / --zip", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "gleif":
-        if not any([a.query, a.lei, a.children, a.bic, a.isin]):
-            print("gleif needs a query or one of --lei, --children, --bic, --isin", file=sys.stderr)
-            return EXIT_USAGE
-    elif cmd == "exclusions":
-        if not any([a.query, a.uei, a.cage, a.agency, a.classification]):
-            print("exclusions needs a query or one of --uei, --cage, --agency, --classification", file=sys.stderr)
-            return EXIT_USAGE
+    from .core.preflight import validate_source_options
+
+    query = getattr(a, "query", None) or ""
+    options = {k: v for k, v in vars(a).items() if k not in ("cmd", "query")}
+    blocker = validate_source_options(cmd, query, options)
+    if blocker is not None:
+        if getattr(a, "json", False):
+            return _emit(blocker, True)
+        print(blocker.detail, file=sys.stderr)
+        return EXIT_USAGE
     return None
 
 
@@ -751,8 +699,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--no-cache", action="store_true")
     p.add_argument("--wait", action="store_true",
-                   help="block for short spacing waits instead of returning RateLimited "
-                        "(sub-minute only; never waits out a real budget window)")
+                   help="absorb short per-source politeness spacing waits "
+                        "(now the default; kept for compatibility; use --no-wait to disable, "
+                        "or --wait-max N for budget windows and 429 blocks)")
+    p.add_argument("--no-wait", dest="no_wait", action="store_true",
+                   help="return RateLimited immediately on per-source politeness spacing "
+                        "instead of waiting out the min-interval gap")
     p.add_argument("--wait-max", type=float, default=0.0, metavar="SECONDS",
                    help="wait up to SECONDS for a slot (spacing, the per-minute "
                         "window, a shared 429 block or backoff) instead of returning "
@@ -876,7 +828,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     ex.add_argument("--tables", action="store_true", help="extract tables as rows")
     ex.add_argument("--text", action="store_true", help="readable text, chrome stripped")
     ex.add_argument("--max-chars", type=int, default=None,
-                    help="max text characters (0 for unlimited; default: 12000 in terminal, unlimited with --json)")
+                    help="max text characters (0 for unlimited; default: 12000 in terminal, "
+                         "unlimited with --json; MCP proviso_extract defaults to 12000 to protect the context window)")
     ex.add_argument("--no-truncate", action="store_true",
                     help="print full extracted text in terminal without display truncation (alias for --max-chars 0)")
     ex.add_argument("--browser", action="store_true", help="fetch via browser tier")
@@ -982,7 +935,7 @@ def main(argv=None) -> int:
     _VALUE_FLAGS = _collect_value_flags(p) - {"--wait-max"}
     while _idx < len(_head):
         _tok = _head[_idx]
-        if _tok in ("--json", "--no-cache", "--wait"):
+        if _tok in ("--json", "--no-cache", "--wait", "--no-wait"):
             if _tok not in _hoisted:
                 _hoisted.append(_tok)
             _idx += 1
@@ -1360,8 +1313,7 @@ def main(argv=None) -> int:
     try:
         limiter = Limiter(store)
         use_cache = not a.no_cache
-        if getattr(a, "wait", False):
-            limiter.wait_for_spacing = True
+        limiter.wait_for_spacing = not getattr(a, "no_wait", False)
         limiter.wait_max_s = a.wait_max
         return _run_parsed(a, store, limiter, use_cache, _dynamic_plugins)
     finally:
