@@ -32,6 +32,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
+from .env import env_get
 from .limits import POLICIES, Policy, SOURCE_HOSTS
 
 
@@ -167,7 +168,7 @@ def _shipped_plugins_dir() -> Path:
 
 def enabled_packs_path() -> Path:
     """Return the persisted JSON file storing user-enabled optional source packs."""
-    env = (os.environ.get(ENABLED_PACKS_FILE_ENV) or "").strip()
+    env = (env_get(ENABLED_PACKS_FILE_ENV) or "").strip()
     if env:
         return Path(env).expanduser()
     return Path.home() / ".proviso" / "enabled-packs.json"
@@ -176,7 +177,7 @@ def enabled_packs_path() -> Path:
 def enabled_packs() -> set[str]:
     """Return optional shipped pack slugs enabled via env or config file."""
     packs: set[str] = set()
-    raw_env = (os.environ.get(ENABLED_PACKS_ENV) or "").strip()
+    raw_env = (env_get(ENABLED_PACKS_ENV) or "").strip()
     if raw_env:
         for part in raw_env.split(","):
             slug = part.strip().lower()
@@ -386,7 +387,7 @@ def all_specs(pack: str | None = None, *, include_optional: bool = False) -> lis
 def plugins_dir(override: Path | str | None = None) -> Path:
     if override:
         return Path(override).expanduser()
-    env = (os.environ.get("PROVISO_PLUGINS_DIR") or "").strip()
+    env = (env_get("PROVISO_PLUGINS_DIR") or "").strip()
     if env:
         return Path(env).expanduser()
     return Path.home() / ".proviso" / "plugins"

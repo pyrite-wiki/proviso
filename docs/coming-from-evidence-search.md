@@ -64,3 +64,36 @@ Not copied: `limits.conf`, `allowed_hosts.json`, the plugin directory, the
 source-pack enable list (evidence-search named it `enabled-beats.json`; Proviso
 reads `enabled-packs.json`) and the bulk indexes such as `fec_bulk/`. Copy or
 re-create those by hand if you use them.
+
+## The old names still work, with a warning, until 0.3.0
+
+Everything below is **deprecated and will be removed in 0.3.0**. Each use prints
+one warning to stderr per process naming the new spelling and that release.
+When both the old and the new name are set, the new name wins and the warning
+says the old one is ignored.
+
+### Environment variables
+
+Every `EVIDENCE_*` variable that has a `PROVISO_*` counterpart is accepted when
+the `PROVISO_*` one is unset:
+
+| Old | New |
+| --- | --- |
+| `EVIDENCE_SEARCH_LIMITS` | `PROVISO_LIMITS` |
+| `EVIDENCE_SEARCH_LIMITS_FILE` | `PROVISO_LIMITS_FILE` |
+| `EVIDENCE_ENABLED_BEATS` | `PROVISO_ENABLED_PACKS` |
+| `EVIDENCE_ENABLED_BEATS_FILE` | `PROVISO_ENABLED_PACKS_FILE` |
+| `EVIDENCE_DB`, `EVIDENCE_ARCHIVE` | `PROVISO_DB`, `PROVISO_ARCHIVE` (also a store location; see above) |
+| `EVIDENCE_<NAME>` | `PROVISO_<NAME>` for `ALLOW_PRIVATE_HOSTS`, `ALLOWED_HOSTS`, `BROKERS_DIR`, `BROWSER_CDP`, `BULK_DIR`, `CONTACT_EMAIL`, `FARA_DIR`, `FEC_CACHE`, `FEC_DIR`, `ICIJ_DIR`, `MCP_EXTRACT_ROOTS`, `PLUGINS_DIR`, `SANCTIONS_CACHE`, `SANCTIONS_DIR`, `SEC_UA`, `TASK` |
+
+### "Beat" is now "pack"
+
+- CLI: `--beat` / `--beats` are aliases of `--pack` / `--packs` (`plugin list`,
+  `plugin init`, `sources`).
+- MCP: the `proviso_sources` arguments `beat` and `list_beats` are aliases of
+  `pack` and `list_packs`.
+
+### JSON output has no alias
+
+Output uses `pack` only. `beat` (and `enabled_beats`) in evidence-search's JSON
+was renamed with no alias, so a script that reads those keys must be updated.

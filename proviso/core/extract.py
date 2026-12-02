@@ -245,6 +245,7 @@ def extract_target(
     from urllib.parse import urlsplit
     from . import archive as _archive
     from . import browser as _browser
+    from .env import env_get
     from . import http as _http
     from . import pdf as _pdf
     from .limits import bucket_for_url
@@ -284,7 +285,7 @@ def extract_target(
     raw = ""
 
     if is_url:
-        cdp_active = bool((os.environ.get(_browser.CDP_ENV) or "").strip())
+        cdp_active = bool((env_get(_browser.CDP_ENV) or "").strip())
         if use_browser:
             if _browser.host_allowed(target)[0] or cdp_active:
                 _, refused = _reserve(target, via_browser=True)

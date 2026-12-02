@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .env import env_get
 from .store import Store
 
 
@@ -321,7 +322,7 @@ class LimitsConfigError(ValueError):
 
 
 def _limits_file() -> Path:
-    explicit = os.environ.get(LIMITS_FILE_ENV)
+    explicit = env_get(LIMITS_FILE_ENV)
     return Path(explicit) if explicit else Path.home() / ".proviso" / "limits.conf"
 
 
@@ -369,7 +370,7 @@ def load_overrides() -> dict[str, tuple[list[tuple[float, int]], str]]:
         text = ""
     for source, windows in parse_limits(text, str(path)).items():
         found[source] = (windows, str(path))
-    for source, windows in parse_limits(os.environ.get(LIMITS_ENV, ""), LIMITS_ENV).items():
+    for source, windows in parse_limits(env_get(LIMITS_ENV) or "", LIMITS_ENV).items():
         found[source] = (windows, LIMITS_ENV)
     return found
 

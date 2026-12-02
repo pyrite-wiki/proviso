@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import Any, TextIO
 
+from .core.env import env_get, arg_get
 from . import __version__
 from .core import archive as _archive
 from .core.archive import default_archive_path
@@ -59,7 +60,7 @@ def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
         default_archive_path().resolve(),
         Path(tempfile.gettempdir()).resolve(),
     ]
-    extra_roots = (os.environ.get("PROVISO_MCP_EXTRACT_ROOTS") or "").strip()
+    extra_roots = (env_get("PROVISO_MCP_EXTRACT_ROOTS") or "").strip()
     if extra_roots:
         for raw_r in extra_roots.split(os.pathsep):
             if raw_r.strip():
@@ -297,7 +298,7 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
 
 def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
     include_optional = bool(args.get("include_optional", False))
-    if args.get("list_packs"):
+    if arg_get(args, "list_packs", "list_beats", False):
         opt_rows = available_optional_plugins()
         if include_optional:
             with include_optional_plugins():
@@ -322,7 +323,7 @@ def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
 
     def _inspect_sources() -> dict[str, Any]:
         src = args.get("source")
-        pack = args.get("pack")
+        pack = arg_get(args, "pack", "beat")
         if src:
             brief = bool(args.get("brief", False))
             sp = get_spec(str(src))

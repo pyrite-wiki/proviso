@@ -20,6 +20,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
+from .env import env_get
 from .results import AccessBlocker, AwaitingHuman, Blocker, Coverage, GateType
 from .store import Store
 
@@ -90,7 +91,7 @@ CDP_ENV = "PROVISO_BROWSER_CDP"
 
 def current_backend(headless: bool = True) -> str:
     """Name the render backend in force: 'cdp:<url>' or 'chromium'."""
-    cdp = (os.environ.get(CDP_ENV) or "").strip()
+    cdp = (env_get(CDP_ENV) or "").strip()
     if cdp and headless:
         return f"cdp:{cdp}"
     return "chromium"
@@ -107,7 +108,7 @@ def load_user_hosts(path=None) -> dict[str, str]:
     import json
     from pathlib import Path
 
-    p = path or os.environ.get("PROVISO_ALLOWED_HOSTS")
+    p = path or env_get("PROVISO_ALLOWED_HOSTS")
     if p:
         p = Path(p)
     else:
@@ -209,7 +210,7 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 url=url,
                 detail=f"Blocked non-public browser URL ({priv_reason})",
             )
-    cdp_url = (os.environ.get(CDP_ENV) or "").strip() if headless else ""
+    cdp_url = (env_get(CDP_ENV) or "").strip() if headless else ""
     if not ok and not (allow_ungated_js and cdp_url):
         return None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: "host-not-allowed"}),
@@ -316,7 +317,7 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 mechanism=Blocker.TURNSTILE, url=url,
                 detail="JS render backend encountered a human challenge on a host not in ALLOWED_HOSTS.")
         token = ""
-        req_by = (os.environ.get("PROVISO_TASK") or "").strip()
+        req_by = (env_get("PROVISO_TASK") or "").strip()
         if store:
             payload = {
                 "url": url, "query": query, "gate_type": GateType.CAPTCHA.value,

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .env import env_get
 from .. import __version__, build_commit
 from ..engines import web as _web
 from .archive import archive_location
@@ -49,7 +50,7 @@ _BULK_SOURCES = (
 
 
 def _env_set(name: str) -> bool:
-    return bool((os.environ.get(name) or "").strip())
+    return bool((env_get(name) or "").strip())
 
 
 def _read_db_summary_ro(db_path: Path, store: Store | None) -> tuple[list[dict], list[dict]]:
@@ -162,7 +163,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     for src, env_vars in _BULK_SOURCES:
         chosen = env_vars[0]
         for ev in env_vars:
-            if (os.environ.get(ev) or "").strip():
+            if (env_get(ev) or "").strip():
                 chosen = ev
                 break
         root = bulk_root(src, chosen)

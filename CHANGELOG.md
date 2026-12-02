@@ -10,7 +10,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Legacy store fallback.** When no Proviso store exists and an evidence-search one does, Proviso uses it in place and prints one deprecation notice to stderr naming it, instead of starting an empty store (which would lose the rate-limit ledger and open gates). Precedence: `PROVISO_*` env, `~/.proviso` if it exists, `EVIDENCE_*` env, `CASCADE_*` env, `~/.evidence-search`, `~/.cascade-search`, then create `~/.proviso`. A legacy archive's `MANIFEST-evidence-search.txt` is kept as the manifest rather than split from a second one.
 - **`proviso store migrate [--to PATH] [--dry-run]`.** Copies (never moves) the legacy `store.db` and `archive/` into `~/.proviso`, verifying file hashes and table row counts, and refuses if the target exists.
 - **`proviso doctor`** reports which store is in use and why (`db_why`, `archive_why`, `db_legacy`, `archive_legacy` in `--json`).
+- **Old names accepted with a warning.** Every `EVIDENCE_*` environment variable that has a `PROVISO_*` counterpart (including `EVIDENCE_SEARCH_LIMITS` -> `PROVISO_LIMITS`, `EVIDENCE_ENABLED_BEATS` -> `PROVISO_ENABLED_PACKS`) is honoured when the `PROVISO_*` one is unset; `--beat` / `--beats` work as aliases of `--pack` / `--packs`; the MCP arguments `beat` and `list_beats` work as aliases of `pack` and `list_packs`. Each prints one stderr warning per process. When both names are set the new one wins and the warning says the old one is ignored.
 - Docs: "Coming from evidence-search" ([docs/coming-from-evidence-search.md](docs/coming-from-evidence-search.md)).
+
+### Deprecated
+- The `EVIDENCE_*` environment variables, `--beat` / `--beats`, and the MCP arguments `beat` / `list_beats` are deprecated and will be removed in **0.3.0**. Use the `PROVISO_*` variables, `--pack` / `--packs`, and `pack` / `list_packs`.
+
+### Changed
+- JSON output uses `pack` only. `beat` (and `enabled_beats`) in evidence-search's JSON output was renamed with no alias; scripts that read those keys must be updated.
 
 ## [0.1.0a1] - 2026-12-01
 
