@@ -477,7 +477,7 @@ def test_spec_bounds_and_legacy_searxng_spec_alias():
 def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monkeypatch, capsys):
     """#10: inspect_bulk_status is strictly read-only and accurately checks all 5 bulk schemas."""
     from proviso.cli import main
-    from proviso.core import bulk as core_bulk, doctor
+    from proviso.core import bulk as core_bulk
     from proviso.sources import brokers, fara, fec, icij, sanctions
 
     db_path = tmp_path / "ro_test.db"

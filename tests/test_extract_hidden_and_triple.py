@@ -9,7 +9,7 @@ import types
 import pytest
 
 from proviso import cli
-from proviso.core import archive, browser, extract
+from proviso.core import archive, extract
 from proviso.core.limits import Limiter
 from proviso.core.store import Store
 

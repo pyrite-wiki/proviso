@@ -3,16 +3,15 @@ from __future__ import annotations
 
 import io
 import json
-from pathlib import Path
 import zipfile
 
 import pytest
 
 from proviso import mcp_server
-from proviso.cli import EXIT_HIT, EXIT_USAGE, EXIT_VERIFIED_ABSENCE, main
-from proviso.core import conformance, doctor, extract as xmod, http as core_http, investigate, registry
+from proviso.cli import EXIT_HIT, EXIT_USAGE, main
+from proviso.core import doctor, http as core_http, investigate, registry
 from proviso.core.limits import Limiter
-from proviso.core.results import AccessBlocker, Blocker, Coverage, Hit, Probe, Result, VerifiedAbsence
+from proviso.core.results import AccessBlocker, Blocker, Coverage, Hit, Result, VerifiedAbsence
 from proviso.core.source import run_source
 from proviso.core.store import Store
 
@@ -195,7 +194,8 @@ def test_mcp_hardening_options_parity_compact_and_extract_metadata(tmp_path, mon
         # proviso_sources defaults brief=True
         srcs = mcp_server.call_mcp_tool("proviso_sources", {})
         srcs_data = json.loads(srcs["content"][0]["text"])
-        assert isinstance(srcs_data, list) and len(srcs_data) == 28
+        assert isinstance(srcs_data, list) and len(srcs_data) == len(registry.BUILTIN_SPECS)
+        assert {s["name"] for s in srcs_data} == {s.name for s in registry.BUILTIN_SPECS}
         assert "not_searched" not in srcs_data[0]
 
         # proviso_investigate defaults compact=True
@@ -282,9 +282,14 @@ def test_http_visible_len_handles_large_unclosed_script_and_icij_streaming_zip(t
 
 
 def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
-    # Default registry has 28 built-in sources, optional source packs disabled
+    # Default registry matches BUILTIN_SPECS, with all optional source packs disabled
+    base_count = len(registry.BUILTIN_SPECS)
+    optional = registry.available_optional_plugins()
+    us_pack_count = sum(1 for p in optional if p["pack"] == "us-state-local")
+    opt_count = len(optional)
     specs = registry.all_specs()
-    assert len(specs) == 28
+    assert len(specs) == base_count
+    assert {"gleif", "exclusions", "sanctions", "sec"} <= {s.name for s in specs}
     assert registry.get_spec("oscn") is None
     assert registry.get_spec("montana_cadastral") is None
     assert registry.get_spec("datagov_catalog") is None
@@ -292,12 +297,12 @@ def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
 
     assert main(["--json", "plugin", "list", "--available"]) == 0
     avail = json.loads(capsys.readouterr().out)
-    assert {a["name"] for a in avail} == {"chicago_contracts", "datagov_catalog", "docs", "montana_cadastral", "nyc_contracts", "oscn"}
+    assert {a["name"] for a in avail} == {p["name"] for p in optional}
     assert all(not a["enabled"] for a in avail)
 
     assert main(["plugin", "enable", "us-state-local"]) == 0
     _ = capsys.readouterr()
-    assert len(registry.all_specs()) == 32
+    assert len(registry.all_specs()) == base_count + us_pack_count
     assert registry.get_spec("montana_cadastral") is not None
     assert registry.get_spec("datagov_catalog") is None
 
@@ -309,7 +314,7 @@ def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
     assert main(["--json", "plugin", "check", "--all-optional"]) == 0
     chk = json.loads(capsys.readouterr().out)
     assert chk["passed"] is True
-    assert len(chk["reports"]) == 34
+    assert len(chk["reports"]) == base_count + opt_count
     assert registry.get_spec("montana_cadastral") is None  # restored cleanly afterward
 
     bad_rc = main(["plugin", "enable", "nonexistent-pack"])
@@ -426,12 +431,20 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
     abs_configured = sec.fulltext("ZZZNonexistentXYZ", use_cache=True)
     assert isinstance(abs_configured, VerifiedAbsence)
     assert not any("Unconfigured SEC User-Agent" in c for c in abs_configured.caveats)
-    assert "researcher@university.edu" in openalex.__name__ or True
+
+    seen_oa_urls: list[str] = []
+    monkeypatch.setattr(
+        core_http,
+        "fetch",
+        lambda url, **kw: (seen_oa_urls.append(url) or json.dumps({"meta": {"count": 0}, "results": []}), None),
+    )
+    oa_out = openalex.search("test citation", use_cache=False)
+    assert isinstance(oa_out, VerifiedAbsence)
+    assert seen_oa_urls and "mailto=researcher%40university.edu" in seen_oa_urls[0]
 
 
 def test_mcp_pack_manage_enables_disables_and_updates_tool_enum(tmp_path, monkeypatch):
     """#11: proviso_pack_manage persists packs, updates search tool enum immediately, emits notification, and never creates store.db."""
-    import io
     from proviso import mcp_server
 
     db_path = tmp_path / "pack-no-store.db"

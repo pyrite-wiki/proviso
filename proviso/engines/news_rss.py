@@ -52,14 +52,14 @@ def _parse(body: str) -> list[Result]:
 
     out = []
     for it in items:
-        def txt(tag):
-            el = it.find(tag)
+        def _txt(tag: str, item=it) -> str:
+            el = item.find(tag)
             return el.text if el is not None and el.text else ""
         src = it.find("source")
         out.append(Result(
-            url=txt("link"), title=txt("title"), snippet=txt("pubDate"),
+            url=_txt("link"), title=_txt("title"), snippet=_txt("pubDate"),
             source=SOURCE, engines=[SOURCE], index_origin=[INDEX_ORIGIN],
-            meta={"published": txt("pubDate"),
+            meta={"published": _txt("pubDate"),
                   "publisher": src.text if src is not None else "",
                   "citable": False,
                   "url_note": ("Google News redirect, not the publisher's URL. "

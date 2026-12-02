@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from proviso import cli
-from proviso.core import browser as core_browser, bulk as core_bulk, http as core_http
+from proviso.core import browser as core_browser, http as core_http
 from proviso.core.bulk import open_index_db
 from proviso.core.limits import Limiter
 from proviso.core.results import AccessBlocker, Blocker, Hit

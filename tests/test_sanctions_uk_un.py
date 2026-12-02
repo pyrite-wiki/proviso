@@ -9,7 +9,7 @@ import pytest
 
 from proviso.cli import main
 from proviso.core import investigate
-from proviso.core.bulk import inspect_bulk_status, open_index_db
+from proviso.core.bulk import inspect_bulk_status
 from proviso.core.http import use_transport
 from proviso.core.limits import Limiter
 from proviso.core.results import AccessBlocker, Hit, RateLimited, VerifiedAbsence

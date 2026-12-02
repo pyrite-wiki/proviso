@@ -353,7 +353,7 @@ def test_gate_loop_verified_absence_and_safety_refusal_via_cli_resume(tmp_path, 
 
 def test_safety_review_card_escapes_xss_and_post_review_loopback_guards(tmp_path, monkeypatch):
     """#31: SAFETY_REVIEW card HTML-escapes injected tags, separates from CAPTCHA dedup, and enforces POST /review loopback."""
-    from proviso.core import archive, extract, gates
+    from proviso.core import extract, gates
     from proviso.core.limits import Limiter
     from proviso.core.results import GateType, Held
 
@@ -478,4 +478,40 @@ def test_post_review_reject_keeps_archive_immutable_and_blocks_extract(tmp_path,
         again = extract.extract_target(str(bad_file), store=st, limiter=Limiter(st), want_text=True)
         assert isinstance(again["outcome"], Held)
         assert "rejected" in again["outcome"].reason.lower()
+
+
+def test_safety_card_ignores_screenshot_outside_archive_dir(tmp_path, monkeypatch):
+    """_safety_card must refuse to inline files outside PROVISO_ARCHIVE or via symlinks."""
+    from proviso.core import gate_page
+
+    arch_dir = tmp_path / "arch"
+    arch_dir.mkdir()
+    monkeypatch.setenv("PROVISO_ARCHIVE", str(arch_dir))
+
+    secret = tmp_path / "outside.png"
+    secret.write_bytes(b"\x89PNG\r\n\x1a\nSECRETBYTES")
+    link = arch_dir / "link.png"
+    link.symlink_to(secret)
+    valid = arch_dir / "cap.png"
+    valid.write_bytes(b"\x89PNG\r\n\x1a\nVALIDSHOT")
+
+    base_gate = {
+        "token": "tok1",
+        "seeking": "Held capture",
+        "age": "1m",
+        "source": "extract",
+        "gate": "safety-review",
+        "url": "https://example.com/doc",
+        "mechanical_checks": {},
+        "extracted_preview": "clean text",
+    }
+
+    html_outside = gate_page._card({**base_gate, "archive_ref": {"screenshot": {"path": str(secret)}}})
+    assert "data:image/png;base64" not in html_outside
+
+    html_symlink = gate_page._card({**base_gate, "archive_ref": {"screenshot": {"path": str(link)}}})
+    assert "data:image/png;base64" not in html_symlink
+
+    html_valid = gate_page._card({**base_gate, "archive_ref": {"screenshot": {"path": str(valid)}}})
+    assert "data:image/png;base64" in html_valid
 

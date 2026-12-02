@@ -23,6 +23,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import time
 from urllib.parse import quote, urlencode, urlsplit
 import zipfile
 
@@ -45,7 +46,6 @@ from ..core.results import (
     AccessBlocker,
     Blocker,
     Coverage,
-    Hit,
     Outcome,
     RateLimited,
     Result,
@@ -348,11 +348,11 @@ def parse_exclusions_payload(
             "additional_comments": comments or None,
         })
 
-        def _add_alias(raw_al: str, is_primary: int = 0) -> None:
+        def _add_alias(raw_al: str, is_primary: int = 0, *, _sn: str = sam_number) -> None:
             na = normalize_name(raw_al)
-            if na and (sam_number, na) not in seen_aliases:
-                seen_aliases.add((sam_number, na))
-                aliases.append((sam_number, raw_al.strip(), na, is_primary))
+            if na and (_sn, na) not in seen_aliases:
+                seen_aliases.add((_sn, na))
+                aliases.append((_sn, raw_al.strip(), na, is_primary))
 
         _add_alias(primary_name, is_primary=1)
         if firm_name and firm_name != primary_name:
@@ -379,7 +379,7 @@ def index_exclusions_data(
     filename: str = "",
 ) -> tuple[int, int]:
     """Atomically replace exclusions index rows and FTS5 index."""
-    now = __import__("time").time()
+    now = time.time()
     conn.execute("BEGIN")
     try:
         conn.execute("DELETE FROM sam_exclusions")
@@ -506,7 +506,7 @@ def ensure_indexed(
                 "SELECT indexed_at, entity_count FROM exclusions_indexed_files WHERE dataset_key = ?",
                 (SOURCE,),
             ).fetchone()
-            if row and int(row[1] or 0) > 0 and (__import__("time").time() - float(row[0])) < max_age_s:
+            if row and int(row[1] or 0) > 0 and (time.time() - float(row[0])) < max_age_s:
                 return True, None
 
         override_url = (env_get("PROVISO_EXCLUSIONS_URL") or "").strip()

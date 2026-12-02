@@ -20,7 +20,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .gates import cancel, list_gates, resolve_gate_parser, resume, review_safety_gate
+from .gates import cancel, list_gates, resolve_gate_parser, review_safety_gate
 from .results import AccessBlocker, Hit
 from .source import ingest_captured_body
 from .store import Store, open_store

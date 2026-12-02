@@ -9,7 +9,6 @@ certified negative finding.
 import subprocess
 import sys
 
-import pytest
 
 from proviso.cli import (
     EXIT_ACCESS_BLOCKER,

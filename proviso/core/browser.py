@@ -15,7 +15,6 @@ boundary, never personal data. Adding a host to that list is a deliberate act.
 """
 from __future__ import annotations
 
-import os
 import re
 import time
 from typing import Any

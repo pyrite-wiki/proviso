@@ -190,7 +190,7 @@ def parse_classifier_vote(raw: Any, direction: str) -> ClassifierVote:
         return ClassifierVote(direction=direction, category=raw, raw_output=raw.value)
 
     if isinstance(raw, dict):
-        cat_raw = raw.get("category")
+        cat_raw = raw.get("category") if set(raw.keys()) == {"category"} else None
         if isinstance(cat_raw, str):
             try:
                 return ClassifierVote(
@@ -204,7 +204,7 @@ def parse_classifier_vote(raw: Any, direction: str) -> ClassifierVote:
             direction=direction,
             category=SafetyCategory.MARGINAL,
             raw_output=str(raw)[:256],
-            error=f"non-enum classifier category: {cat_raw!r}",
+            error=f"non-enum or unexpected-key classifier category: {raw!r}"[:160],
         )
 
     if isinstance(raw, str):
@@ -291,6 +291,8 @@ class _SubprocessClassifier:
 
     def __init__(self, command: str, timeout_s: float = 10.0):
         self.argv = shlex.split(command)
+        if not self.argv:
+            raise ValueError("Empty safety classifier command.")
         self.timeout_s = timeout_s
 
     def classify(

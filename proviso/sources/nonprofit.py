@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
 from ..core.limits import Limiter
 from ..core.results import AccessBlocker, Blocker, Coverage, Result

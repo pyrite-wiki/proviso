@@ -11,23 +11,9 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from .env import warn_once
+from .env import as_bool as _as_bool, warn_once
 from .http import using_placeholder_sec_ua
 from .results import AccessBlocker, Blocker, Coverage, Outcome
-
-
-def _as_bool(v: Any, default: bool = False) -> bool:
-    if v is None:
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("false", "0", "no", "off", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-    return bool(v)
 
 
 def _cache_dir_opt(raw_cd: Any) -> Path | None:

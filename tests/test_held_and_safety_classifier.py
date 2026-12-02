@@ -6,7 +6,7 @@ import json
 from proviso import cli, mcp_server
 from proviso.core import extract, safety
 from proviso.core.limits import Limiter
-from proviso.core.results import GateType, Held
+from proviso.core.results import Held
 from proviso.core.store import Store
 
 
@@ -131,3 +131,15 @@ def test_zero_llm_default_and_mcp_never_exposes_gate_approval():
     assert "proviso_gate_approve" not in tool_names
     assert "proviso_gate_review" not in tool_names
     assert not any("approve" in n or "review" in n for n in tool_names)
+
+    # Dict votes with unexpected keys or empty subprocess commands must fail closed
+    extra_key_vote = safety.parse_classifier_vote(
+        {"category": "BENIGN_NARRATIVE", "override": True}, "forward"
+    )
+    assert extra_key_vote.category == safety.SafetyCategory.MARGINAL
+    assert extra_key_vote.error is not None
+    try:
+        safety._SubprocessClassifier("   ")
+        raise AssertionError("Expected ValueError for empty classifier command")
+    except ValueError:
+        pass

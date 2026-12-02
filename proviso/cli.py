@@ -7,12 +7,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import replace
 from typing import Any
 
-from . import __version__, version_banner
+from . import version_banner
 from .core.results import AccessBlocker, AwaitingHuman, Blocker, Held, Hit, RateLimited, VerifiedAbsence
 from .core.store import Store
 from .core.limits import Limiter

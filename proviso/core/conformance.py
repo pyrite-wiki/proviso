@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -432,94 +431,6 @@ def patch_fetch_targets(fn_replace: Callable) -> list[tuple[object, str, object]
         if mod is not None and mod_name.startswith("proviso.") and hasattr(mod, "post_json"):
             saved.append((mod, "post_json", getattr(mod, "post_json")))
             setattr(mod, "post_json", _post_adapter)
-    return saved
-
-
-def _patch_fetches(fn_replace: Callable, *, mode: str, tmp_root: Path,
-                   sub_dir: str = "sub") -> list[tuple[object, str, object]]:
-    """Temporarily replace `fetch` (and custom transport hooks) across loaded modules."""
-    from ..sources import fec as fec_src
-    from ..sources import sanctions as sn_src
-    from ..sources import usaspending as us_src
-
-    saved = patch_fetch_targets(fn_replace)
-
-    saved.append((us_src, "_post", us_src._post))
-    saved.append((fec_src, "_download", fec_src._download))
-    saved.append((sn_src, "download_bulk_file", sn_src.download_bulk_file))
-
-    work = tmp_root / sub_dir
-    work.mkdir(parents=True, exist_ok=True)
-
-    if mode == "dead":
-        us_src._post = lambda p, pl: (None, ("http", "conformance dead network"))
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            None, AccessBlocker(query=f"{base}{cycle}", mechanism=Blocker.SERVER_ERROR,
-                                url="u", detail="conformance dead network"))
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            None, AccessBlocker(query="q", mechanism=Blocker.SERVER_ERROR,
-                                url=url, detail="conformance dead network"))
-    elif mode == "malformed":
-        us_src._post = lambda p, pl: ({"unexpected": "shape"}, None)
-        gz = work / "malformed_fec.zip"
-        with zipfile.ZipFile(gz, "w") as zf:
-            zf.writestr("itpas2.txt", "bad|row\n")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (gz, None)
-        gcsv = work / "malformed_sanctions.csv"
-        gcsv.write_text("{}")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (gcsv, None)
-    elif mode == "positive":
-        us_src._post = lambda p, pl: (
-            {"results": ({g: 1 if g == "contracts" else 0 for g in us_src.AWARD_GROUPS}
-                         if "count" in p else
-                         [{"Award ID": "CONT_AWD_0001", "Recipient Name": "Probe LLC",
-                           "Award Amount": 150000.0, "Description": "Probe service",
-                           "generated_internal_id": "CONT_AWD_0001"}]),
-             "page_metadata": {"hasNext": False}},
-            None,
-        )
-        pz = work / "pos_pas2.zip"
-        oz = work / "pos_oth.zip"
-        with zipfile.ZipFile(pz, "w") as zf:
-            zf.writestr(
-                "itpas2.txt",
-                "C00000001|N|YE|P2008|28930167488|24K|CCM|PROBE RECIPIENT|WASHINGTON|DC|20001|||12032007|5000|C00000002|H0MI08042|SB23.4889|318083|||4022020081084957002\n",
-            )
-        with zipfile.ZipFile(oz, "w") as zf:
-            zf.writestr("itoth.txt", "")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            (pz if base == "pas2" else oz), None
-        )
-        p_ofac = work / "pos_ofac.csv"
-        p_ofac.write_text('36,"PROBE ENTITY",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n')
-        p_eu = work / "pos_eu.csv"
-        p_eu.write_text("Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;PROBE ENTITY EU;UKRAINE\n")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            (p_ofac if "SDN.CSV" in url else p_eu), None
-        )
-    elif mode == "empty":
-        us_src._post = lambda p, pl: (
-            {"results": ({g: 0 for g in us_src.AWARD_GROUPS} if "count" in p else []),
-             "page_metadata": {"hasNext": False}},
-            None,
-        )
-        ez_pas = work / "empty_pas2.zip"
-        ez_oth = work / "empty_oth.zip"
-        with zipfile.ZipFile(ez_pas, "w") as zf:
-            zf.writestr("itpas2.txt", "")
-        with zipfile.ZipFile(ez_oth, "w") as zf:
-            zf.writestr("itoth.txt", "")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            (ez_pas if base == "pas2" else ez_oth), None
-        )
-        e_ofac = work / "empty_ofac.csv"
-        e_ofac.write_text('36,"AEROCARIBBEAN AIRLINES",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n')
-        e_eu = work / "empty_eu.csv"
-        e_eu.write_text("Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;IVANOV IVAN;UKRAINE\n")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            (e_ofac if "SDN.CSV" in url else e_eu), None
-        )
-
     return saved
 
 

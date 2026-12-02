@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 from proviso.cli import EXIT_USAGE, main
 from proviso.core import conformance, extract, investigate, limits, registry
 from proviso.core.http import use_transport
-from proviso.core.results import AccessBlocker, Blocker, Hit, RateLimited, VerifiedAbsence
+from proviso.core.results import AccessBlocker, Blocker, Hit, VerifiedAbsence
 from proviso.core.store import Store
 from proviso.sources import gleif
 

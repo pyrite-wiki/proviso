@@ -7,7 +7,6 @@ import sys
 import types
 import warnings
 
-import pytest
 
 from proviso import mcp_server
 from proviso.cli import main
@@ -184,7 +183,7 @@ def test_mcp_extract_parity_cdp_script_grep_and_browser_flag(tmp_path, monkeypat
 
 def test_mcp_search_and_extract_outcome_envelope_parity(tmp_path, monkeypatch):
     """proviso_search and proviso_extract share uniform Outcome envelopes (isError=False) vs tool errors (isError=True)."""
-    from proviso.core.results import AccessBlocker, AwaitingHuman, Blocker, Coverage, GateType, RateLimited
+    from proviso.core.results import AccessBlocker, AwaitingHuman, Blocker, Coverage, GateType
 
     s = Store(tmp_path / "parity.db")
     try:

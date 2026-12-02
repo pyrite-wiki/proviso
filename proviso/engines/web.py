@@ -27,10 +27,9 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
-import httpx
 
 from ..core.env import env_get
-from ..core.http import detect_blocker, fetch, post_json, retry_after_seconds
+from ..core.http import fetch, post_json
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
 from ..core.results import (

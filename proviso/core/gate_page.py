@@ -6,6 +6,10 @@ import html
 import json
 from pathlib import Path
 
+from .archive import default_archive_path
+
+_ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
 
 def _safe_url(u: str) -> str:
     """Only http(s) survives into an href.
@@ -236,8 +240,9 @@ def render(gates: list[dict]) -> str:
 
 def _card(g: dict) -> str:
     e = html.escape
-    dupe = (f'<span class="dupe">solve once · clears {len(g["also"]) + 1}</span>'
-            if g["also"] else "")
+    also = g.get("also") or []
+    dupe = (f'<span class="dupe">solve once · clears {len(also) + 1}</span>'
+            if also else "")
     if g.get("gate") == "safety-review":
         return _safety_card(g, dupe)
     return f"""
@@ -297,8 +302,16 @@ def _safety_card(g: dict, dupe: str) -> str:
     if shot_obj and shot_obj.get("path"):
         try:
             sp_path = Path(str(shot_obj["path"]))
-            if sp_path.is_file() and sp_path.stat().st_size <= 2 * 1024 * 1024:
-                b64 = base64.b64encode(sp_path.read_bytes()).decode("ascii")
+            arch_root = default_archive_path(announce=False).resolve()
+            resolved = sp_path.resolve()
+            if (
+                not sp_path.is_symlink()
+                and resolved.is_relative_to(arch_root)
+                and resolved.suffix.lower() in _ALLOWED_IMAGE_SUFFIXES
+                and resolved.is_file()
+                and resolved.stat().st_size <= 2 * 1024 * 1024
+            ):
+                b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
                 shot_html = (
                     f'<p class="hint">Rendered screenshot snapshot:</p>'
                     f'<img src="data:image/png;base64,{e(b64)}" alt="Captured page screenshot" '

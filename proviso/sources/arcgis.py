@@ -86,7 +86,7 @@ def _parse_arcgis(body: str, *, layer_url: str, source_name: str,
 
     if not isinstance(data, dict):
         raise ValueError("arcgis response is not a JSON object")
-    if "error" in data and data["error"]:
+    if data.get("error"):
         err = data["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
         code = err.get("code") if isinstance(err, dict) else "?"
@@ -258,7 +258,7 @@ def query(layer_url: str, text_query: str = "", *,
                 c_data = json.loads(c_body)
             except json.JSONDecodeError:
                 return None
-            if not isinstance(c_data, dict) or ("error" in c_data and c_data["error"]):
+            if not isinstance(c_data, dict) or c_data.get("error"):
                 return None
             cnt = c_data.get("count")
             if isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:

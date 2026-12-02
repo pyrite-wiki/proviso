@@ -1155,14 +1155,20 @@ def serve_stdio(
                 if tool_name in _STORE_TOOLS:
                     call_store, call_limiter = _ensure_inline_store()
 
-                def _inline_progress(progress: int, total: int, message_text: str) -> None:
-                    if progress_token is None:
+                def _inline_progress(
+                    progress: int,
+                    total: int,
+                    message_text: str,
+                    *,
+                    _ptok: str | int | None = progress_token,
+                ) -> None:
+                    if _ptok is None:
                         return
                     _send_inline({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
                         "params": {
-                            "progressToken": progress_token,
+                            "progressToken": _ptok,
                             "progress": progress,
                             "total": total,
                             "message": message_text,

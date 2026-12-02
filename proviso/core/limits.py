@@ -5,7 +5,6 @@ in production. Discovering them at runtime costs a worker's dispatch cycle.
 """
 from __future__ import annotations
 
-import os
 import random
 import re
 import time

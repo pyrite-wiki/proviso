@@ -55,9 +55,12 @@ def test_cli_subprocess_doctor_sources_and_archive_verify(tmp_path):
         text=True,
         timeout=20,
     )
+    from proviso.core.registry import BUILTIN_SPECS
+
     assert brief_proc.returncode == 0, brief_proc.stderr
     brief_items = json.loads(brief_proc.stdout)
-    assert len(brief_items) == 28
+    assert len(brief_items) == len(BUILTIN_SPECS)
+    assert {item["name"] for item in brief_items} == {s.name for s in BUILTIN_SPECS}
     assert "not_searched" not in brief_items[0]
     assert "options" not in brief_items[0]
 

@@ -647,7 +647,6 @@ def test_exact_phrase_cli_mcp_and_investigate_entity_quoting(tmp_path, monkeypat
 def test_investigate_skips_cold_bulk_unless_included_or_warmed(tmp_path, monkeypatch):
     """#10: cold bulk sources are skipped safely without VerifiedAbsence unless warmed or --include-cold-bulk."""
     from proviso.core import conformance as _conf
-    from proviso.sources import fara
 
     seen: list[str] = []
 

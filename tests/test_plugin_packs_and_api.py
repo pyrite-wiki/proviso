@@ -136,9 +136,8 @@ def test_plugin_api_exports_complete():
 
 
 def test_custom_plugin_args_conformance_cli_and_mcp(tmp_path, monkeypatch, capsys):
-    from proviso import cli
-    from proviso.core import conformance, investigate
-    from proviso.core.results import Blocker, Coverage, Hit, Probe, Result
+    from proviso.core import conformance
+    from proviso.core.results import Result
 
     seen_calls: list[dict] = []
 

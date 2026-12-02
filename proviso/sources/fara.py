@@ -35,7 +35,6 @@ from ..core.bulk import (
     bulk_lock,
     bulk_root,
     check_bulk_cache,
-    download_bulk_file,
     finalize_bulk_query,
     mark_bulk_indexed,
     open_index_db,

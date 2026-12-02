@@ -94,7 +94,7 @@ def test_old_limits_variable_changes_policy_end_to_end(monkeypatch, capsys):
     monkeypatch.setenv("EVIDENCE_SEARCH_LIMITS", "courtlistener = 7/min")
     pol, origin = effective_policy("courtlistener")[:2]
     assert origin == "PROVISO_LIMITS"
-    assert [w for w in pol.windows][0][1] == 7
+    assert next(iter(pol.windows))[1] == 7
     assert "EVIDENCE_SEARCH_LIMITS is deprecated; use PROVISO_LIMITS" in capsys.readouterr().err
 
 
@@ -271,7 +271,7 @@ def test_default_beat_keyword_on_spec_from_manifest(capsys):
 
 def test_sdk_sourcespec_beat_keyword(capsys):
     from proviso.plugin_api import SourceSpec
-    base = dict(name="n", policy_name="n", summary="s", corpus="c")
+    base = {"name": "n", "policy_name": "n", "summary": "s", "corpus": "c"}
     spec = SourceSpec(**base, beat="oldpack")
     assert spec.pack == "oldpack"
     err = capsys.readouterr().err

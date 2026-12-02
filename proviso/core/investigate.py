@@ -13,16 +13,14 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
 import inspect
-from pathlib import Path
 import re
 from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from . import extract as _extract
-from .builtin_specs import SOURCE_OPTIONS
-from .env import RequestCancelled, cancel_event_var, check_cancelled, env_get
+from .env import RequestCancelled, as_bool as _as_bool, check_cancelled, env_get
 from .limits import Limiter
-from .registry import disabled_optional_plugin, get_spec, include_optional_plugins
+from .registry import disabled_optional_plugin, get_spec
 from .results import (
     AccessBlocker,
     AwaitingHuman,
@@ -136,20 +134,6 @@ def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -
         if key in ex and ex[key] is not None:
             return ex[key]
     return default
-
-
-def _as_bool(v: Any, default: bool = False) -> bool:
-    if v is None:
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("false", "0", "no", "off", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-    return bool(v)
 
 
 def _unknown_opts_error(

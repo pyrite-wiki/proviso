@@ -25,7 +25,7 @@ from bs4 import BeautifulSoup
 from ..core.archive import archive
 from ..core.http import fetch
 from ..core.limits import Limiter
-from ..core.results import AccessBlocker, Blocker, Coverage, Hit, RateLimited, Result
+from ..core.results import Blocker, Result
 from ..core.source import RecognizedEmpty, Unanswerable, run_source
 from ..core.store import Store, open_store
 

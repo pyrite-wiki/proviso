@@ -16,8 +16,11 @@ from proviso.core.store import Store
 
 
 def test_every_spec_has_callable_run_and_resolved_options():
+    from proviso.core.registry import BUILTIN_SPECS, available_optional_plugins
+
     specs = all_specs(include_optional=True)
-    assert len(specs) >= 28
+    assert len(specs) == len(BUILTIN_SPECS) + len(available_optional_plugins())
+    assert len(all_specs()) == len(BUILTIN_SPECS)
     for spec in specs:
         assert callable(spec.run), f"{spec.name!r} missing callable spec.run"
         opts = spec.to_dict()["options"]
@@ -60,8 +63,10 @@ def test_cli_help_and_hoisted_flags_on_every_subcommand(monkeypatch, tmp_path):
     subparsers_action = next(
         a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)
     )
+    from proviso.core.registry import BUILTIN_SPECS
+
     all_cmds = sorted(subparsers_action.choices)
-    assert len(all_cmds) >= 28 + len(_ADMIN_CMDS)
+    assert len(all_cmds) == len(BUILTIN_SPECS) + len(_ADMIN_CMDS)
     for cmd in all_cmds:
         with pytest.raises(SystemExit) as exc:
             parser.parse_args([cmd, "--help"])
@@ -121,9 +126,12 @@ def test_fedreg_accepts_prorule_and_presdocu_via_cli_and_investigate(monkeypatch
 
 
 def test_conformance_all_sources_preserves_multimode_probes():
+    from proviso.core.registry import BUILTIN_SPECS, available_optional_plugins
+
     reports = conformance.check_all_sources(include_optional=True)
     by_name = {r["name"]: r for r in reports}
-    assert len(reports) == 34
+    expected_total = len(BUILTIN_SPECS) + len(available_optional_plugins())
+    assert len(reports) == expected_total
     assert all(r["passed"] for r in reports), [r["name"] for r in reports if not r["passed"]]
     assert by_name["usaspending"]["entry_points"] == [
         "usaspending.search",

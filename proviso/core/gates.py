@@ -13,7 +13,6 @@ This module makes it a protocol.
 """
 from __future__ import annotations
 
-import os
 import re
 import time
 from pathlib import Path
@@ -22,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .env import env_get
 from .archive import archive
-from .results import AccessBlocker, AwaitingHuman, GateType, Held, Hit, Outcome, Result, Coverage
+from .results import AccessBlocker, AwaitingHuman, GateType, Held, Hit, Result, Coverage
 from .source import ingest_captured_body
 from .store import Store, cache_key
 

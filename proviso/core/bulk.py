@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import sqlite3
 import threading
 import time
@@ -43,7 +42,6 @@ from .http import (
     get_pooled_client,
     is_blocked_private_url,
     retry_after_seconds,
-    use_transport,
 )
 from .limits import Limiter
 from .results import (

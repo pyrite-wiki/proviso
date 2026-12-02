@@ -102,7 +102,7 @@ def _parse_socrata(body: str, *, domain: str, dataset_id: str, portal_url: str,
             if len(row) <= 12
             else {
                 k: v
-                for k, v in list((k2, v2) for k2, v2 in row.items() if not k2.startswith(":"))[:10]
+                for k, v in [(k2, v2) for k2, v2 in row.items() if not k2.startswith(":")][:10]
             }
         )
         meta_dict: dict[str, object] = {

@@ -12,7 +12,6 @@ import json
 import pathlib
 import tempfile
 
-import pytest
 
 from proviso.core.limits import Limiter
 from proviso.core.results import (AccessBlocker, Hit, RateLimited,

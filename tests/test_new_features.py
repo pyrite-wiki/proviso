@@ -22,12 +22,9 @@ import pytest
 
 from proviso import __version__, cli
 from proviso.cli import (
-    EXIT_ACCESS_BLOCKER,
-    EXIT_HIT,
     EXIT_INTERNAL_ERROR,
     EXIT_NO_LOCAL_DATA,
     EXIT_USAGE,
-    EXIT_VERIFIED_ABSENCE,
     main,
 )
 from proviso.core import browser as core_browser

@@ -5,7 +5,6 @@ import argparse
 import json
 
 from proviso import cli, mcp_server
-from proviso.core import http as core_http
 from proviso.core.builtin_specs import SOURCE_OPTIONS, build_builtin_specs
 from proviso.core.limits import Limiter
 from proviso.core.registry import SourceSpec
