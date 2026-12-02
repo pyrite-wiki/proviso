@@ -52,7 +52,7 @@ def _isolated_state(tmp_path, monkeypatch, request):
         "PROVISO_FARA_DIR", "PROVISO_ICIJ_DIR", "PROVISO_BROKERS_DIR",
         "PROVISO_PLUGINS_DIR", "PROVISO_ALLOW_PRIVATE_HOSTS",
         "PROVISO_MCP_EXTRACT_ROOTS", "PROVISO_SEC_UA", "PROVISO_CONTACT_EMAIL",
-        "PROVISO_ENABLED_PACKS",
+        "PROVISO_CONFIG_FILE", "PROVISO_ENABLED_PACKS",
     ):
         monkeypatch.delenv(var, raising=False)
     from proviso.core import env as env_mod

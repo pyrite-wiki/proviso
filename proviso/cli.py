@@ -414,7 +414,16 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
                                    limiter=limiter, use_cache=use_cache), a.json, a.limit)
 
     if a.cmd == "sec":
+        from .core.env import warn_once
+        from .core.http import using_placeholder_sec_ua
         from .sources import sec as sec_src
+        if using_placeholder_sec_ua():
+            warn_once(
+                "sec:placeholder-contact-email",
+                "SEC EDGAR requests are using the shared placeholder User-Agent (bob@example.com), "
+                "which SEC Fair Access may 403-throttle. Set your own once via: "
+                "`proviso config set contact-email you@domain.com` (or export PROVISO_CONTACT_EMAIL).",
+            )
         if a.company:
             return _emit(sec_src.submissions(a.company, forms=a.forms, limit=a.limit, store=store,
                                              limiter=limiter, use_cache=use_cache), a.json, a.limit)
@@ -910,6 +919,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     fb.add_argument("text", nargs="+",
                     help="what you tried, what happened, what you expected (use '-' to read stdin)")
     fb.add_argument("--severity", choices=["low", "medium", "high"], help="how much it cost you")
+    cfg = sub.add_parser("config", help="show or set persistent user defaults (e.g. contact-email) without opening store.db")
+    cfgs = cfg.add_subparsers(dest="config_cmd", required=True)
+    cfgs.add_parser("show", help="show effective config values and contact-email source (read-only)")
+    cfgs_set = cfgs.add_parser("set", help="persist a config value cleanly (0600 JSON)")
+    cfgs_set.add_argument("key", help="config key (e.g. contact-email)")
+    cfgs_set.add_argument("value", help="config value")
+    cfgs_unset = cfgs.add_parser("unset", help="remove a persisted config key")
+    cfgs_unset.add_argument("key", help="config key (e.g. contact-email)")
     sub.add_parser("doctor", help="read-only check of keys, binaries, web backend, storage, gates, and archive")
     ar = sub.add_parser("archive", help="inspect and verify locally archived evidence files")
     ars = ar.add_subparsers(dest="archive_cmd", required=True)
@@ -1024,6 +1041,56 @@ def main(argv=None) -> int:
         else:
             print(f"Appended to {res['path']}")
         return 0
+
+    if a.cmd == "config":
+        # Before `Store()` below: config management must never create or open store.db.
+        from .core import config as _cfg
+        from .core.http import contact_email_info, using_placeholder_sec_ua
+        if a.config_cmd == "show":
+            p_cfg = _cfg.config_path()
+            vals = _cfg.load_config()
+            email, src = contact_email_info()
+            rep = {
+                "path": str(p_cfg),
+                "exists": p_cfg.is_file(),
+                "values": vals,
+                "effective": {
+                    "contact_email": email,
+                    "contact_email_source": src,
+                    "placeholder_sec_ua": using_placeholder_sec_ua(),
+                },
+            }
+            if a.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(f"config:   {rep['path']} ({'exists' if rep['exists'] else 'not created'})")
+                print(f"contact:  {email} (source={src}, placeholder={rep['effective']['placeholder_sec_ua']})")
+                if vals:
+                    for k, v in sorted(vals.items()):
+                        print(f"  {k} = {v}")
+            return 0
+        if a.config_cmd == "set":
+            try:
+                p_cfg, vals = _cfg.set_config_value(a.key, a.value)
+            except (ValueError, OSError) as e:
+                print(f"config set: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            if a.json:
+                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+            else:
+                print(f"Updated {p_cfg}: {a.key} -> {vals}")
+            return 0
+        if a.config_cmd == "unset":
+            try:
+                p_cfg, vals = _cfg.unset_config_value(a.key)
+            except (ValueError, OSError) as e:
+                print(f"config unset: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            if a.json:
+                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+            else:
+                print(f"Updated {p_cfg}: unset {a.key}")
+            return 0
 
     if a.cmd == "store" and a.store_cmd == "migrate":
         # Before `Store()` below: opening the default store would create the

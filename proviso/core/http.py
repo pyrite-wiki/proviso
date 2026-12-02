@@ -22,6 +22,7 @@ import httpcore
 import httpx
 import httpx._api as _httpx_api
 
+from .config import load_config
 from .env import env_get
 from .results import AccessBlocker, Blocker, RateLimited
 
@@ -39,17 +40,44 @@ MAX_FETCH_BYTES = 50 * 1024 * 1024
 _PRIVATE_ENV = "PROVISO_ALLOW_PRIVATE_HOSTS"
 
 
+def _clean_header_token(val: str | None) -> str:
+    s = (val or "").strip()
+    if not s or "\r" in s or "\n" in s:
+        return ""
+    return s
+
+
+def contact_email_info() -> tuple[str, str]:
+    """Return `(email, source)` where `source` is `'env'`, `'config'`, or `'default'`."""
+    env_val = _clean_header_token(env_get(CONTACT_EMAIL_ENV))
+    if env_val:
+        return env_val, "env"
+    cfg_val = _clean_header_token(str(load_config().get("contact_email") or ""))
+    if cfg_val:
+        return cfg_val, "config"
+    return DEFAULT_CONTACT_EMAIL, "default"
+
+
 def contact_email() -> str:
-    """Return configured polite contact email (`PROVISO_CONTACT_EMAIL` or ``bob@example.com``)."""
-    return (env_get(CONTACT_EMAIL_ENV) or DEFAULT_CONTACT_EMAIL).strip()
+    """Return configured polite contact email (`PROVISO_CONTACT_EMAIL`, config file, or ``bob@example.com``)."""
+    return contact_email_info()[0]
 
 
 def sec_user_agent() -> str:
     """Return the SEC fair-access User-Agent (`PROVISO_SEC_UA` or declared mailto UA)."""
-    explicit = (env_get("PROVISO_SEC_UA") or "").strip()
+    explicit = _clean_header_token(env_get("PROVISO_SEC_UA"))
     if explicit:
         return explicit
     return f"proviso/0.1 (mailto:{contact_email()})"
+
+
+def using_placeholder_sec_ua() -> bool:
+    """True when SEC requests are still using the shared placeholder identity."""
+    explicit_ua = _clean_header_token(env_get("PROVISO_SEC_UA"))
+    if explicit_ua:
+        return DEFAULT_CONTACT_EMAIL in explicit_ua.lower()
+    email, src = contact_email_info()
+    return src == "default" or email.lower() == DEFAULT_CONTACT_EMAIL
 
 
 def _is_sec_host(url: str) -> bool:

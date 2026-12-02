@@ -25,9 +25,9 @@ import os
 import re
 from urllib.parse import quote, urlencode
 
-from ..core.http import SEC_DEFAULT_UA as DEFAULT_UA, fetch, sec_user_agent
+from ..core.http import SEC_DEFAULT_UA as DEFAULT_UA, fetch, sec_user_agent, using_placeholder_sec_ua
 from ..core.limits import Limiter
-from ..core.results import AccessBlocker, Blocker, Coverage, Result
+from ..core.results import AccessBlocker, Blocker, Coverage, Hit, Outcome, Result, VerifiedAbsence
 from ..core.source import (
     RecognizedEmpty,
     Unanswerable,
@@ -45,6 +45,22 @@ TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 
 def _headers() -> dict[str, str]:
     return {"User-Agent": sec_user_agent(), "Accept": "application/json"}
+
+
+def _attach_ua_warning(outcome: Outcome) -> Outcome:
+    """Annotate SEC outcomes post-cache when running on the shared placeholder identity."""
+    if not using_placeholder_sec_ua():
+        return outcome
+    msg = (
+        "Unconfigured SEC User-Agent (bob@example.com): run "
+        "`proviso config set contact-email <email>` or set PROVISO_CONTACT_EMAIL "
+        "to avoid shared SEC EDGAR Fair Access 403 blocks."
+    )
+    if isinstance(outcome, Hit) and outcome.results:
+        outcome.results[0].meta["ua_warning"] = msg
+    elif isinstance(outcome, VerifiedAbsence) and msg not in outcome.caveats:
+        outcome.caveats.append(msg)
+    return outcome
 
 
 def format_cik(cik: str | int) -> str | None:
@@ -185,7 +201,7 @@ def fulltext(query: str, *, forms: str | None = None,
             params.append(("from", str((page - 1) * limit)))
 
         url = f"{EFTS_API}?{urlencode(params)}"
-        return run_source(
+        return _attach_ua_warning(run_source(
             eff_query, source=SOURCE, url=url,
             searched="sec edgar full-text search (EFTS, 2001+)",
             parse=lambda b: _parse_efts(b, eff_query, store),
@@ -201,7 +217,7 @@ def fulltext(query: str, *, forms: str | None = None,
             ]),
             cache_params={"mode": "fulltext", "forms": forms, "date_from": date_from,
                           "date_to": date_to, "entity": entity, "page": page},
-        )
+        ))
 
 
 def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
@@ -261,7 +277,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
             from ..core.results import Probe, verified_absence
             import time as _t
             cov = Coverage(queried=[SOURCE], responsive=[SOURCE], indexes=["n/a"])
-            return verified_absence(
+            return _attach_ua_warning(verified_absence(
                 company, cov, f"SEC EDGAR company ticker/CIK directory for {company!r}",
                 probes=[Probe(source=SOURCE, endpoint=TICKERS_URL, query=company,
                               corpus="SEC EDGAR company_tickers.json active issuer directory",
@@ -273,7 +289,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                 ],
                 caveats=["Name lookup searches SEC's ticker/issuer map by substring; "
                          "pass a 10-digit CIK if the filer has no active ticker."],
-            )
+            ))
 
         cik, ticker, matched_title = matches[0]
         collision_warning = None
@@ -368,7 +384,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                     f"in {len(acc_list)} recent submissions")
             return out
 
-        return run_source(
+        return _attach_ua_warning(run_source(
             f"{company} (CIK {cik})" + (f" forms={forms}" if forms else ""),
             source=SOURCE, url=url,
             searched=f"sec edgar submissions for {matched_title} (CIK {cik})",
@@ -383,4 +399,4 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
             ) + ["older archive blocks in filings.files[] beyond filings.recent (~1,000 most recent filings)"],
             caveats=([collision_warning] if collision_warning else []),
             cache_params={"mode": "submissions", "cik": cik, "forms": forms, "limit": limit},
-        )
+        ))

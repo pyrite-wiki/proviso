@@ -239,10 +239,15 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             "Using a legacy evidence-search store in place (nothing at ~/.proviso); "
             "legacy store support is removed in 0.3.0. Run `proviso store migrate --dry-run`, then `proviso store migrate`, to copy it."
         )
-    if not _env_set("PROVISO_CONTACT_EMAIL") and not _env_set("PROVISO_SEC_UA"):
+    from . import http as http_mod
+    email_src = http_mod.contact_email_info()[1]
+    sec_ua_override = _env_set("PROVISO_SEC_UA")
+    placeholder_ua = http_mod.using_placeholder_sec_ua()
+    if placeholder_ua:
         notes.append(
-            "Set PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA) to your own contact address "
-            "before heavy SEC EDGAR, Crossref, or OpenAlex runs (currently using bob@example.com)."
+            "Set your contact email once with `proviso config set contact-email <email>` "
+            "(or set PROVISO_CONTACT_EMAIL / PROVISO_SEC_UA) before heavy SEC EDGAR, "
+            "Crossref, or OpenAlex runs (currently using bob@example.com)."
         )
 
     status = (
@@ -267,6 +272,11 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         },
         "web": web_info,
         "source_keys": source_keys,
+        "contact_email": {
+            "configured": not placeholder_ua,
+            "source": email_src,
+            "sec_ua_override": sec_ua_override,
+        },
         "storage": {
             "db_path": str(db_path),
             "db_why": db_why,
