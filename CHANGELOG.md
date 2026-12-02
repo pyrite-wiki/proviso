@@ -4,6 +4,17 @@ All notable changes to `proviso` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- **Legacy store fallback.** When no Proviso store exists and an evidence-search one does, Proviso uses it in place and prints one deprecation notice to stderr naming it and the removal release (legacy store support is removed in **0.3.0**), instead of starting an empty store (which would lose the rate-limit ledger and open gates). Precedence: `PROVISO_*` env, `~/.proviso` if it exists, `EVIDENCE_*` env, `CASCADE_*` env, `~/.evidence-search`, `~/.cascade-search`, then create `~/.proviso`. A legacy archive's `MANIFEST-evidence-search.txt` is kept as the manifest rather than split from a second one.
+- **`proviso store migrate [--to PATH] [--dry-run]`.** Copies (never moves) the legacy `store.db`, `archive/`, `limits.conf`, `allowed_hosts.json`, `plugins/`, the bulk indexes and the source-pack list (`enabled-beats.json`, written as `enabled-packs.json`; the old name is still read) into `~/.proviso`, verifying file hashes and table row counts, and refuses if any target exists. `--dry-run` lists every file.
+- **`proviso doctor`** reports which store is in use and why (`db_why`, `archive_why`, `db_legacy`, `archive_legacy` in `--json`).
+- Docs: "Coming from evidence-search" ([docs/coming-from-evidence-search.md](docs/coming-from-evidence-search.md)).
+
+### Deprecated
+- Legacy evidence-search store support (the in-place fallback and its notice) is removed in **0.3.0**; run `proviso store migrate` before then.
+
 ## [0.1.0a1] - 2026-12-01
 
 ### Added
