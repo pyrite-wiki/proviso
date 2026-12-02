@@ -57,7 +57,7 @@ def test_cli_subprocess_doctor_sources_and_archive_verify(tmp_path):
     )
     assert brief_proc.returncode == 0, brief_proc.stderr
     brief_items = json.loads(brief_proc.stdout)
-    assert len(brief_items) == 27
+    assert len(brief_items) == 26
     assert "not_searched" not in brief_items[0]
     assert "options" not in brief_items[0]
 

@@ -529,7 +529,7 @@ def test_mcp_wait_override_limit_slicing_compact_and_goggle_guard(tmp_path, monk
 
         # Doctor exposes optional_available
         doc_rep = core_doctor.collect_diagnostics(store=st)
-        assert len(doc_rep["sources"]["optional_available"]) == 5
+        assert len(doc_rep["sources"]["optional_available"]) == 6
     finally:
         st.close()
 

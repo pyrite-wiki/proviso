@@ -221,7 +221,7 @@ def test_gate_cancel_by_token_and_bulk_filters(monkeypatch, capsys):
 def test_sources_command_exposes_all_epistemic_manifests(capsys):
     specs = all_specs()
     names = {s.name for s in specs}
-    assert {"news", "web", "oscn", "courtlistener", "propublica", "usaspending",
+    assert {"news", "web", "courtlistener", "propublica", "usaspending",
             "crossref", "fedreg", "lda", "fec", "samgov", "nonprofit",
             "sec", "sanctions"} <= names
 

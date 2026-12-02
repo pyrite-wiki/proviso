@@ -37,7 +37,7 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 ## Who Uses Proviso
 
 - **Due Diligence & Compliance:** Screen counterparties, officers, PACs, lobbying ties, and sanctions lists across `sec`, `sanctions` (OFAC + EU), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
-- **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `oscn`, `fedreg`, `usaspending`, `samgov`, and `nonprofit`.
+- **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `fedreg`, `usaspending`, `samgov`, `nonprofit`, and opt-in `oscn` (`us-state-local`).
 - **Academic & Regulatory Research:** Cross-check retracted literature, grants, environmental citations, and safety recalls via `openalex`, `crossref`, `epa`, `openfda`, and `cfpb`.
 - **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
 
@@ -122,12 +122,12 @@ Shell callers branch directly on exit code without parsing output:
 
 ## CLI Cheat Sheet & Sources
 
-**27 built-in sources** ship enabled by default, spanning procurement, courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+**26 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
 
 | Domain | Built-in Sources |
 | --- | --- |
 | **Contracts & Ethics** | `usaspending`, `samgov`, `propublica` |
-| **Courts & Rulemaking** | `courtlistener`, `oscn`, `fedreg` |
+| **Courts & Rulemaking** | `courtlistener`, `fedreg` |
 | **Corporate, Lobbying & Finance** | `sec`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
 | **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
 | **Web, News & Scholarly** | `web` (keyless Mwmbl + Brave/Serper/Tavily/SearXNG), `news`, `gdelt`, `crossref`, `openalex`, `wayback` |
@@ -136,7 +136,7 @@ Shell callers branch directly on exit code without parsing output:
 ```bash
 proviso sources --brief
 proviso sources usaspending
-proviso oscn --county caddo --lname Mercer --year 2013
+PROVISO_ENABLED_PACKS=us-state-local proviso oscn --county caddo --lname Mercer --year 2013
 proviso samgov "detention" --active-only
 proviso lda --client "Purdue Pharma" --year 2008
 proviso fec --committee "Purdue" --cycles 2006,2008
@@ -166,7 +166,7 @@ proviso store prune --calls-older-than 7d --vacuum
 
 ### Opt-In Source Packs & Custom Plugins
 
-Five optional curated sources (`us-state-local`: `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
+Six optional curated sources (`us-state-local`: `oscn`, `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
 
 ```bash
 proviso plugin list --available

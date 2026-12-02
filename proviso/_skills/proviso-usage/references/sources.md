@@ -1,10 +1,10 @@
 # proviso: Per-Source Reference & Known Traps
 
-Concise usage, epistemic limits, and real-world traps for all **27 built-in sources** and **5 optional source-pack sources** (`plugin enable <pack>`).
+Concise usage, epistemic limits, and real-world traps for all **26 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
 
 ## Contents
 - Federal Contracts & Solicitations (`usaspending`, `samgov`)
-- Courts & Federal Rules (`courtlistener`, `oscn`, `fedreg`)
+- Courts & Federal Rules (`courtlistener`, `fedreg`)
 - Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `nonprofit`, `sanctions`, `icij`)
 - Politics, Lobbying & Influence (`fec`, `lda`, `fara`, `propublica`)
 - Environment, Health, Consumer & Cyber (`epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers`)
@@ -47,10 +47,6 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 ### `fedreg` (Federal Register API v1; `counts: true`)
 - **Flags:** `fedreg <query> --type rule|proposed|notice|presidential --agency <slug> --from YYYY-MM-DD --to YYYY-MM-DD --page --per-page`.
 - **Traps & rules:** Results are relevance-ranked across ~20 rows per page (`total_matches` carries the real corpus count, not `len(results)`). HTTP 404 is treated as 0 results and explained in `VerifiedAbsence.caveats`. Excludes underlying public comment dockets on `regulations.gov`.
-
-### `oscn` (Oklahoma State Courts Network; `counts: true`)
-- **Flags:** `oscn --county tulsa --lname Smith --fname Jane --year 2020`, `oscn --case CF-2013-00001 --county tulsa`, `--list-counties`.
-- **Traps & rules:** Browser/Cloudflare-gated HTML portal; strict session budget (8/30min). Covers Oklahoma district courts hosted on OSCN only.
 
 ---
 
@@ -158,7 +154,8 @@ proviso plugin enable federal-open-data
 proviso plugin enable vendor-docs
 ```
 
-- **`us-state-local` source pack (`driver: arcgis` / `socrata`):**
+- **`us-state-local` source pack (`driver: rest` / `arcgis` / `socrata`):**
+  - `oscn` (`oscn --county tulsa --lname Smith --fname Jane --year 2020`, `oscn --case CF-2013-00001 --county tulsa`, `--list-counties`; `counts: true`): Oklahoma State Courts Network district/appellate dockets (Cloudflare-gated HTML portal; strict 8/30min session budget; non-OSCN municipal/federal Oklahoma courts excluded).
   - `montana_cadastral`: Montana Statewide Cadastral Parcel Registry (`OwnerName` ArcGIS FeatureServer; unrecorded deeds/non-MT parcels excluded).
   - `nyc_contracts`: NYC Open Data City Record / procurement contracts Socrata dataset.
   - `chicago_contracts`: City of Chicago Department of Procurement Services contracts Socrata dataset.

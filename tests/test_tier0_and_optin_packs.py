@@ -195,7 +195,7 @@ def test_mcp_hardening_options_parity_compact_and_extract_metadata(tmp_path, mon
         # proviso_sources defaults brief=True
         srcs = mcp_server.call_mcp_tool("proviso_sources", {})
         srcs_data = json.loads(srcs["content"][0]["text"])
-        assert isinstance(srcs_data, list) and len(srcs_data) == 27
+        assert isinstance(srcs_data, list) and len(srcs_data) == 26
         assert "not_searched" not in srcs_data[0]
 
         # proviso_investigate defaults compact=True
@@ -282,16 +282,17 @@ def test_http_visible_len_handles_large_unclosed_script_and_icij_streaming_zip(t
 
 
 def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
-    # Default registry has 27 built-in sources, optional source packs disabled
+    # Default registry has 26 built-in sources, optional source packs disabled
     specs = registry.all_specs()
-    assert len(specs) == 27
+    assert len(specs) == 26
+    assert registry.get_spec("oscn") is None
     assert registry.get_spec("montana_cadastral") is None
     assert registry.get_spec("datagov_catalog") is None
     assert registry.get_spec("docs") is None
 
     assert main(["--json", "plugin", "list", "--available"]) == 0
     avail = json.loads(capsys.readouterr().out)
-    assert {a["name"] for a in avail} == {"chicago_contracts", "datagov_catalog", "docs", "montana_cadastral", "nyc_contracts"}
+    assert {a["name"] for a in avail} == {"chicago_contracts", "datagov_catalog", "docs", "montana_cadastral", "nyc_contracts", "oscn"}
     assert all(not a["enabled"] for a in avail)
 
     assert main(["plugin", "enable", "us-state-local"]) == 0

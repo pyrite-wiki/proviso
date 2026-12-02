@@ -669,6 +669,31 @@ def main(argv=None) -> int:
             _rest.append(_tok)
             _idx += 1
     _argv = _hoisted + _rest + _tail
+    if _rest and not _rest[0].startswith("-"):
+        sub_acts = next((act for act in p._actions if isinstance(act, argparse._SubParsersAction)), None)
+        valid_cmds = set(sub_acts.choices) if sub_acts is not None else set()
+        if _rest[0] not in valid_cmds:
+            from .core.registry import disabled_optional_plugin
+
+            disabled = disabled_optional_plugin(_rest[0])
+            if disabled is not None:
+                pack = disabled["pack"]
+                msg = (
+                    f"{_rest[0]!r} belongs to the optional {pack!r} source pack, which is currently disabled. "
+                    f"Enable it with `proviso plugin enable {pack}` (or set PROVISO_ENABLED_PACKS={pack})."
+                )
+                if "--json" in _hoisted:
+                    print(json.dumps({
+                        "error": msg,
+                        "source": disabled["name"],
+                        "pack": pack,
+                        "disabled": True,
+                        "enable_cmd": f"proviso plugin enable {pack}",
+                        "env_override": f"PROVISO_ENABLED_PACKS={pack}",
+                    }, indent=2))
+                else:
+                    print(msg, file=sys.stderr)
+                return EXIT_USAGE
     a = p.parse_args(_argv)
     from .core.env import resolve_flag_aliases
     resolve_flag_aliases(a, (
@@ -781,8 +806,29 @@ def main(argv=None) -> int:
                 print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
             return 0
         if a.source:
+            from .core.registry import disabled_optional_plugin
+
             spec = get_spec(a.source)
             if spec is None:
+                disabled = disabled_optional_plugin(a.source)
+                if disabled is not None:
+                    pack = disabled["pack"]
+                    msg = (
+                        f"sources: {a.source!r} is in the optional {pack!r} pack (disabled). "
+                        f"Enable it with `proviso plugin enable {pack}` (or set PROVISO_ENABLED_PACKS={pack})."
+                    )
+                    if a.json:
+                        print(json.dumps({
+                            "error": msg,
+                            "source": disabled["name"],
+                            "pack": pack,
+                            "disabled": True,
+                            "enable_cmd": f"proviso plugin enable {pack}",
+                            "env_override": f"PROVISO_ENABLED_PACKS={pack}",
+                        }, indent=2))
+                    else:
+                        print(msg, file=sys.stderr)
+                    return EXIT_USAGE
                 known = ", ".join(s.name for s in all_specs())
                 print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
                 return EXIT_USAGE

@@ -37,6 +37,7 @@ from .core.limits import Limiter, POLICIES
 from .core.registry import (
     all_specs,
     available_optional_plugins,
+    disabled_optional_plugin,
     enabled_packs,
     get_spec,
     known_packs,
@@ -475,6 +476,23 @@ def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
         brief = bool(args.get("brief", False))
         sp = get_spec(str(src), include_optional=include_optional)
         if sp is None:
+            disabled = disabled_optional_plugin(str(src))
+            if disabled is not None:
+                pack = disabled["pack"]
+                return _text_result(
+                    {
+                        "error": (
+                            f"Source {src!r} belongs to the optional {pack!r} pack (currently disabled). "
+                            f"Call proviso_pack_manage(pack={pack!r}, enable=True) to enable it, "
+                            "run `proviso plugin enable " + pack + "`, or pass include_optional=True to inspect its schema."
+                        ),
+                        "source": disabled["name"],
+                        "pack": pack,
+                        "disabled": True,
+                        "enable_tool": "proviso_pack_manage",
+                    },
+                    is_error=True,
+                )
             return _text_result({"error": f"Unknown source {src!r}"}, is_error=True)
         return _text_result(sp.to_brief_dict() if brief else sp.to_dict())
     brief = bool(args.get("brief", True))

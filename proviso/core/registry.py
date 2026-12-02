@@ -328,7 +328,7 @@ def available_optional_plugins() -> list[dict]:
                 "path": str(mf),
             })
     src_root = Path(__file__).resolve().parent.parent / "sources"
-    for sp in build_optional_python_specs(SourceSpec, Arg):
+    for sp in build_optional_python_specs(SourceSpec, Arg, QueryArg, ConformanceProbe):
         items.append({
             "name": sp.name,
             "pack": sp.pack,
@@ -340,6 +340,17 @@ def available_optional_plugins() -> list[dict]:
         })
     items.sort(key=lambda r: (r["pack"], r["name"]))
     return items
+
+
+def disabled_optional_plugin(name: str) -> dict | None:
+    """Return optional plugin metadata if `name` belongs to a shipped but disabled pack."""
+    target = (name or "").strip().lower()
+    if not target:
+        return None
+    for item in available_optional_plugins():
+        if str(item.get("name") or "").strip().lower() == target and not item.get("enabled"):
+            return item
+    return None
 
 
 def set_pack_enabled(pack: str, enabled: bool) -> list[str]:

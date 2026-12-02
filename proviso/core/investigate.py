@@ -22,7 +22,7 @@ from . import extract as _extract
 from .builtin_specs import SOURCE_OPTIONS
 from .env import RequestCancelled, cancel_event_var, check_cancelled
 from .limits import Limiter
-from .registry import get_spec, include_optional_plugins
+from .registry import disabled_optional_plugin, get_spec, include_optional_plugins
 from .results import (
     AccessBlocker,
     AwaitingHuman,
@@ -318,6 +318,21 @@ def _run_single_source_with_store(
             allow_goggle_files=allow_goggle_files,
             transport=transport,
             label=source_name,
+        )
+    disabled = disabled_optional_plugin(source_name)
+    if disabled is not None:
+        pack = disabled["pack"]
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source_name], errored={source_name: "pack-disabled"}),
+            mechanism=Blocker.WRONG_ID_TYPE,
+            url="",
+            detail=(
+                f"Source {source_name!r} belongs to the optional {pack!r} pack, which is currently disabled. "
+                f"Enable it via `proviso plugin enable {pack}`, MCP "
+                f"`proviso_pack_manage(pack={pack!r}, enable=True)`, or set "
+                f"PROVISO_ENABLED_PACKS={pack}."
+            ),
         )
     return AccessBlocker(
         query=query,
