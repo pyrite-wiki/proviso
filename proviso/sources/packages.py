@@ -159,7 +159,12 @@ def _resolve_target(query: str, registry: str | None) -> tuple[list[str], str, s
             mapped = _REGISTRY_ALIASES.get(eco.strip().lower())
             if mapped is None:
                 return [], "", f"Unsupported purl ecosystem {eco!r}; expected pkg:pypi/, pkg:npm/, or pkg:cargo/."
-            pkg_name = unquote(rest.split("@", 1)[0].strip())
+            decoded = unquote(rest.split("#", 1)[0].split("?", 1)[0].strip())
+            if decoded.startswith("@") and "/" in decoded:
+                scope_part, name_ver = decoded.split("/", 1)
+                pkg_name = f"{scope_part}/{name_ver.rsplit('@', 1)[0]}" if "@" in name_ver else decoded
+            else:
+                pkg_name = decoded.rsplit("@", 1)[0] if "@" in decoded else decoded
             if explicit_reg is None:
                 explicit_reg = mapped
     elif ":" in raw and not raw.startswith("@"):
@@ -252,8 +257,9 @@ def _slopsquat_caveats(
         )
     elif release_count is not None and release_count <= 1:
         risk = "single_release_only"
+        noun = "version" if release_count == 1 else "versions"
         notes.append(
-            f"Single-release package on {reg} (1 published version); verify maintainer and download provenance."
+            f"Low-release package on {reg} ({release_count} published {noun}); verify maintainer and download provenance."
         )
     if yanked:
         notes.append("Latest PyPI release is marked yanked by maintainers.")

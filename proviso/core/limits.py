@@ -488,6 +488,26 @@ def upstream_retry_after(blocked) -> int | None:
     return None
 
 
+def _is_local_limiter_refusal(blocked) -> bool:
+    if type(blocked).__name__ != "RateLimited":
+        return False
+    detail = _detail_of(blocked)
+    if detail.startswith("HTTP 429") or detail.startswith("timeout"):
+        return False
+    return any(
+        tok in detail
+        for tok in (
+            ": min interval ",
+            ": backing off ",
+            ": ledger busy ",
+            ": upstream said stop ",
+            "session cap ",
+            "recent velocity:",
+            "cap ",
+        )
+    )
+
+
 def is_callers_fault(blocked) -> bool:
     """True when the refusal is about OUR request rather than the source.
 
@@ -587,6 +607,10 @@ class Limiter:
             wait = upstream_retry_after(blocked)
             if wait is not None:
                 self.store.block_until(source, time.time() + wait, "HTTP 429")
+            elif _is_local_limiter_refusal(blocked):
+                # Local spacing / budget / backoff refusal from a sub-bucket
+                # (not an upstream 429 or timeout) must never poison the primary failure streak.
+                return
             if not count_failure or is_callers_fault(blocked):
                 return
             # Sources hand back either an outcome object carrying `mechanism`

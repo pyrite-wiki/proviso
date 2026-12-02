@@ -273,7 +273,11 @@ def _validate_public_target_for_proxy(url: str) -> None:
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
         raise _SsrfBlockedError("Blocked non-public URL (missing hostname)")
-    port = parsed.port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise _SsrfBlockedError(f"Blocked non-public URL (invalid port: {exc})") from exc
+    port = parsed_port or (443 if (parsed.scheme or "").lower() == "https" else 80)
     try:
         ipaddress.ip_address(host)
     except ValueError:

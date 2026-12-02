@@ -1718,10 +1718,16 @@ def build_builtin_specs(
                 _A(
                     "--no-epss",
                     dest="no_epss",
-                    aliases=("epss",),
                     action="store_true",
                     help="disable FIRST EPSS score enrichment for CVE hits",
-                    option_help="bool — skip FIRST EPSS enrichment (alias: epss=False)",
+                    option_help="bool — skip FIRST EPSS enrichment (default False)",
+                ),
+                _A(
+                    dest="epss",
+                    option_only=True,
+                    type=bool,
+                    default=None,
+                    option_help="bool — include FIRST EPSS probability enrichment (default True; set False to skip)",
                 ),
             ),
             run=_r._run_osv,

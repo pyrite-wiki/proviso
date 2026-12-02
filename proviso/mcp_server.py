@@ -82,7 +82,7 @@ def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
             continue
     return (
         False,
-        "Refused: MCP proviso_extract only reads HTTP(S) URLs or local files inside "
+        "Refused: MCP local file access is restricted to HTTP(S) URLs or local files inside "
         "the workspace, archive, or temp directory (extend via PROVISO_MCP_EXTRACT_ROOTS).",
     )
 

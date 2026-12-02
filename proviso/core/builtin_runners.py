@@ -1148,10 +1148,10 @@ def _run_osv(
 
     eco = ecosystem if ecosystem not in (None, "") else registry
     adv_id = vuln_id if vuln_id not in (None, "") else id
-    if epss is not None:
+    if no_epss is not None and _as_bool(no_epss, False):
+        use_epss = False
+    elif epss is not None:
         use_epss = _as_bool(epss, True)
-    elif no_epss is not None:
-        use_epss = not _as_bool(no_epss, False)
     else:
         use_epss = True
     cap = max(1, int(limit or 25))

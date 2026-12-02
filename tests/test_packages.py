@@ -246,3 +246,30 @@ def test_packages_registry_all_real_spacing_no_self_throttle(tmp_path):
     assert out.coverage.responsive == ["packages:pypi", "packages:npm", "packages:crates"]
     assert out.coverage.rate_limited == []
     assert [r.meta["registry"] for r in out.results] == ["pypi", "npm", "crates"]
+
+
+def test_packages_scoped_purl_and_local_ratelimit_never_poisons_backoff(tmp_path):
+    """Unencoded scoped npm purls resolve properly, and local spacing refusals never trigger primary backoff."""
+    npm_scoped = json.dumps({
+        "name": "@types/node",
+        "dist-tags": {"latest": "22.10.0"},
+        "versions": {"22.10.0": {}},
+        "time": {"created": "2016-01-01T00:00:00Z"},
+    })
+    tr = _PkgTransport({"https://registry.npmjs.org/@types%2Fnode": (npm_scoped, None)})
+    with Store(tmp_path / "purl_rl.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+
+        h1 = packages.search("pkg:npm/@types/node", store=st, limiter=lim, use_cache=False)
+        assert isinstance(h1, Hit)
+        assert h1.results[0].meta["package"] == "@types/node"
+
+        h2 = packages.search("pkg:npm/@types/node@22.10.0", store=st, limiter=lim, use_cache=False)
+        assert isinstance(h2, Hit)
+
+        from proviso.core.results import RateLimited
+        local_rl = RateLimited(query="x", source="packages", retry_after_s=1, detail="packages_pypi: min interval 1.0s")
+        lim.note_outcome("packages", local_rl)
+        lim.note_outcome("packages", local_rl)
+        assert lim.backoff_remaining("packages")[0] == 0.0

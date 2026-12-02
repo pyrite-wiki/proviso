@@ -155,13 +155,23 @@ def _resolve_coord(
         if "/" not in body:
             return None, None, None, f"Malformed purl {query!r}; expected pkg:<ecosystem>/<name>@<version>."
         eco_part, rest = body.split("/", 1)
-        if "@" in rest:
-            rest_name, rest_ver = rest.rsplit("@", 1)
+        decoded = unquote(rest.split("#", 1)[0].split("?", 1)[0].strip())
+        if decoded.startswith("@") and "/" in decoded:
+            scope_part, name_ver = decoded.split("/", 1)
+            if "@" in name_ver:
+                n_only, v_only = name_ver.rsplit("@", 1)
+                pkg_name = f"{scope_part}/{n_only}"
+                if eff_ver is None:
+                    eff_ver = v_only.strip() or None
+            else:
+                pkg_name = decoded
+        elif "@" in decoded:
+            rest_name, rest_ver = decoded.rsplit("@", 1)
+            pkg_name = rest_name.strip()
             if eff_ver is None:
-                eff_ver = unquote(rest_ver.strip()) or None
+                eff_ver = rest_ver.strip() or None
         else:
-            rest_name = rest
-        pkg_name = unquote(rest_name.strip())
+            pkg_name = decoded.strip()
         if eff_eco is None:
             eff_eco = eco_part.strip()
     else:
@@ -201,6 +211,28 @@ def _resolve_coord(
     return canon_eco, norm_name, eff_ver, None
 
 
+def _strip_toml_comment(raw_line: str) -> str:
+    """Strip unquoted TOML `#` comments without breaking `#fragment` URLs inside quotes."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(raw_line):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None:
+            return raw_line[:idx].strip()
+    return raw_line.strip()
+
+
 def _parse_tomlish_packages(text: str) -> list[dict[str, str]]:
     """Minimal deterministic `[[package]]` extractor for uv.lock / Cargo.lock on Python 3.10."""
     try:
@@ -224,7 +256,7 @@ def _parse_tomlish_packages(text: str) -> list[dict[str, str]]:
     cur: dict[str, str] | None = None
     in_pkg_subtable = False
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
+        line = _strip_toml_comment(raw_line)
         if not line:
             continue
         if line == "[[package]]":
@@ -306,18 +338,36 @@ def parse_lockfile(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
         eco = "crates.io" if "cargo" in fname else "PyPI"
         for pkg in _parse_tomlish_packages(raw_text):
             src = pkg.get("source", "").lower()
-            if eco == "PyPI" and "virtual" in src:
+            if eco == "PyPI" and ("virtual" in src or "editable" in src):
                 continue
             _add(eco, pkg["name"], pkg["version"])
     else:
+        logical_lines: list[str] = []
+        buf = ""
+        for phys in raw_text.splitlines():
+            clean = phys.rstrip()
+            if clean.endswith("\\"):
+                buf = (buf + " " + clean[:-1].strip()).strip()
+                continue
+            buf = (buf + " " + clean).strip() if buf else clean
+            logical_lines.append(buf)
+            buf = ""
+        if buf:
+            logical_lines.append(buf)
+
         skipped = 0
-        for raw_line in raw_text.splitlines():
+        for raw_line in logical_lines:
             line = raw_line.split("#", 1)[0].strip()
-            if not line or line.startswith(("-", "--")):
+            if not line:
+                continue
+            if line.startswith(("-", "--")):
+                low_line = line.lower()
+                if low_line.startswith(("-r", "--requirement", "-c", "--constraint", "-e", "--editable")):
+                    skipped += 1
                 continue
             no_marker = line.split(";", 1)[0].strip()
-            # Strip trailing inline hashes (`--hash=...`) when split across lines
-            no_marker = no_marker.split(" --", 1)[0].strip()
+            # Strip trailing inline options/hashes (`--hash=...`) when joined across lines
+            no_marker = re.split(r"\s+(?:--|-[cehr]\b)", no_marker, maxsplit=1)[0].strip()
             m = re.fullmatch(r"([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*===\s*([^\s,]+)|([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*==\s*([^\s,]+)", no_marker)
             if m:
                 pname = m.group(1) or m.group(3)
@@ -329,7 +379,7 @@ def parse_lockfile(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
             else:
                 skipped += 1
         if skipped:
-            notes.append(f"Skipped {skipped} unpinned/range/option line(s) in {path.name} (exact `==` pins required).")
+            notes.append(f"Skipped {skipped} unpinned/range/include/editable line(s) in {path.name} (exact `==` pins required).")
 
     if not queries:
         raise ValueError(f"No pinned package coordinates extracted from {path.name}.")
@@ -583,7 +633,7 @@ def _hydrate_advisories(
     else:
         tx = active_transport()
         get_fn = fetch if (tx is None or tx is DEFAULT_TRANSPORT) else tx.get
-        for stub in vuln_stubs[:25]:
+        for stub in vuln_stubs[:50]:
             vid = str(stub.get("id") or "").strip()
             if not vid or vid in by_id:
                 continue
@@ -754,7 +804,16 @@ def query_lockfile(
             chunk_hits = 0
             for q_obj, r_obj in zip(chunk, res_list):
                 if not isinstance(r_obj, dict):
-                    continue
+                    return AccessBlocker(
+                        query=label,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "shape"}),
+                        mechanism=Blocker.SERVER_ERROR,
+                        url=OSV_QUERYBATCH_URL,
+                        detail=(
+                            "OSV /v1/querybatch results[] element has unexpected type "
+                            f"{type(r_obj).__name__}, expected object — NOT an absence."
+                        ),
+                    )
                 if r_obj.get("next_page_token"):
                     return AccessBlocker(
                         query=label,
@@ -1014,7 +1073,10 @@ def search(
                 if withdrawn_count > 0:
                     cav_extras.append(f"Excluded {withdrawn_count} withdrawn OSV advisory(ies).")
                 if entry.get("truncated_pagination"):
-                    cav_extras.append(f"OSV pagination truncated after {_MAX_BATCH_PAGES} pages.")
+                    t_msg = f"OSV pagination truncated after {_MAX_BATCH_PAGES} pages."
+                    cav_extras.append(t_msg)
+                    if t_msg not in search_caveats:
+                        search_caveats.append(t_msg)
                 if cav_extras:
                     prev_cav = str(r.meta.get("entity_caveat") or "").strip()
                     joined = " ".join(cav_extras)

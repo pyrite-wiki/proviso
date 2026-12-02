@@ -387,3 +387,74 @@ def test_osv_real_spacing_hydration_and_withdrawn_filtering(tmp_path):
         direct_hit = osv.by_id("GHSA-wdrn-0000-0001", store=st, limiter=lim, use_cache=False)
         assert isinstance(direct_hit, Hit)
         assert "Withdrawn advisory" in direct_hit.results[0].meta["entity_caveat"]
+
+
+def test_osv_review_regressions_mcp_epss_purl_lockfile_continuations_and_shape(tmp_path):
+    """Covers PR #43 review fixes: MCP options.epss=False, scoped npm purl, hashed/option lockfiles, non-dict querybatch elements."""
+    hashed_req = tmp_path / "hashed_requirements.txt"
+    hashed_req.write_text(
+        "-r base.txt\n"
+        "-e .\n"
+        "--index-url https://pypi.org/simple\n"
+        "Jinja2==2.4.1 \\\n"
+        "    --hash=sha256:abcdef123456\n",
+        encoding="utf-8",
+    )
+    coords, notes = osv.parse_lockfile(hashed_req)
+    assert coords == [{"package": {"name": "jinja2", "ecosystem": "PyPI"}, "version": "2.4.1"}]
+    assert any("Skipped 2" in n for n in notes)
+
+    seen_epss_calls = []
+
+    def _get(url: str, *, query: str):
+        if "api.first.org" in url:
+            seen_epss_calls.append(url)
+            return json.dumps({
+                "status": "OK",
+                "total": 1,
+                "data": [{"cve": "CVE-2019-10906", "epss": "0.42150", "percentile": "0.97400", "date": "2026-12-01"}],
+            }), None
+        return "{}", None
+
+    post_mode = {"null_lockfile_elem": False}
+    seen_batch_payloads = []
+
+    def _post(url: str, payload: dict, *, query: str):
+        seen_batch_payloads.append((url, payload))
+        if url.endswith("/v1/querybatch"):
+            if post_mode["null_lockfile_elem"]:
+                return json.dumps({"results": [None]}), None
+            return json.dumps({"results": [{"vulns": [{"id": "GHSA-462w-v97r-4m45"}]}]}), None
+        return json.dumps({
+            "vulns": [{"id": "GHSA-462w-v97r-4m45", "summary": "Jinja2 sandbox escape", "aliases": ["CVE-2019-10906"]}]
+        }), None
+
+    with Store(tmp_path / "reg.db") as st, use_transport(_OsvTransport(get_handler=_get, post_handler=_post)):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+
+        # MCP epss=False must disable FIRST EPSS lookups
+        res = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {"source": "osv", "query": "jinja2", "use_cache": False, "options": {"ecosystem": "PyPI", "version": "2.4.1", "epss": False}},
+            store=st,
+            limiter=lim,
+        )
+        assert res["isError"] is False
+        out = json.loads(res["content"][0]["text"])
+        assert out["outcome"] == "Hit"
+        assert out["results"][0]["meta"]["epss_status"] == "disabled"
+        assert seen_epss_calls == []
+
+        # Scoped npm purls parse without breaking @scope
+        h_purl = osv.search("pkg:npm/@types/node", store=st, limiter=lim, use_cache=False)
+        assert isinstance(h_purl, Hit)
+        assert seen_batch_payloads[-2][1]["queries"][0]["package"] == {"name": "@types/node", "ecosystem": "npm"}
+        h_purl_v = osv.search("pkg:npm/@types/node@22.10.0", store=st, limiter=lim, use_cache=False)
+        assert isinstance(h_purl_v, Hit)
+        assert seen_batch_payloads[-2][1]["queries"][0] == {"package": {"name": "@types/node", "ecosystem": "npm"}, "version": "22.10.0"}
+
+        # Non-dict results[] element in query_lockfile fails closed as AccessBlocker
+        post_mode["null_lockfile_elem"] = True
+        blk = osv.query_lockfile(hashed_req, store=st, limiter=lim, use_cache=False)
+        assert isinstance(blk, AccessBlocker)
