@@ -563,6 +563,7 @@ def test_our_own_bad_request_does_not_count_toward_backoff(blocked):
     (_blocker(Blocker.FORBIDDEN, "HTTP 403"), "http-403"),
     (_blocker(Blocker.CLOUDFLARE, "HTTP 403"), "cloudflare-managed-challenge"),
     (_blocker(Blocker.AWS_WAF, "HTTP 202 -- soft block"), "aws-waf-challenge"),
+    (_blocker(Blocker.TIMEOUT, "timeout: read"), "upstream-timeout"),
     (RateLimited(query="q", retry_after_s=1, detail="HTTP 429"), "HTTP 429"),
     (RateLimited(query="q", retry_after_s=30, detail="timeout: read"), "timeout"),
     (("status", "HTTP 503: unavailable"), "status"),

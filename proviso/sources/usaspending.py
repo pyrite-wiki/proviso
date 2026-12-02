@@ -186,6 +186,9 @@ def _post(path: str, body: dict, timeout: float = 45.0):
             return None, ("rate", str(err.retry_after_s or ""))
         if isinstance(err, AccessBlocker):
             detail = err.detail or ""
+            if err.mechanism is Blocker.TIMEOUT or detail.startswith("timeout: "):
+                msg = detail[len("timeout: "):] if detail.startswith("timeout: ") else detail
+                return None, ("timeout", msg)
             if detail.startswith("HTTP "):
                 return None, ("status", detail)
             return None, ("http", detail)
@@ -211,9 +214,13 @@ def _post_transport(body: dict):
                 source=source, retry_after_s=retry_after_seconds(detail),
                 detail=f"HTTP 429 (Retry-After: {detail})")
         if kind == "timeout":
-            return None, RateLimited(
-                query=query, coverage=Coverage(queried=[source], errored={source: kind}),
-                source=source, retry_after_s=60, detail=detail)
+            return None, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[source], errored={source: "timeout"}),
+                mechanism=Blocker.TIMEOUT,
+                url=url,
+                detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
+            )
         mechanism = Blocker.SERVER_ERROR
         if kind == "status" and detail.startswith("HTTP 4"):
             # A 4xx is the request being refused as malformed or unauthorised,
@@ -375,6 +382,15 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                                   result_count=0, exact_match_supported=True, at=time.time())],
                     caveats=["Rests on an HTTP 404 for this internal numeric id. It says "
                              "nothing about an award known by a PIID or a recipient name."])
+            if err.mechanism is Blocker.TIMEOUT:
+                limiter.note_outcome(SOURCE, err)
+                return AccessBlocker(
+                    query=num,
+                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "timeout"}),
+                    mechanism=Blocker.TIMEOUT,
+                    url=url,
+                    detail=err.detail,
+                )
             if (err.detail or "").startswith("HTTP 5"):
                 limiter.note_outcome(SOURCE, ("status", err.detail))
             else:
@@ -518,12 +534,12 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                         detail=f"HTTP 429 (Retry-After: {detail})",
                     )
                 if kind == "timeout":
-                    return RateLimited(
+                    return AccessBlocker(
                         query=query,
-                        coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                        source=SOURCE,
-                        retry_after_s=60,
-                        detail=detail,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "timeout"}),
+                        mechanism=Blocker.TIMEOUT,
+                        url=f"{API}/search/spending_by_award/",
+                        detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
                     )
                 return AccessBlocker(query=query,
                                      coverage=Coverage(queried=[SOURCE], errored={SOURCE: kind}),

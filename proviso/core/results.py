@@ -36,6 +36,7 @@ class Blocker(str, Enum):
     IMPERVA = "imperva-incapsula"                 # 200 stub carrying only the challenge script
     AKAMAI = "akamai-access-denied"               # 200/403 "Access Denied ... Reference #"
     WRONG_ID_TYPE = "wrong-identifier-type"       # caller-side: right corpus, wrong key
+    TIMEOUT = "upstream-timeout"                  # connect/read/pool timeout; NOT a 429 or wall
 
 
 class GateType(str, Enum):
@@ -306,18 +307,13 @@ class AccessBlocker(Outcome):
 
     @property
     def is_wall(self) -> bool:
-        """True when something actively refused us; False when the URL is wrong.
+        """True when something actively refused us; False for 404s or upstream timeouts.
 
-        A 404 is not a wall. Two field workers read `AccessBlocker: http-404`
-        as suppression: one nearly wrote that a trade publication was blocking
-        its own about-page (the path was simply `/about-us`), which on this domain
-        is a spicy and completely false claim; another saw it ~1 in 7 while
-        sweeping a sequential-id range, where a missing id is ordinary and is
-        itself useful signal. Both paused to re-check a healthy tool. The
-        mechanism was always in the output -- the REGISTER was what misled, so
-        the split is at render time, not in classification.
+        A 404 is not a wall, and a slow/timed-out request is not censorship or
+        a shared 429 quota limit. Both keep exit EXIT_ACCESS_BLOCKER while
+        rendering distinct guidance from active blocks.
         """
-        return self.mechanism not in {Blocker.NOT_FOUND}
+        return self.mechanism not in {Blocker.NOT_FOUND, Blocker.TIMEOUT}
 
 
 @dataclass

@@ -24,7 +24,7 @@ import httpx._api as _httpx_api
 
 from .config import load_config
 from .env import env_get
-from .results import AccessBlocker, Blocker, RateLimited
+from .results import AccessBlocker, Blocker, Coverage, RateLimited
 
 _ORIG_HTTPX_GET = _httpx_api.get
 _ORIG_HTTPX_POST = _httpx_api.post
@@ -805,8 +805,13 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
             return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
                                        url=url, detail=msg)
     except httpx.TimeoutException as e:
-        return None, RateLimited(query=query, source=source, retry_after_s=30,
-                                 detail=f"timeout: {e}")
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "timeout"}),
+            mechanism=Blocker.TIMEOUT,
+            url=url,
+            detail=f"timeout: {e}",
+        )
     except httpx.HTTPError as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
                                    url=url, detail=str(e))
@@ -928,10 +933,11 @@ def post_json(
     except _ResponseTooLargeError as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
     except httpx.TimeoutException as e:
-        return None, RateLimited(
+        return None, AccessBlocker(
             query=query,
-            source=source,
-            retry_after_s=30,
+            coverage=Coverage(queried=[source], errored={source: "timeout"}),
+            mechanism=Blocker.TIMEOUT,
+            url=url,
             detail=f"timeout: {e}",
         )
     except httpx.HTTPError as e:

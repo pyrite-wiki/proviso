@@ -357,9 +357,10 @@ def _run_source_with_store(
             handled = on_blocked(blocked, body)
             if handled is not None:
                 return handled
+        err_kind = "timeout" if getattr(blocked, "mechanism", None) is Blocker.TIMEOUT else "blocked"
         blocked.coverage = Coverage(
             queried=queried,
-            errored={s_: "blocked" for s_ in queried},
+            errored={s_: err_kind for s_ in queried},
             elapsed_ms=int((time.time() - t0) * 1000))
         return blocked
 

@@ -714,3 +714,34 @@ def test_broken_allowlist_config_fails_closed(tmp_path, monkeypatch):
     assert browser.load_user_hosts() == {}
     assert browser.host_allowed("https://oscn.net/x")[0] is True
     assert browser.host_allowed("https://anything-else.com/x")[0] is False
+
+
+@pytest.mark.parametrize("exc_cls", [
+    __import__("httpx").ConnectTimeout,
+    __import__("httpx").ReadTimeout,
+    __import__("httpx").PoolTimeout,
+])
+def test_http_and_bulk_timeouts_return_access_blocker_timeout(tmp_path, monkeypatch, exc_cls):
+    """#33: ConnectTimeout/ReadTimeout/PoolTimeout across fetch, post_json, download_bulk_file return Blocker.TIMEOUT."""
+    import httpx
+    from proviso.core import bulk, http
+    from proviso.core.results import AccessBlocker
+
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: (_ for _ in ()).throw(exc_cls("timed out")))
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: (_ for _ in ()).throw(exc_cls("timed out")))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: (_ for _ in ()).throw(exc_cls("timed out")))
+
+    body_get, out_get = http.fetch("https://example.com/a", source="sec", query="q")
+    body_post, out_post = http.post_json("https://example.com/b", {"q": 1}, source="usaspending", query="q")
+    path_blk, out_blk = bulk.download_bulk_file("https://example.com/c.zip", tmp_path / "c.zip", source="fara", query="q")
+
+    for body, out in ((body_get, out_get), (body_post, out_post), (path_blk, out_blk)):
+        assert body is None
+        assert isinstance(out, AccessBlocker)
+        assert out.mechanism is Blocker.TIMEOUT
+        assert out.is_wall is False
+        assert out.escalate_to_browser is False
+        assert not hasattr(out, "retry_after_s")
+    assert out_get.coverage.errored == {"sec": "timeout"}
+    assert out_post.coverage.errored == {"usaspending": "timeout"}
+    assert out_blk.coverage.errored == {"fara": "timeout"}

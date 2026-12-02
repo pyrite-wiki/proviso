@@ -12,7 +12,7 @@ import sys
 from dataclasses import replace
 
 from . import __version__, version_banner
-from .core.results import AccessBlocker, AwaitingHuman, Hit, RateLimited, VerifiedAbsence
+from .core.results import AccessBlocker, AwaitingHuman, Blocker, Hit, RateLimited, VerifiedAbsence
 from .core.store import Store
 from .core.limits import Limiter
 
@@ -119,7 +119,10 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
             print(f"mechanism: {outcome.mechanism.value}")
             print(f"url:       {outcome.url}")
             print(f"detail:    {outcome.detail}")
-            if outcome.is_wall:
+            if outcome.mechanism is Blocker.TIMEOUT:
+                print("\nNOT a negative finding, and NOT a rate limit or block -- the upstream request timed out.")
+                print("Narrow heavy queries (e.g. add --year, --from/--to, --state, or --agency) or retry.")
+            elif outcome.is_wall:
                 print("\nNOT a negative finding. Access was blocked.")
                 if outcome.escalate_to_browser:
                     print("ESCALATABLE: a real browser session could plausibly pass this gate.")

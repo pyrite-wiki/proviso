@@ -296,10 +296,13 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
             coverage=Coverage(queried=[source], errored={source: "private-url"}),
             mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
     except httpx.TimeoutException as e:
-        return None, RateLimited(
+        return None, AccessBlocker(
             query=query,
-            coverage=Coverage(queried=[source], rate_limited=[source]),
-            source=source, retry_after_s=60, detail=f"timeout: {e}")
+            coverage=Coverage(queried=[source], errored={source: "timeout"}),
+            mechanism=Blocker.TIMEOUT,
+            url=url,
+            detail=f"timeout: {e}",
+        )
     except httpx.HTTPError as e:
         return None, AccessBlocker(
             query=query,

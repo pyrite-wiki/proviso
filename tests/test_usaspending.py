@@ -77,10 +77,29 @@ def test_a_server_error_is_never_an_absence(monkeypatch):
     assert not isinstance(out, VerifiedAbsence)
 
 
-def test_timeouts_are_rate_limited_not_blocked(monkeypatch):
+def test_timeouts_return_access_blocker_not_rate_limited(monkeypatch):
+    """#33: timeouts classify as AccessBlocker(Blocker.TIMEOUT), never RateLimited or VerifiedAbsence."""
+    from proviso.core.results import AccessBlocker, Blocker, VerifiedAbsence
     monkeypatch.setattr(usa, "_post", lambda p, b, timeout=45.0: (None, ("timeout", "slow")))
     s, L = _kit()
-    assert isinstance(usa.counts("x", store=s, limiter=L), RateLimited)
+    for out in (usa.counts("x", store=s, limiter=L), usa.dollar_sum("x", store=s, limiter=L)):
+        assert isinstance(out, AccessBlocker)
+        assert not isinstance(out, RateLimited)
+        assert not isinstance(out, VerifiedAbsence)
+        assert out.mechanism is Blocker.TIMEOUT
+        assert out.is_wall is False
+        assert out.escalate_to_browser is False
+    # `detail` preserves Blocker.TIMEOUT too (fresh Store so prior failures don't enter backoff)
+    s2, L2 = _kit()
+    monkeypatch.setattr(
+        "proviso.core.http.fetch",
+        lambda url, **kw: (
+            None,
+            AccessBlocker(query=kw.get("query", ""), mechanism=Blocker.TIMEOUT, url=url, detail="timeout: read"),
+        ),
+    )
+    out_det = usa.detail("12345", store=s2, limiter=L2)
+    assert isinstance(out_det, AccessBlocker) and out_det.mechanism is Blocker.TIMEOUT
 
 
 def test_award_groups_are_never_mixed_on_a_listing():
