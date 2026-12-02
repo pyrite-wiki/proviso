@@ -530,20 +530,47 @@ class Store:
         return {"record_id": record_id, "source": row[1], "query": row[2],
                 "fetched_at": row[3], "payload": json.loads(row[0])}
 
-    def find_records(self, source: str | None = None, query: str | None = None,
-                     limit: int = 50) -> list[dict]:
-        sql = "SELECT record_id, source, query, fetched_at FROM records"
+    def _records_where(self, source: str | None = None, query: str | None = None) -> tuple[str, list]:
         where, args = [], []
         if source:
             where.append("source=?"); args.append(source)
         if query:
             where.append("query LIKE ?"); args.append(f"%{query}%")
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY fetched_at DESC LIMIT ?"
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        return clause, args
+
+    def count_records(self, source: str | None = None, query: str | None = None) -> int:
+        """Count stored records matching the same filters as ``find_records``."""
+        clause, args = self._records_where(source=source, query=query)
+        row = self.conn.execute(f"SELECT COUNT(*) FROM records{clause}", args).fetchone()
+        return int(row[0]) if row else 0
+
+    def find_records(self, source: str | None = None, query: str | None = None,
+                     limit: int = 50) -> list[dict]:
+        from .records import record_summary
+
+        clause, args = self._records_where(source=source, query=query)
+        sql = (
+            "SELECT record_id, source, query, fetched_at, payload FROM records"
+            f"{clause} ORDER BY fetched_at DESC LIMIT ?"
+        )
         args.append(limit)
-        return [{"record_id": r[0], "source": r[1], "query": r[2], "fetched_at": r[3]}
-                for r in self.conn.execute(sql, args).fetchall()]
+        rows: list[dict] = []
+        for r in self.conn.execute(sql, args).fetchall():
+            try:
+                payload = json.loads(r[4]) if r[4] else {}
+            except (ValueError, TypeError):
+                payload = {}
+            summary = record_summary(payload)
+            rows.append({
+                "record_id": r[0],
+                "source": r[1],
+                "query": r[2],
+                "fetched_at": r[3],
+                "title": summary["title"],
+                "url": summary["url"],
+            })
+        return rows
 
     # ---- rate limiting -----------------------------------------------------
     def record_call(self, source: str) -> None:

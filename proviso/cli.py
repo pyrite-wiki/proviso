@@ -609,6 +609,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     rec.add_argument("--list", action="store_true", help="list stored records")
     rec.add_argument("--source", help="filter --list by source")
     rec.add_argument("--query", help="filter --list by the query that produced it")
+    rec.add_argument("--limit", type=int, default=50,
+                     help="max records shown in --list (default: 50)")
     rec.add_argument("--fields", help="comma-separated fields to return")
 
     lim = sub.add_parser(
@@ -1508,15 +1510,44 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         return 0
 
     if a.cmd == "record":
+        from .core.records import (
+            AVAILABLE_KEYS_DISPLAY_LIMIT,
+            format_field_map,
+            format_unmatched,
+            select_fields,
+        )
+
         if a.list or not a.record_id:
-            rows = store.find_records(source=a.source, query=a.query)
+            if a.limit < 1:
+                print("record: --limit must be a positive integer", file=sys.stderr)
+                return EXIT_USAGE
+            rows = store.find_records(source=a.source, query=a.query, limit=a.limit)
+            total = max(store.count_records(source=a.source, query=a.query), len(rows))
+            truncated = len(rows) < total
             if a.json:
+                if truncated:
+                    print(
+                        f"{len(rows)} of {total} record(s), newest first "
+                        "(narrow with --source/--query, or --limit N)",
+                        file=sys.stderr,
+                    )
                 print(json.dumps(rows, indent=2, default=str)); return 0
             if not rows:
                 print("No stored records. They are written as searches run."); return EXIT_NO_LOCAL_DATA
-            print(f"{len(rows)} record(s):\n")
+            if truncated:
+                print(
+                    f"{len(rows)} of {total} record(s), newest first "
+                    "(narrow with --source/--query, or --limit N):\n"
+                )
+            else:
+                print(f"{total} record(s):\n")
             for r in rows:
-                print(f"  {r['record_id']:44} {r['source']:16} {r['query'][:40]}")
+                line = f"  {r['record_id']:44} {r['source']:16} {(r['query'] or '')[:40]:24}"
+                if r.get("title"):
+                    line += f"  {r['title']}"
+                if r.get("url"):
+                    line += f"  {r['url']}"
+                print(line.rstrip())
             return 0
 
         rec = store.get_record(a.record_id)
@@ -1525,18 +1556,48 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                   file=sys.stderr)
             return EXIT_NO_LOCAL_DATA
         payload = rec["payload"]
+        field_map: dict[str, str | list[str]] = {}
+        unmatched: dict[str, list[str]] = {}
+        filtered = False
         if a.fields:
             want = [f.strip() for f in a.fields.split(",") if f.strip()]
-            payload = {k: v for k, v in payload.items() if k in want}
+            if want:
+                filtered = True
+                selected, field_map, unmatched = select_fields(payload, want)
+                if not selected:
+                    print(f"unknown field(s): {format_unmatched(unmatched)}", file=sys.stderr)
+                    avail = sorted(payload.keys()) if isinstance(payload, dict) else []
+                    shown_keys = avail[:AVAILABLE_KEYS_DISPLAY_LIMIT]
+                    suffix = (
+                        f", ... (+{len(avail) - AVAILABLE_KEYS_DISPLAY_LIMIT} more)"
+                        if len(avail) > AVAILABLE_KEYS_DISPLAY_LIMIT
+                        else ""
+                    )
+                    if shown_keys:
+                        print(f"available keys ({len(avail)}): {', '.join(shown_keys)}{suffix}",
+                              file=sys.stderr)
+                    else:
+                        print("available keys (0): (record payload has no keys)", file=sys.stderr)
+                    return EXIT_USAGE
+                if field_map:
+                    print(f"field map: {format_field_map(field_map)}", file=sys.stderr)
+                if unmatched:
+                    print(f"unknown field(s): {format_unmatched(unmatched)}", file=sys.stderr)
+                payload = selected
         if a.json:
-            print(json.dumps({**rec, "payload": payload}, indent=2, default=str))
+            out = {**rec, "payload": payload}
+            if filtered:
+                out["field_map"] = field_map
+                out["unmatched_fields"] = unmatched
+            print(json.dumps(out, indent=2, default=str))
         else:
             print(f"== Record == {rec['record_id']}")
             print(f"source: {rec['source']}   query: {rec['query']}\n")
             for k, v in sorted(payload.items()):
-                if v in (None, "", [], {}):
+                if not filtered and v in (None, "", [], {}):
                     continue
-                print(f"  {k:26} {str(v)[:150]}")
+                val_str = repr(v) if v in (None, "", [], {}) else str(v)[:150]
+                print(f"  {k:26} {val_str}")
         return 0
 
     if a.cmd == "limits":

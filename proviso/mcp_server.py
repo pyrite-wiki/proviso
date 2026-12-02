@@ -254,15 +254,32 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_record",
-            "description": "List or inspect full raw upstream records stored automatically in SQLite by searches.",
+            "description": (
+                "List or inspect full raw upstream records stored automatically in SQLite by searches. "
+                "When listing (no record_id), returns rows with title and url plus count, total, and "
+                "truncated (default limit 50). When inspecting with fields, matches keys using "
+                "normalised exact/substring matching and returns field_map and unmatched_fields."
+            ),
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "record_id": {"type": "string"},
-                    "source": {"type": "string"},
-                    "query": {"type": "string"},
-                    "fields": {"type": "string", "description": "Comma-separated payload fields to keep."},
+                    "record_id": {"type": "string", "description": "Stored record_id to inspect (omit to list records)."},
+                    "source": {"type": "string", "description": "Filter listing by source name."},
+                    "query": {"type": "string", "description": "Filter listing by query substring."},
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 50,
+                        "description": "Maximum number of records to return when listing (default: 50).",
+                    },
+                    "fields": {
+                        "type": "string",
+                        "description": (
+                            "Comma-separated payload fields to keep (supports normalised exact and "
+                            "substring matching, e.g. 'description,amount' -> 'Description', 'Award Amount')."
+                        ),
+                    },
                 },
             },
         },
@@ -659,17 +676,66 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
 
 
 def _tool_record(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
+    from .core.records import AVAILABLE_KEYS_DISPLAY_LIMIT, format_unmatched, select_fields
+
     rec_id = args.get("record_id")
     if rec_id:
         rec = store.get_record(str(rec_id))
         if not rec:
             return _text_result({"error": f"No record {rec_id!r}"}, is_error=True)
         if args.get("fields"):
-            want = {f.strip() for f in str(args["fields"]).split(",") if f.strip()}
-            rec = {**rec, "payload": {k: v for k, v in rec["payload"].items() if k in want}}
+            raw_fields = args["fields"]
+            if isinstance(raw_fields, list):
+                want = [str(f).strip() for f in raw_fields if str(f).strip()]
+            else:
+                want = [f.strip() for f in str(raw_fields).split(",") if f.strip()]
+            if want:
+                payload = rec["payload"]
+                selected, field_map, unmatched = select_fields(payload, want)
+                if not selected:
+                    avail = sorted(payload.keys()) if isinstance(payload, dict) else []
+                    return _text_result(
+                        {
+                            "error": f"No fields matched: {format_unmatched(unmatched)}",
+                            "unmatched_fields": unmatched,
+                            "available_keys": avail[:AVAILABLE_KEYS_DISPLAY_LIMIT],
+                            "available_keys_total": len(avail),
+                        },
+                        is_error=True,
+                    )
+                rec = {
+                    **rec,
+                    "payload": selected,
+                    "field_map": field_map,
+                    "unmatched_fields": unmatched,
+                }
         return _text_result(rec)
-    rows = store.find_records(source=args.get("source"), query=args.get("query"))
-    return _text_result({"records": rows, "count": len(rows)})
+
+    raw_limit = args.get("limit")
+    if raw_limit is not None:
+        if isinstance(raw_limit, bool) or (isinstance(raw_limit, float) and not raw_limit.is_integer()):
+            return _text_result({"error": "'limit' must be a positive integer"}, is_error=True)
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'limit' must be a positive integer"}, is_error=True)
+        if limit < 1:
+            return _text_result({"error": "'limit' must be a positive integer"}, is_error=True)
+    else:
+        limit = 50
+
+    source = args.get("source")
+    query = args.get("query")
+    rows = store.find_records(source=source, query=query, limit=limit)
+    total = max(store.count_records(source=source, query=query), len(rows))
+    return _text_result(
+        {
+            "records": rows,
+            "count": len(rows),
+            "total": total,
+            "truncated": len(rows) < total,
+        }
+    )
 
 
 def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
