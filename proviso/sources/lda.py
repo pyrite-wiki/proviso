@@ -35,7 +35,7 @@ from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta, replay_cached,
                             verified_absence)
-from ..core.source import RecognizedEmpty, Unanswerable, json_rows
+from ..core.source import RecognizedEmpty, Unanswerable, json_rows, require_row_fields
 from ..core.store import CachePoisoned, Store, cache_key, open_store
 
 SOURCE = "lda"
@@ -307,6 +307,19 @@ def search(client_name: str | None = None, registrant_name: str | None = None,
                             "years": ",".join(map(str, years)) or "all", "bill": bill or ""}
 
         if bill:
+            try:
+                require_row_fields(filings, ("lobbying_activities",), source=SOURCE)
+                activities = [
+                    a for f in filings
+                    for a in (f.get("lobbying_activities") or [])
+                    if isinstance(a, dict)
+                ]
+                require_row_fields(activities, ("description",), source=SOURCE)
+            except ValueError as e:
+                return AccessBlocker(
+                    query=query, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
+                    mechanism=Blocker.SERVER_ERROR, url=first_url,
+                    detail=f"payload shape changed ({e}) -- the source may have altered its format")
             scored = [(f, _activity_matches(f, pattern)) for f in filings]
             hits = [(f, m) for f, m in scored if m]
             probes = [Probe(source=SOURCE, endpoint=f"{API}/filings/", query=query,

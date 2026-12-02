@@ -33,7 +33,7 @@ from ..core.results import (
     Result,
     verified_absence,
 )
-from ..core.source import RecognizedEmpty, run_source
+from ..core.source import RecognizedEmpty, require_row_fields, run_source
 from ..core.store import Store, cache_key, open_store
 from .packages import normalize_pypi_name
 
@@ -932,12 +932,42 @@ def query_lockfile(
                         url=OSV_QUERYBATCH_URL,
                         detail="OSV querybatch entry returned next_page_token exceeding single-package page cap.",
                     )
-                vulns = r_obj.get("vulns") or []
+                vulns = r_obj.get("vulns")
+                if vulns is None:
+                    vulns = []
+                if not isinstance(vulns, list):
+                    return AccessBlocker(
+                        query=label,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "shape"}),
+                        mechanism=Blocker.SERVER_ERROR,
+                        url=OSV_QUERYBATCH_URL,
+                        detail="OSV /v1/querybatch `vulns` is not a list — NOT an absence.",
+                    )
+                try:
+                    require_row_fields(vulns, ("id",), source=SOURCE)
+                except ValueError as e:
+                    return AccessBlocker(
+                        query=label,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
+                        mechanism=Blocker.SERVER_ERROR,
+                        url=OSV_QUERYBATCH_URL,
+                        detail=f"payload shape changed ({e}) -- the source may have altered its format",
+                    )
                 pkg_meta = (q_obj["package"]["ecosystem"], q_obj["package"]["name"], q_obj["version"])
+                entry_hits = 0
                 for stub in vulns:
                     if isinstance(stub, dict) and stub.get("id"):
                         all_matches.append((pkg_meta, stub))
                         chunk_hits += 1
+                        entry_hits += 1
+                if vulns and entry_hits == 0:
+                    return AccessBlocker(
+                        query=label,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
+                        mechanism=Blocker.SERVER_ERROR,
+                        url=OSV_QUERYBATCH_URL,
+                        detail="OSV /v1/querybatch returned vulns entries with no usable `id` — NOT an absence.",
+                    )
             probes.append(Probe(
                 source=SOURCE,
                 endpoint=OSV_QUERYBATCH_URL,
@@ -1109,9 +1139,11 @@ def search(
                 entry = parsed["results"][0]
                 if not isinstance(entry, dict):
                     return raw_body, None
-                for stub in entry.get("vulns") or []:
-                    if isinstance(stub, dict) and stub.get("id"):
-                        all_stubs.append(stub)
+                entry_vulns = entry.get("vulns")
+                if entry_vulns is not None and not isinstance(entry_vulns, list):
+                    return raw_body, None
+                for stub in entry_vulns or []:
+                    all_stubs.append(stub)
                 page_token = entry.get("next_page_token")
                 if not page_token:
                     break
@@ -1136,8 +1168,16 @@ def search(
             entry = data["results"][0]
             if not isinstance(entry, dict):
                 raise ValueError("OSV /v1/querybatch `results[0]` is not an object")
-            stubs = [s for s in (entry.get("vulns") or []) if isinstance(s, dict) and s.get("id")]
+            raw_vulns = entry.get("vulns")
+            if raw_vulns is None:
+                raw_vulns = []
+            if not isinstance(raw_vulns, list):
+                raise ValueError("OSV /v1/querybatch `results[0].vulns` is not a list")
+            require_row_fields(raw_vulns, ("id",), source=SOURCE)
+            stubs = [s for s in raw_vulns if isinstance(s, dict) and s.get("id")]
             if not stubs:
+                if raw_vulns:
+                    raise ValueError("OSV /v1/querybatch returned vulns entries with no usable `id`")
                 if entry.get("truncated_pagination") or entry.get("next_page_token"):
                     raise ValueError("OSV /v1/querybatch returned pagination token with 0 stubs — NOT an absence")
                 return RecognizedEmpty("osv querybatch: results[0] has 0 vulnerabilities")

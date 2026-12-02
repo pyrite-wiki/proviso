@@ -31,7 +31,7 @@ from urllib.parse import urlencode
 
 from ..core.limits import Limiter
 from ..core.results import AccessBlocker, Blocker, Coverage, Result
-from ..core.source import RecognizedEmpty, Unanswerable, run_source
+from ..core.source import RecognizedEmpty, Unanswerable, require_row_fields, run_source
 from ..core.store import Store, open_store
 
 SOURCE = "nonprofit"
@@ -239,6 +239,7 @@ def by_ein(ein: str, *, year: int | None = None,
             ntee = (org.get("ntee_code") or "").strip()
             filings = list(d.get("filings_with_data") or []) + list(d.get("filings_without_data") or [])
             if year is not None:
+                require_row_fields(filings, ("tax_prd_yr",), source=SOURCE)
                 filings = [f for f in filings if isinstance(f, dict) and f.get("tax_prd_yr") == year]
                 if not filings:
                     return RecognizedEmpty(f"organization {fmt} exists; 0 filings for tax_prd_yr={year}")
