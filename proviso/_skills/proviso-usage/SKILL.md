@@ -112,3 +112,19 @@ $CS extract <url-or-file> --text --max-chars 12000
 - **Human gates:** When an allow-listed host triggers a human challenge, `AwaitingHuman` returns a `resume_token`. Clear gates manually in `$CS gate ui`, list via `$CS gate list`, or dismiss test/stale gates via `$CS gate cancel <token>`.
 - **HTTP 404:** Usually `AccessBlocker` (`wrong path` vs upstream outage) unless a source explicitly declares 404 as absence (`fedreg`, `samgov` detail, `nonprofit` EIN, `openfda`). Never report a generic 404 as non-existence.
 - **Out of scope:** Publication-coverage volume counts ("how many articles has Site X ever published about Y") are outside this tool's epistemic contract — never extrapolate site search totals into a census.
+
+## Log friction
+
+When something confuses you, a flag does not mean what its name suggests, an
+outcome is true but not useful, or you work around the tool, log it, even if you
+solved it. Append to the private, gitignored `FEEDBACK.local.md` in the working
+directory (or the path in `PROVISO_FEEDBACK`):
+
+```bash
+$CS feedback "what you tried; what happened; what you expected" --severity medium
+```
+
+Say what you tried, what happened, what you expected, and the severity (`low`,
+`medium`, `high`). Never put raw notes in a public place. Public reports go to
+GitHub issues, redacted, using the `friction` template; the protocol is in
+`docs/feedback.md` of the proviso repository.

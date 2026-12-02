@@ -896,6 +896,12 @@ def main(argv=None) -> int:
     sr.add_argument("--beats", dest="beats_alias", action="store_true", help=argparse.SUPPRESS)  # deprecated alias of --packs
     sr.add_argument("--brief", action="store_true",
                     help="compact summary table (name, tier, driver, auth, summary) without full boundaries")
+    fb = sub.add_parser(
+        "feedback",
+        help="append a timestamped friction note to FEEDBACK.local.md (or $PROVISO_FEEDBACK); see docs/feedback.md")
+    fb.add_argument("text", nargs="+",
+                    help="what you tried, what happened, what you expected (use '-' to read stdin)")
+    fb.add_argument("--severity", choices=["low", "medium", "high"], help="how much it cost you")
     sub.add_parser("doctor", help="read-only check of keys, binaries, web backend, storage, gates, and archive")
     ar = sub.add_parser("archive", help="inspect and verify locally archived evidence files")
     ars = ar.add_subparsers(dest="archive_cmd", required=True)
@@ -983,6 +989,25 @@ def main(argv=None) -> int:
     ))
     if a.wait_max < 0:
         p.error("--wait-max must be 0 or more seconds")
+
+    if a.cmd == "feedback":
+        # Before `Store()` below: logging friction must not open or create a store.
+        from .core import feedback as _feedback
+        text = sys.stdin.read() if a.text == ["-"] else " ".join(a.text)
+        try:
+            res = _feedback.append_entry(text, a.severity)
+        except (ValueError, OSError) as e:
+            print(f"feedback: {e}", file=sys.stderr)
+            return EXIT_USAGE
+        if res["tracked"]:
+            print(f"feedback: {res['path']} is in a git checkout and not ignored; raw notes may "
+                  "name your task and local paths. Ignore it or set PROVISO_FEEDBACK.",
+                  file=sys.stderr)
+        if a.json:
+            print(json.dumps({"path": res["path"], "created": res["created"]}, indent=2))
+        else:
+            print(f"Appended to {res['path']}")
+        return 0
 
     if a.cmd == "store" and a.store_cmd == "migrate":
         # Before `Store()` below: opening the default store would create the

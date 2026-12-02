@@ -32,6 +32,9 @@ jobs:
           pip install --quiet ruff
           ruff check --select E9,F63,F7,F82 proviso tests
       - run: |
+          # --no-build-isolation uses the environment's own build backend, and
+          # a fresh runner's Python (3.12+) ships without setuptools.
+          pip install --quiet setuptools wheel
           pip wheel --no-deps --no-build-isolation -w dist .
           pip install --force-reinstall --no-deps dist/*.whl
           python -m proviso.cli --version
