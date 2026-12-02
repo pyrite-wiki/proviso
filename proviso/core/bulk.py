@@ -36,6 +36,7 @@ from .http import (
     _SsrfBlockedError,
     _check_redirect_ssrf,
     _private_hosts_allowed,
+    _validate_public_target_for_proxy,
     DEFAULT_TRANSPORT,
     Transport,
     active_transport,
@@ -285,6 +286,8 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
         client = get_pooled_client(allow_private=priv_allowed)
         cur_url = url
         for hop in range(11):
+            if not priv_allowed and getattr(client, "_mounts", None):
+                _validate_public_target_for_proxy(cur_url)
             with client.stream("GET", cur_url, timeout=timeout,
                                headers={"User-Agent": "proviso"}) as r:
                 if r.status_code in (301, 302, 303, 307, 308):

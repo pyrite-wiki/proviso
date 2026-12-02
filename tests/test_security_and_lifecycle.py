@@ -252,6 +252,80 @@ def test_curl_fallback_hardens_protocols_size_and_arg_terminator(monkeypatch):
     assert cmd[-1] == "https://93.184.216.34/doc"
 
 
+def test_curl_fallback_peels_proxy_connect_headers_only(monkeypatch):
+    monkeypatch.setattr(http_mod.shutil, "which", lambda _: "/usr/bin/curl")
+
+    class _ProxyProc:
+        returncode = 0
+        stdout = (
+            b"HTTP/1.1 200 Connection established\r\n"
+            b"Proxy-Agent: test\r\n"
+            b"\r\n"
+            b"HTTP/2 200 \r\n"
+            b"content-type: application/json\r\n"
+            b"\r\n"
+            b'{"ok":true}'
+        )
+
+    monkeypatch.setattr(http_mod.subprocess, "run", lambda *a, **kw: _ProxyProc())
+    resp = http_mod._curl_verified_fetch(
+        "https://93.184.216.34/doc",
+        {"Accept": "application/json"},
+        timeout=10,
+        max_bytes=4096,
+    )
+    assert resp is not None
+    assert resp.status_code == 200
+    assert resp.text == '{"ok":true}'
+    assert resp.headers.get("content-type") == "application/json"
+
+    class _LiteralBodyProc:
+        returncode = 0
+        stdout = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"\r\n"
+            b"HTTP/1.1 fake\r\n\r\n"
+        )
+
+    monkeypatch.setattr(http_mod.subprocess, "run", lambda *a, **kw: _LiteralBodyProc())
+    resp2 = http_mod._curl_verified_fetch(
+        "https://93.184.216.34/doc",
+        {"Accept": "text/plain"},
+        timeout=10,
+        max_bytes=4096,
+    )
+    assert resp2 is not None
+    assert resp2.status_code == 200
+    assert resp2.text == "HTTP/1.1 fake\r\n\r\n"
+
+
+def test_pooled_client_preserves_proxy_mounts_and_ssrf_guard(monkeypatch):
+    http_mod._close_pooled_clients()
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    try:
+        client = http_mod.get_pooled_client(allow_private=False)
+        assert any("https" in str(pat.pattern) for pat in client._mounts)
+        assert isinstance(client._transport._pool._network_backend, http_mod._SsrfSafeNetworkBackend)
+
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, type=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))
+            ],
+        )
+        body, err = http_mod.fetch("https://rebind.example.com/secret", source="web", query="rebind")
+        assert body is None
+        assert isinstance(err, AccessBlocker)
+        assert err.mechanism is Blocker.FORBIDDEN
+        assert "169.254.169.254" in err.detail
+    finally:
+        http_mod._close_pooled_clients()
+
+
 def test_browser_blocks_private_targets_and_isolates_cdp_context(tmp_path, monkeypatch):
     hosts_file = tmp_path / "allowed.json"
     hosts_file.write_text(json.dumps({"127.0.0.1": "test", "93.184.216.34": "public test ip"}))
