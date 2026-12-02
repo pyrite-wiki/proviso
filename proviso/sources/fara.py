@@ -343,7 +343,9 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
             ))
         if progress_cb:
             progress_cb(f"[{SOURCE}] fetching {FARA_PRINCIPALS_URL}...")
-        body, err = fetch(FARA_PRINCIPALS_URL, source=SOURCE, query=query, timeout=45.0)
+        # The bulk file is a ZIP: fetch it as bytes. Text mode decoded the archive into a
+        # str full of NULs, which parse_fara_payload (correctly) refused on every live run.
+        body, err = fetch(FARA_PRINCIPALS_URL, source=SOURCE, query=query, timeout=45.0, binary=True)
         limiter.note_outcome(SOURCE, err)
         if err:
             return _fail(err)
