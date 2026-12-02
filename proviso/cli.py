@@ -488,12 +488,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                      help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
     _limit(inv, default=5)
 
-    bk = sub.add_parser("bulk", help="inspect or pre-warm local SQLite bulk source indexes (fara, sanctions, icij, brokers, fec)")
+    bk = sub.add_parser("bulk", help="inspect or pre-warm local SQLite bulk source indexes (fara, sanctions, icij, brokers, fec, exclusions)")
     bks = bk.add_subparsers(dest="bulk_cmd", required=True)
     bks.add_parser("status", help="read-only readiness status of local bulk SQLite indexes")
     bkw = bks.add_parser("warm", help="download and build local SQLite bulk index(es) before investigating")
     bkw.add_argument("sources", nargs="*", help="bulk source names (default: investigate suite fara sanctions icij)")
-    bkw.add_argument("--all", action="store_true", help="warm all 5 bulk sources (fara, sanctions, icij, brokers, fec)")
+    bkw.add_argument("--all", action="store_true", help="warm all 6 bulk sources (fara, sanctions, icij, brokers, fec, exclusions)")
     bkw.add_argument("--refresh", action="store_true", help="force re-download and re-index even if already warm")
     bkw.add_argument("--cycles", default="2024", help="comma-separated FEC election cycles when warming fec (default: 2024)")
 

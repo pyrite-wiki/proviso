@@ -1,7 +1,7 @@
 [project]
 name = "proviso"
 version = "0.1.0a2"
-description = "Federated primary-record search and verbatim extraction for researchers and AI agents: typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, and AwaitingHuman outcomes across 27+ public, legal, regulatory, corporate, and scholarly sources."
+description = "Federated primary-record search and verbatim extraction for researchers and AI agents: typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, and Held outcomes across 30+ public, legal, regulatory, corporate, and scholarly sources."
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

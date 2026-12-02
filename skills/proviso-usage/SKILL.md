@@ -40,13 +40,13 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 
 - **Health & config check:** `$CS doctor` (keys, extraction binaries `pdftotext`/`tesseract`, SQLite DB size, contact email config, plugin errors).
 - **SEC & polite-pool identity:** `$CS config set contact-email <email>` (persists `0600` `~/.proviso/config.json` without creating `store.db`).
-- **Local bulk indexes (`fara`, `sanctions`, `icij`, `brokers`, `fec`, `exclusions`):** `$CS bulk status` (read-only) and `$CS bulk warm` (pre-warms `fara`, `sanctions`, `icij`, `exclusions`; `investigate` skips cold bulk indexes safely as `ColdBulkSkipped` unless warmed or passed `--include-cold-bulk`).
+- **Local bulk indexes (`fara`, `sanctions`, `icij`, `brokers`, `fec`, `exclusions`):** `$CS bulk status` (read-only) and `$CS bulk warm` (pre-warms the investigate suite `fara`, `sanctions`, `icij` by default, or pass `--all` for all 6 including `brokers`, `fec`, `exclusions`; `investigate` skips cold bulk indexes safely as `ColdBulkSkipped` unless warmed or passed `--include-cold-bulk`).
 - **Maintenance:** `$CS store prune --calls-older-than 7d --vacuum` to reclaim old ledger timestamps and cache space.
 - **Inspect sources & options before querying:**
   - `$CS sources --brief` (compact table of active sources)
   - `$CS sources --packs` (source pack slugs)
   - `$CS sources <name>` (options, `counts`, `exact_match_supported`, `not_searched`, limits)
-- **Optional source packs (`us-state-local`, `federal-open-data`, `vendor-docs`):** These are opt-in to keep the default CLI/MCP tool list focused:
+- **Optional source-pack members (`us-state-local`, `federal-open-data`, `vendor-docs`):** Packs group related sources (e.g., `socrata`, `arcgis`, and `brokers` are default-enabled members of `us-state-local`), while 6 opt-in members stay disabled by default to keep the CLI/MCP tool list focused:
   ```bash
   $CS plugin list --available              # inspect optional source packs (enabled/disabled)
   $CS plugin enable us-state-local        # enable oscn, montana_cadastral, nyc_contracts, chicago_contracts
