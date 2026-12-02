@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import sqlite3
+import sys
 import threading
 import time
 from pathlib import Path
@@ -139,6 +141,17 @@ def open_index_db(cache_dir: Path, schema: str) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bulk_refusals (
+            dataset_key TEXT PRIMARY KEY,
+            refused_at REAL NOT NULL,
+            reason TEXT NOT NULL,
+            file_size INTEGER,
+            file_sha256 TEXT
+        )
+        """
+    )
     return conn
 
 
@@ -198,17 +211,149 @@ def bulk_freshness_caveat(
 SNAPSHOT_SHRINK_LIMIT = 0.20
 
 
+_WARNED_MAX_AGE_VARS: set[str] = set()
+
+
 def bulk_max_age_s(source: str, default: float) -> float:
-    """Max index age for `source`: `PROVISO_<SRC>_MAX_AGE_S` when set to a positive number."""
-    raw = (env_get(f"PROVISO_{source.upper()}_MAX_AGE_S") or "").strip()
+    """Max index age for `source`: `PROVISO_<SRC>_MAX_AGE_S` when set to a positive finite number.
+
+    An unusable value (non-numeric, zero, negative, nan, inf) falls back to the
+    default with one stderr warning per variable per process.
+    """
+    var = f"PROVISO_{source.upper()}_MAX_AGE_S"
+    raw = (env_get(var) or "").strip()
     if raw:
         try:
             val = float(raw)
         except ValueError:
-            val = 0.0
-        if val > 0:
+            val = float("nan")
+        if math.isfinite(val) and val > 0:
             return val
+        if var not in _WARNED_MAX_AGE_VARS:
+            _WARNED_MAX_AGE_VARS.add(var)
+            print(
+                f"proviso: ignoring {var}={raw!r} (expected a positive number of seconds); "
+                f"using the default {fmt_duration(default)}.",
+                file=sys.stderr,
+            )
     return float(default)
+
+
+def fmt_duration(seconds: float) -> str:
+    """Compact human duration: 90s, 45m, 1.5h, 24h, 7d."""
+    s = max(0.0, float(seconds))
+    if s >= 2 * 86400:
+        return f"{s / 86400:g}d" if s % 86400 else f"{int(s // 86400)}d"
+    if s >= 3600:
+        return f"{int(s // 3600)}h" if s % 3600 == 0 else f"{s / 3600:.1f}h"
+    if s >= 60:
+        return f"{int(s // 60)}m"
+    return f"{int(s)}s"
+
+
+#: Ceiling on how long a refused refresh suppresses re-downloads. The actual
+#: cool-off is `min(max_age, REFUSAL_COOLOFF_CAP_S)`.
+REFUSAL_COOLOFF_CAP_S = 6 * 3600
+
+
+def refusal_cooloff_s(max_age_s: float) -> float:
+    return min(float(max_age_s), REFUSAL_COOLOFF_CAP_S)
+
+
+def _payload_fingerprint(payload: Path | bytes | str | None) -> tuple[int | None, str | None]:
+    try:
+        if payload is None:
+            return None, None
+        if isinstance(payload, Path):
+            return payload.stat().st_size, file_sha256(payload)
+        data = payload.encode("utf-8", errors="replace") if isinstance(payload, str) else payload
+        return len(data), hashlib.sha256(data).hexdigest()
+    except OSError:
+        return None, None
+
+
+def record_refusal(conn: sqlite3.Connection, dataset_key: str, reason: str,
+                   payload: Path | bytes | str | None = None) -> None:
+    """Remember that a downloaded snapshot for `dataset_key` was refused (regression or parse failure).
+
+    Without this, every later call finds the index still stale and downloads,
+    parses and refuses the same file again -- an unbounded loop of large
+    downloads for ICIJ and FEC.
+    """
+    size, sha = _payload_fingerprint(payload)
+    if conn.in_transaction:
+        conn.rollback()
+    conn.execute(
+        "INSERT OR REPLACE INTO bulk_refusals (dataset_key, refused_at, reason, file_size, file_sha256) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (dataset_key, time.time(), reason[:2000], size, sha),
+    )
+    conn.commit()
+
+
+def clear_refusal(conn: sqlite3.Connection, dataset_key: str) -> None:
+    conn.execute("DELETE FROM bulk_refusals WHERE dataset_key = ?", (dataset_key,))
+    conn.commit()
+
+
+def recent_refusal(conn: sqlite3.Connection, dataset_key: str, max_age_s: float
+                   ) -> tuple[float, str, int | None, str | None] | None:
+    """`(refused_at, reason, file_size, file_sha256)` if a refusal is still inside its cool-off."""
+    try:
+        row = conn.execute(
+            "SELECT refused_at, reason, file_size, file_sha256 FROM bulk_refusals WHERE dataset_key = ?",
+            (dataset_key,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or (time.time() - float(row[0])) >= refusal_cooloff_s(max_age_s):
+        return None
+    return float(row[0]), str(row[1]), row[2], row[3]
+
+
+def refuse_snapshot(conn: sqlite3.Connection, limiter: Any, source: str, dataset_key: str,
+                    outcome: AccessBlocker, payload: Path | bytes | str | None = None, *,
+                    discard: Path | None = None) -> AccessBlocker:
+    """Record a refused download, count it as a source failure, and return `outcome`.
+
+    `payload` (the rejected file or body) is fingerprinted; `discard` is the
+    cached raw file to delete so the next attempt after the cool-off re-downloads.
+    """
+    reason = (outcome.detail or "refused").replace(" -- NOT an absence.", "")
+    record_refusal(conn, dataset_key, reason, payload)
+    if limiter is not None:
+        limiter.note_outcome(source, outcome)
+    if discard is not None:
+        discard.unlink(missing_ok=True)
+    return outcome
+
+
+def cooloff_outcome(conn: sqlite3.Connection, dataset_key: str, max_age_s: float, *,
+                    query: str, source: str, url: str, dataset: str) -> AccessBlocker | None:
+    """The outcome to return instead of re-downloading while a refusal is inside its cool-off."""
+    ref = recent_refusal(conn, dataset_key, max_age_s)
+    if ref is None:
+        return None
+    return refusal_cooloff_outcome(query, source, url, dataset, ref, max_age_s)
+
+
+def refusal_cooloff_outcome(query: str, source: str, url: str, dataset: str,
+                            refusal: tuple[float, str, int | None, str | None],
+                            max_age_s: float) -> AccessBlocker:
+    refused_at, reason, size, sha = refusal
+    retry_at = refused_at + refusal_cooloff_s(max_age_s)
+    file_txt = f" [rejected file {size} bytes, sha256={sha[:12]}]" if size is not None and sha else ""
+    return AccessBlocker(
+        query=query,
+        coverage=Coverage(queried=[source], errored={source: "refresh-refused"}),
+        mechanism=Blocker.SERVER_ERROR,
+        url=url,
+        detail=(
+            f"{dataset} refresh was refused at {fmt_indexed_at(refused_at)}: {reason}{file_txt}. "
+            f"Not re-downloading until {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(retry_at))}; "
+            "pass --refresh to retry now. NOT an absence."
+        ),
+    )
 
 
 def index_is_stale(indexed_at: float | None, max_age_s: float) -> bool:
@@ -279,7 +424,7 @@ def stale_index_outcome(query: str, source: str, dataset: str, indexed_at: float
     AccessBlocker carrying the refresh failure's mechanism.
     """
     why = getattr(refresh_err, "detail", "") or type(refresh_err).__name__
-    limit_txt = f", max age {int(max_age_s // 3600)}h" if max_age_s else ""
+    limit_txt = f", max age {fmt_duration(max_age_s)}" if max_age_s else ""
     detail = (
         f"stale index, last indexed {fmt_indexed_at(indexed_at)}{limit_txt}: {dataset} "
         f"could not be refreshed ({why}). An empty result over an old snapshot is NOT an absence."
@@ -638,6 +783,8 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
         "index_bytes": db_path.stat().st_size if db_path.is_file() else 0,
         "bulk_ready": False,
         "bulk_indexed_at": None,
+        "stale": False,
+        "max_age_s": source_max_age_s(source),
         "datasets": {},
     }
     if not db_path.is_file():
@@ -744,6 +891,7 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
                 is_comp = _FEC_FILES <= set(files)
                 ds_cycles[str(cyc)] = {
                     "ready": is_comp,
+                    "indexed_at": min(v[0] for v in files.values()) if files else None,
                     "files": sorted(files),
                     "row_counts": {k: v[1] for k, v in sorted(files.items())},
                 }
@@ -788,7 +936,40 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
         return base
     finally:
         conn.close()
+    _annotate_staleness(base)
     return base
+
+
+def source_max_age_s(source: str) -> float | None:
+    """The effective max index age of bulk `source` (its `current_max_age_s()`), or None."""
+    import importlib
+    try:
+        mod = importlib.import_module(f"..sources.{source}", __package__)
+    except ImportError:
+        return None
+    fn = getattr(mod, "current_max_age_s", None)
+    return float(fn()) if callable(fn) else None
+
+
+def _annotate_staleness(status: dict[str, Any]) -> None:
+    """Mark each ready dataset `stale` when older than the source's max age (or of unknown age).
+
+    A stale index is usable for hits but cannot certify an absence, and the
+    first query against it triggers a refresh -- for ICIJ a ~500 MB download.
+    `investigate` therefore treats a stale index like a cold one (#48).
+    """
+    max_age = status.get("max_age_s")
+    if not max_age:
+        return
+    any_stale = False
+    for ds in status.get("datasets", {}).values():
+        if not isinstance(ds, dict):
+            continue
+        ready = bool(ds.get("ready"))
+        stale = ready and index_is_stale(ds.get("indexed_at"), max_age)
+        ds["stale"] = stale
+        any_stale = any_stale or stale
+    status["stale"] = bool(status.get("bulk_ready")) and any_stale
 
 
 def inspect_all_bulk_statuses() -> dict[str, dict[str, Any]]:

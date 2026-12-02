@@ -28,12 +28,15 @@ from ..core.bulk import (
     bulk_root,
     check_bulk_cache,
     check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     download_bulk_file,
     finalize_bulk_query,
     index_is_stale,
     mark_bulk_indexed,
     open_index_db,
     raw_file_is_fresh,
+    refuse_snapshot,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -374,6 +377,12 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                                           prev_ts, err, max_age_s=max_age)
             return False, err
 
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query, source=SOURCE,
+                                     url=ICIJ_BULK_URL, dataset="ICIJ Offshore Leaks release")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
             return _fail(RateLimited(
@@ -418,19 +427,20 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] done ({cnt} nodes)")
             except SnapshotRegression as exc:
-                Path(dl_path).unlink(missing_ok=True)
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] {exc}")
-                return _fail(snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc))
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE,
+                    snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc),
+                    Path(dl_path), discard=zip_dest))
             except (ValueError, zipfile.BadZipFile) as e:
-                Path(dl_path).unlink(missing_ok=True)
-                return _fail(AccessBlocker(
+                return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                     mechanism=Blocker.SERVER_ERROR,
                     url=ICIJ_BULK_URL,
                     detail=f"{e} -- NOT an absence.",
-                ))
+                ), Path(dl_path), discard=zip_dest))
         else:
             if progress_cb:
                 progress_cb(f"[{SOURCE}] fetching {ICIJ_BULK_URL}...")
@@ -457,15 +467,18 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
             except SnapshotRegression as exc:
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] {exc}")
-                return _fail(snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc))
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE,
+                    snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc), body))
             except ValueError as e:
-                return _fail(AccessBlocker(
+                return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                     mechanism=Blocker.SERVER_ERROR,
                     url=ICIJ_BULK_URL,
                     detail=f"{e} -- NOT an absence.",
-                ))
+                ), body))
+        clear_refusal(conn, SOURCE)
     return True, None
 
 

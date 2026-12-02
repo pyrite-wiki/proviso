@@ -175,6 +175,8 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             "index_db_exists": (root / "index.db").exists(),
             "bulk_ready": b_status["bulk_ready"],
             "bulk_indexed_at": b_status["bulk_indexed_at"],
+            "stale": b_status.get("stale", False),
+            "max_age_s": b_status.get("max_age_s"),
         }
 
     binaries = {

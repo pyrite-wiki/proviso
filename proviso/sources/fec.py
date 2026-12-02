@@ -52,7 +52,8 @@ import zipfile
 from pathlib import Path
 
 from ..core.env import env_get
-from ..core.bulk import (SnapshotRegression, bulk_lock, bulk_max_age_s, bulk_root,
+from ..core.bulk import (SnapshotRegression, bulk_lock, clear_refusal, cooloff_outcome,
+                         refuse_snapshot, bulk_max_age_s, bulk_root,
                          check_bulk_cache, check_snapshot_regression, download_bulk_file,
                          index_is_stale, open_index_db, raw_file_is_fresh, snapshot_id,
                          snapshot_regression_outcome, stale_index_outcome)
@@ -400,6 +401,12 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
                 err = stale_index_outcome(label, SOURCE, f"FEC {label}", prev[0], err, max_age_s=max_age)
             return False, err
 
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, f"fec:{label}", max_age, query=label, source=SOURCE,
+                                     url=_bulk_url(base, cycle), dataset=f"FEC {label}")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
             return _fail(RateLimited(
@@ -429,22 +436,23 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
             if progress_cb:
                 progress_cb(f"[{SOURCE}] done ({base}{cycle}: {cnt} rows)")
         except SnapshotRegression as exc:
-            raw_zip.unlink(missing_ok=True)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] {exc}")
-            return _fail(snapshot_regression_outcome(label, SOURCE, _bulk_url(base, cycle), exc))
+            return _fail(refuse_snapshot(
+                conn, limiter, SOURCE, f"fec:{label}",
+                snapshot_regression_outcome(label, SOURCE, _bulk_url(base, cycle), exc),
+                Path(zpath), discard=raw_zip))
         except zipfile.BadZipFile as e:
-            raw_zip.unlink(missing_ok=True)
-            return _fail(AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, f"fec:{label}", AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=_bulk_url(base, cycle),
-                detail=f"downloaded file is not a valid zip ({e})"))
+                detail=f"downloaded file is not a valid zip ({e})"), Path(zpath), discard=raw_zip))
         except ValueError as e:
-            raw_zip.unlink(missing_ok=True)
-            return _fail(AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, f"fec:{label}", AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=_bulk_url(base, cycle),
-                detail=str(e)))
+                detail=str(e)), Path(zpath), discard=raw_zip))
+        clear_refusal(conn, f"fec:{label}")
         return True, None
 
 

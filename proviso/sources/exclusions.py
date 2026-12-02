@@ -35,6 +35,8 @@ from ..core.bulk import (
     bulk_max_age_s,
     check_bulk_cache,
     check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     download_bulk_file,
     finalize_bulk_query,
     index_is_stale,
@@ -42,6 +44,7 @@ from ..core.bulk import (
     mark_bulk_indexed,
     open_index_db,
     raw_file_is_fresh,
+    refuse_snapshot,
     resolve_bulk_dir,
     snapshot_id,
     snapshot_regression_outcome,
@@ -526,7 +529,8 @@ def ensure_indexed(
     If a refresh of a stale index fails, `err` is a non-absence naming the
     stale snapshot; the old rows stay searchable for hits.
     """
-    max_age = float(max_age_s) if max_age_s else current_max_age_s()
+    # `max_age_s=0` keeps its old meaning: always refresh.
+    max_age = float(max_age_s) if max_age_s is not None else current_max_age_s()
     with bulk_lock(cache_dir):
         row = conn.execute(
             "SELECT indexed_at, entity_count FROM exclusions_indexed_files WHERE dataset_key = ?",
@@ -542,6 +546,12 @@ def ensure_indexed(
                 err = stale_index_outcome(query or SOURCE, SOURCE, "SAM.gov Exclusions extract",
                                           prev_ts, err, max_age_s=max_age)
             return False, err
+
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query or SOURCE, source=SOURCE,
+                                     url=LISTFILES_URL, dataset="SAM.gov Exclusions extract")
+            if cooled is not None:
+                return _fail(cooled)
 
         override_url = (env_get("PROVISO_EXCLUSIONS_URL") or "").strip()
         if override_url:
@@ -591,27 +601,28 @@ def ensure_indexed(
             digest = hashlib.sha256(raw_bytes).hexdigest()
             entities, aliases = parse_exclusions_payload(raw_bytes, filename=path.name)
         except Exception as exc:
-            Path(path).unlink(missing_ok=True)
-            return _fail(AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                 query=query or fname,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR,
                 url=dl_url,
                 detail=f"SAM.gov Exclusions extract shape invalid ({exc}) -- NOT an absence.",
-            ))
+            ), Path(path), discard=dest))
 
         try:
             check_snapshot_regression("SAM.gov Exclusions extract", prev_rows, len(entities),
                                       accept_shrink=force_refresh)
         except SnapshotRegression as exc:
-            Path(path).unlink(missing_ok=True)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] {exc}")
-            return _fail(snapshot_regression_outcome(query or fname, SOURCE, dl_url, exc))
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         snapshot_regression_outcome(query or fname, SOURCE, dl_url, exc),
+                                         Path(path), discard=dest))
 
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexing {len(entities)} exclusion record(s)...")
         index_exclusions_data(conn, entities, aliases, sha256=digest, filename=path.name)
+        clear_refusal(conn, SOURCE)
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexed {len(entities)} exclusion record(s)")
         return True, None

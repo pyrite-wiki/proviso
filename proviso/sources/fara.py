@@ -39,10 +39,13 @@ from ..core.bulk import (
     bulk_root,
     check_bulk_cache,
     check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     finalize_bulk_query,
     index_is_stale,
     mark_bulk_indexed,
     open_index_db,
+    refuse_snapshot,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -294,6 +297,12 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                                           prev_ts, err, max_age_s=max_age)
             return False, err
 
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query, source=SOURCE,
+                                     url=FARA_PRINCIPALS_URL, dataset="FARA foreign-principals table")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
             return _fail(RateLimited(
@@ -324,15 +333,18 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
         except SnapshotRegression as exc:
             if progress_cb:
                 progress_cb(f"[{SOURCE}] {exc}")
-            return _fail(snapshot_regression_outcome(query, SOURCE, FARA_PRINCIPALS_URL, exc))
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         snapshot_regression_outcome(query, SOURCE, FARA_PRINCIPALS_URL, exc),
+                                         body or ""))
         except ValueError as e:
-            return _fail(AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                 mechanism=Blocker.SERVER_ERROR,
                 url=FARA_PRINCIPALS_URL,
                 detail=f"{e} -- NOT an absence.",
-            ))
+            ), body or ""))
+        clear_refusal(conn, SOURCE)
     return True, None
 
 

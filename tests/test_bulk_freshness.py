@@ -685,3 +685,214 @@ def test_fresh_index_still_certifies_a_genuine_miss(ad, tmp_path, kit, monkeypat
     assert isinstance(miss, VerifiedAbsence), miss
     assert isinstance(hit, Hit) and hit.coverage.is_clean
     assert "stale_index_caveat" not in hit.results[0].meta
+
+
+# --- 8. refusal cool-off (no download loop) -------------------------------------
+
+def _download_count(ad, tx, fetch_calls) -> int:
+    return len(tx.downloads) if tx is not None else len(fetch_calls)
+
+
+def _serve_counting(ad, monkeypatch, names):
+    """Serve `names`, returning (transport_or_None, fetch_call_list)."""
+    calls: list[str] = []
+    if ad in (_Fara, _Brokers):
+        mod = fara if ad is _Fara else brokers
+        body = _fara_csv(names) if ad is _Fara else _brokers_csv(names)
+
+        def _fetch(url, **kw):
+            calls.append(url)
+            return body, None
+
+        monkeypatch.setattr(mod, "fetch", _fetch)
+        return None, calls
+    return ad.serve(monkeypatch, names), calls
+
+
+@pytest.mark.parametrize("ad", ALL_SOURCES, ids=_ids)
+def test_refused_snapshot_is_not_redownloaded_inside_cooloff(ad, tmp_path, kit, monkeypatch):
+    """After a refusal, later calls return the stale outcome without downloading again.
+
+    Before the cool-off, every call found the index still stale, downloaded the
+    file (~500 MB for ICIJ, several files for FEC), refused it and deleted it:
+    an unbounded download loop.
+    """
+    st, lim = kit
+    d = tmp_path / ad.name
+    full = _names("LISTED", 10)
+    ad.seed(d, full, age_s=ad.max_age * 2)
+    tx, calls = _serve_counting(ad, monkeypatch, full[:4])
+
+    first = ad.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False)
+    assert isinstance(first, NON_ABSENCE) and "refused new" in first.detail
+    assert _download_count(ad, tx, calls) == 1
+
+    second = ad.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False)
+    assert isinstance(second, NON_ABSENCE)
+    assert "stale index" in second.detail
+    assert "refresh was refused" in second.detail and "refused new" in second.detail
+    assert "Not re-downloading until" in second.detail
+    assert _download_count(ad, tx, calls) == 1
+    assert ad.rows(d) == 10
+
+
+def test_refusal_feeds_the_limiter_failure_streak(tmp_path, kit, monkeypatch):
+    """A refused snapshot counts as a source failure, not a success (it used to call note_outcome(None))."""
+    st, lim = kit
+    d = tmp_path / "sanc_streak"
+    full = _names("LISTED", 10)
+    _Sanctions.seed(d, full, age_s=3 * DAY)
+    _Sanctions.serve(monkeypatch, full[:4])
+    _Sanctions.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False)
+    consecutive, _at, reason = st.failure_state("sanctions")
+    assert consecutive >= 1
+
+
+def test_explicit_refresh_bypasses_the_cooloff(tmp_path, kit, monkeypatch):
+    """`--refresh` re-downloads even inside the cool-off (and accepts the smaller list)."""
+    st, lim = kit
+    d = tmp_path / "icij_bypass"
+    full = _names("LISTED", 10)
+    _Icij.seed(d, full, age_s=_Icij.max_age * 2)
+    tx = _Icij.serve(monkeypatch, full[:4])
+    assert isinstance(_Icij.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False), NON_ABSENCE)
+    assert isinstance(_Icij.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False), NON_ABSENCE)
+    assert len(tx.downloads) == 1
+    out = _Icij.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False, refresh=True)
+    assert len(tx.downloads) == 2
+    assert isinstance(out, VerifiedAbsence)
+    assert _Icij.rows(d) == 4
+
+    # FEC has no search-level refresh flag; the warm path passes force_refresh.
+    fd = tmp_path / "fec_bypass"
+    _Fec.seed(fd, full, age_s=_Fec.max_age * 2)
+    ftx = _Fec.serve(monkeypatch, full[:4])
+    conn = fec.conn_for(fd)
+    try:
+        assert fec.ensure_indexed("cm", 2024, conn, fd, lim)[0] is False
+        assert fec.ensure_indexed("cm", 2024, conn, fd, lim)[0] is False
+        assert len(ftx.downloads) == 1
+        assert fec.ensure_indexed("cm", 2024, conn, fd, lim, force_refresh=True) == (True, None)
+        assert len(ftx.downloads) == 2
+    finally:
+        conn.close()
+
+
+def test_cooloff_expires(tmp_path, kit, monkeypatch):
+    """The cool-off is `min(max_age, 6h)`; after it, the next call tries a fresh download."""
+    st, lim = kit
+    d = tmp_path / "sanc_expire"
+    full = _names("LISTED", 10)
+    _Sanctions.seed(d, full, age_s=3 * DAY)
+    tx = _Sanctions.serve(monkeypatch, full[:4])
+    _Sanctions.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False)
+    conn = sanctions.conn_for(d)
+    _backdate(conn, "UPDATE bulk_refusals SET refused_at=? WHERE dataset_key='ofac'", 6 * 3600 + 1)
+    conn.close()
+    _Sanctions.search(d, "NEVER LISTED ANYWHERE", st, lim, use_cache=False)
+    assert len(tx.downloads) == 2
+
+
+def test_unparseable_download_is_not_refetched_inside_cooloff(tmp_path, kit, monkeypatch):
+    """A file that fails to parse is recorded too, so a cold index does not re-download it on every call."""
+    st, lim = kit
+    d = tmp_path / "sanc_parse"
+    tx = _activate(_Tx(lambda url: "<html><body>maintenance</body></html>"))
+    first = _Sanctions.search(d, "ANYONE", st, lim, use_cache=False)
+    second = _Sanctions.search(d, "ANYONE", st, lim, use_cache=False)
+    assert isinstance(first, NON_ABSENCE) and isinstance(second, NON_ABSENCE)
+    assert "refresh was refused" in second.detail and "sha256=" in second.detail
+    assert len(tx.downloads) == 1
+
+
+# --- 9. exclusions max_age_s=0 ------------------------------------------------------
+
+def test_exclusions_max_age_zero_still_means_always_refresh(tmp_path, kit, monkeypatch):
+    """`ensure_indexed(max_age_s=0)` re-downloads even a minute-old index, as it did before #48.
+
+    The first version of the fix read `0` as "use the default", silently
+    turning a forced refresh into a no-op.
+    """
+    st, lim = kit
+    d = tmp_path / "excl_zero"
+    _Exclusions.seed(d, ["OLDCO HOLDINGS"], age_s=60)
+    tx = _Exclusions.serve(monkeypatch, ["OLDCO HOLDINGS", "NEWLY LISTED VENTURE"])
+    conn = exclusions.conn_for(d)
+    try:
+        assert exclusions.ensure_indexed(conn, d, lim) == (True, None)
+        assert tx.downloads == []
+        assert exclusions.ensure_indexed(conn, d, lim, max_age_s=0) == (True, None)
+        assert len(tx.downloads) == 1
+    finally:
+        conn.close()
+
+
+# --- 10. stale status for investigate / bulk status -------------------------------------
+
+def test_stale_index_is_skipped_by_investigate_and_reported_by_bulk_status(tmp_path, kit, monkeypatch, capsys):
+    """`investigate` skips a stale index like a cold one instead of refreshing it mid-sweep.
+
+    `inspect_bulk_status` reported a months-old index as ready, so the sweep
+    queried it and triggered an inline ~500 MB ICIJ download.
+    """
+    from proviso.cli import main
+    from proviso.core import investigate
+
+    st, lim = kit
+    bulk_dir = tmp_path / "bulk"
+    monkeypatch.setenv("PROVISO_BULK_DIR", str(bulk_dir))
+    _Icij.seed(bulk_dir / "icij", ["OLDCO HOLDINGS"], age_s=_Icij.max_age * 2)
+    _Fara.seed(bulk_dir / "fara", ["OLDCO HOLDINGS"], age_s=60)
+
+    status = core_bulk.inspect_bulk_status("icij")
+    assert status["bulk_ready"] is True and status["stale"] is True
+    assert status["max_age_s"] == _Icij.max_age
+    assert status["datasets"]["icij"]["stale"] is True
+    fresh = core_bulk.inspect_bulk_status("fara")
+    assert fresh["bulk_ready"] is True and fresh["stale"] is False
+
+    with use_transport(_NoNetworkTx()):
+        monkeypatch.setattr(fara, "fetch", _no_fetch)
+        report = investigate.run_investigation("OLDCO HOLDINGS", sources=["icij", "fara"],
+                                               store=st, limiter=lim, use_cache=False)
+    assert "icij" in report["skipped_cold_bulk"] and "fara" not in report["skipped_cold_bulk"]
+    skip = report["summary"]["incomplete_sources"]["icij"]
+    assert skip["type"] == "ColdBulkSkipped"
+    assert "stale" in skip["detail"] and "proviso bulk warm" in skip["detail"]
+    assert "icij" not in report["outcomes"]
+
+    assert main(["bulk", "status"]) == 0
+    out = capsys.readouterr().out
+    icij_line = next(ln for ln in out.splitlines() if ln.strip().startswith("icij"))
+    assert "STALE" in icij_line and "bulk warm" in icij_line
+    fara_line = next(ln for ln in out.splitlines() if ln.strip().startswith("fara"))
+    assert "WARM" in fara_line
+
+    assert main(["--json", "bulk", "status"]) == 0
+    js = json.loads(capsys.readouterr().out)
+    assert js["icij"]["stale"] is True and js["fara"]["stale"] is False
+
+
+# --- 11. env parsing / formatting -------------------------------------------------------
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "nan", "inf"])
+def test_bad_max_age_env_value_warns_once_and_falls_back(bad, monkeypatch, capsys):
+    """A typo in `PROVISO_<SRC>_MAX_AGE_S` must not silently change the freshness rule."""
+    monkeypatch.setattr(core_bulk, "_WARNED_MAX_AGE_VARS", set())
+    monkeypatch.setenv("PROVISO_FEC_MAX_AGE_S", bad)
+    assert fec.current_max_age_s() == fec.MAX_AGE_S
+    assert fec.current_max_age_s() == fec.MAX_AGE_S
+    err = capsys.readouterr().err
+    assert err.count("PROVISO_FEC_MAX_AGE_S") == 1 and "ignoring" in err
+
+
+def test_stale_outcome_formats_sub_hour_max_age(tmp_path, kit, monkeypatch):
+    """A 60s override reads "max age 1m", not "max age 0h"."""
+    st, lim = kit
+    d = tmp_path / "fara_fmt"
+    _Fara.seed(d, ["OLDCO HOLDINGS"], age_s=120)
+    monkeypatch.setenv("PROVISO_FARA_MAX_AGE_S", "60")
+    _Fara.serve(monkeypatch, _blocked())
+    out = _Fara.search(d, "NEWLY LISTED VENTURE", st, lim, use_cache=False)
+    assert "max age 1m" in out.detail
+    assert core_bulk.fmt_duration(24 * 3600) == "24h" and core_bulk.fmt_duration(90 * DAY) == "90d"

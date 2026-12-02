@@ -195,6 +195,7 @@ class SourceSpec:
             from .bulk import inspect_bulk_status
             st = inspect_bulk_status(self.name)
             out["bulk_ready"] = st["bulk_ready"]
+            out["bulk_stale"] = bool(st.get("stale"))
             if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
                 out["bulk_indexed_at"] = st["bulk_indexed_at"]
         return out
@@ -227,6 +228,7 @@ class SourceSpec:
             from .bulk import inspect_bulk_status
             st = inspect_bulk_status(self.name)
             out["bulk_ready"] = st["bulk_ready"]
+            out["bulk_stale"] = bool(st.get("stale"))
             if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
                 out["bulk_indexed_at"] = st["bulk_indexed_at"]
         return out

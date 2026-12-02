@@ -41,7 +41,8 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from ..core.env import env_get
-from ..core.bulk import (SnapshotRegression, bulk_lock, bulk_max_age_s, bulk_root,
+from ..core.bulk import (SnapshotRegression, bulk_lock, clear_refusal, cooloff_outcome,
+                         refuse_snapshot, bulk_max_age_s, bulk_root,
                          check_snapshot_regression, download_bulk_file, file_sha256,
                          index_is_stale, open_index_db, raw_file_is_fresh,
                          snapshot_id, snapshot_regression_outcome, stale_index_outcome)
@@ -804,13 +805,19 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                                           prev_ts, err, max_age_s=max_age)
             return False, prev_ts, err
 
+        url = URLS[list_name]
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, list_name, max_age, query=list_name, source=SOURCE,
+                                     url=url, dataset=f"{list_name.upper()} sanctions list")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
             return _fail(RateLimited(
                 query=list_name, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why))
 
-        url = URLS[list_name]
         ext = "xml" if list_name == "un" else "csv"
         dest = cache_dir / "raw" / f"{list_name}.{ext}"
         # Re-indexing an existing snapshot must fetch a new file: the raw file on
@@ -847,24 +854,26 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                 else:
                     entities, aliases = parse_eu_csv(raw_text)
         except Exception as e:
-            dest.unlink(missing_ok=True)
-            return _fail(AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name, AccessBlocker(
                 query=list_name, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
-                detail=f"payload shape changed on {list_name} sanctions feed ({e}) -- NOT an absence."))
+                detail=f"payload shape changed on {list_name} sanctions feed ({e}) -- NOT an absence."),
+                Path(path), discard=dest))
 
         try:
             check_snapshot_regression(f"{list_name.upper()} sanctions list", prev_rows,
                                       len(entities), accept_shrink=force_refresh)
         except SnapshotRegression as exc:
-            dest.unlink(missing_ok=True)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] {exc}")
-            return _fail(snapshot_regression_outcome(list_name, SOURCE, url, exc))
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name,
+                                         snapshot_regression_outcome(list_name, SOURCE, url, exc),
+                                         Path(path), discard=dest))
 
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexing {len(entities)} {list_name} entities...")
         index_sanctions_data(conn, list_name, entities, aliases, sha256=digest, source_date=src_date)
+        clear_refusal(conn, list_name)
         if progress_cb:
             progress_cb(f"[{SOURCE}] done ({list_name}: {len(entities)} entities)")
         now = time.time()
