@@ -458,3 +458,169 @@ def test_osv_review_regressions_mcp_epss_purl_lockfile_continuations_and_shape(t
         post_mode["null_lockfile_elem"] = True
         blk = osv.query_lockfile(hashed_req, store=st, limiter=lim, use_cache=False)
         assert isinstance(blk, AccessBlocker)
+
+
+def test_osv_missing_ecosystem_fails_closed_without_network(tmp_path):
+    """Previously canonical_ecosystem('') defaulted to PyPI, so `proviso osv lodash@4.17.20`
+    queried PyPI instead of npm, received `results: [{}]`, and certified an npm package clean
+    via VerifiedAbsence without ever checking npm.
+    """
+    canon, err = osv.canonical_ecosystem("")
+    assert canon is None and err is not None
+    assert "not an absence" in err.lower()
+
+    tr = _OsvTransport()
+    with Store(tmp_path / "no_eco.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        out = osv.search("lodash@4.17.20", store=st, limiter=lim, use_cache=False)
+
+    assert isinstance(out, AccessBlocker)
+    assert out.mechanism is Blocker.WRONG_ID_TYPE
+    assert out.coverage.queried == ["osv"]
+    assert out.coverage.errored == {"osv": "bad-input"}
+    assert tr.gets == [] and tr.posts == []
+    assert "--ecosystem" in out.detail
+    assert "not an absence" in out.detail.lower()
+    assert "proviso osv lodash@4.17.20 --ecosystem npm" in out.detail
+    assert "pkg:npm/lodash@4.17.20" in out.detail
+    for eco in ("PyPI", "npm", "crates.io", "Debian", "Alpine"):
+        assert eco in out.detail
+
+
+def test_osv_unknown_ecosystem_rejected_with_did_you_mean(tmp_path, monkeypatch, capsys):
+    """Previously canonical_ecosystem() accepted any regex token like `--ecosystem banana` or
+    `--ecosystem pipy`, sent it upstream to OSV, received `results: [{}]`, and falsely returned
+    VerifiedAbsence for a nonexistent ecosystem name.
+    """
+    tr = _OsvTransport()
+    with Store(tmp_path / "bad_eco.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        blk_banana = osv.search("lodash@4.17.20", ecosystem="banana", store=st, limiter=lim, use_cache=False)
+        blk_pipy = osv.search("requests@2.31.0", ecosystem="pipy", store=st, limiter=lim, use_cache=False)
+        blk_empty_rel = osv.search("openssl@1.1.1", ecosystem="Debian:", store=st, limiter=lim, use_cache=False)
+
+    for blk in (blk_banana, blk_pipy, blk_empty_rel):
+        assert isinstance(blk, AccessBlocker)
+        assert blk.mechanism is Blocker.WRONG_ID_TYPE
+        assert blk.coverage.queried == ["osv"]
+        assert blk.coverage.errored == {"osv": "bad-input"}
+        assert "not an absence" in blk.detail.lower()
+    assert "PyPI" in blk_pipy.detail and "Did you mean" in blk_pipy.detail
+    assert "Did you mean" not in blk_banana.detail
+    assert tr.gets == [] and tr.posts == []
+
+    # Also verify CLI flag path returns EXIT_ACCESS_BLOCKER with zero network calls
+    monkeypatch.setenv("PROVISO_DB", str(tmp_path / "cli_bad_eco.db"))
+    with use_transport(tr):
+        rc_banana = main(["--json", "osv", "lodash@4.17.20", "--ecosystem", "banana"])
+        out_banana = json.loads(capsys.readouterr().out)
+        rc_pipy = main(["--json", "osv", "requests@2.31.0", "--ecosystem", "pipy"])
+        out_pipy = json.loads(capsys.readouterr().out)
+    assert rc_banana == EXIT_ACCESS_BLOCKER
+    assert out_banana["outcome"] == "AccessBlocker"
+    assert rc_pipy == EXIT_ACCESS_BLOCKER
+    assert "PyPI" in out_pipy["detail"]
+    assert tr.gets == [] and tr.posts == []
+
+
+def test_osv_inferred_npm_and_versioned_distro_ecosystems(tmp_path):
+    """Previously inferred ecosystems were indistinguishable from the silent PyPI fallback,
+    and versioned distro names were only accepted via an unvalidated regex that failed to
+    canonicalize casing (e.g. `alpine:v3.18` queried the wrong case-sensitive OSV ecosystem
+    and returned a false clean absence).
+    """
+    tr = _OsvTransport(post_handler=lambda u, p, **kw: (json.dumps({"results": [{}]}), None))
+    with Store(tmp_path / "infer.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+
+        cases = [
+            ("pkg:npm/lodash@4.17.20", None, "npm", "lodash", "4.17.20", "purl"),
+            ("npm:lodash@4.17.20", None, "npm", "lodash", "4.17.20", "prefix"),
+            ("@babel/core@7.0.0", None, "npm", "@babel/core", "7.0.0", "scoped-npm-name"),
+            ("openssl@1.1.1", "Debian:11", "Debian:11", "openssl", "1.1.1", "flag"),
+            ("musl@1.2.3", "alpine:v3.18", "Alpine:v3.18", "musl", "1.2.3", "flag"),
+            ("openssl@3.0.2", "ubuntu:22.04:LTS", "Ubuntu:22.04:LTS", "openssl", "3.0.2", "flag"),
+        ]
+        for query, eco, exp_eco, exp_name, exp_ver, exp_src in cases:
+            miss = osv.search(query, ecosystem=eco, store=st, limiter=lim, use_cache=False)
+            assert isinstance(miss, VerifiedAbsence)
+            assert tr.posts[-1][1]["queries"][0] == {
+                "package": {"name": exp_name, "ecosystem": exp_eco},
+                "version": exp_ver,
+            }
+            assert miss.probes[0].params["ecosystem_source"] == exp_src
+            asked = miss.to_dict()["asked"][0]
+            assert asked["params"]["ecosystem_source"] == exp_src
+
+
+def test_osv_coordinate_absence_caveat_and_non_coord_paths_unchanged(tmp_path):
+    """Previously a clean coordinate VerifiedAbsence did not warn that OSV cannot distinguish
+    a nonexistent or misspelled package from one with zero advisories, nor record where the
+    ecosystem came from; advisory-ID lookups and lockfile scans are distinct paths and must
+    retain their existing behaviour without coordinate-only caveats.
+    """
+    req = tmp_path / "requirements.txt"
+    req.write_text("httpx==0.28.1\n", encoding="utf-8")
+
+    def _get(url: str, *, query: str):
+        if "GHSA-jfh8-c2jp-5v3q" in url:
+            return json.dumps({
+                "id": "GHSA-jfh8-c2jp-5v3q",
+                "summary": "Remote code injection in Log4j",
+                "aliases": ["CVE-2021-44228"],
+            }), None
+        if "api.first.org" in url:
+            return json.dumps({"status": "OK", "total": 0, "data": []}), None
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=["osv"], errored={"osv": "404"}),
+            mechanism=Blocker.NOT_FOUND,
+            url=url,
+            detail="HTTP 404 Vulnerability not found",
+        )
+
+    tr = _OsvTransport(
+        get_handler=_get,
+        post_handler=lambda u, p, **kw: (json.dumps({"results": [{} for _ in p["queries"]]}), None),
+    )
+    with Store(tmp_path / "caveats.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+
+        # Coordinate absence carries the nonexistent/misspelled caveat and ecosystem_source
+        coord_miss = osv.search("nonexistent-pkg-xyz@1.0.0", ecosystem="npm", store=st, limiter=lim, use_cache=False)
+        assert isinstance(coord_miss, VerifiedAbsence)
+        assert any(
+            "OSV cannot distinguish a nonexistent or misspelled package from one with no known advisories" in c
+            and "proviso packages <name> --registry <eco>" in c
+            for c in coord_miss.caveats
+        )
+        assert coord_miss.probes[0].params["ecosystem_source"] == "flag"
+        assert coord_miss.to_dict()["asked"][0]["params"]["ecosystem_source"] == "flag"
+
+        # Advisory-ID lookup (GHSA hit and CVE 404 absence) works without an ecosystem and omits coordinate caveat
+        ghsa_hit = osv.search("GHSA-jfh8-c2jp-5v3q", store=st, limiter=lim, use_cache=False)
+        assert isinstance(ghsa_hit, Hit)
+        assert ghsa_hit.results[0].meta["id"] == "GHSA-jfh8-c2jp-5v3q"
+
+        cve_miss = osv.search("CVE-2099-9999999", store=st, limiter=lim, use_cache=False)
+        assert isinstance(cve_miss, VerifiedAbsence)
+        assert not any("nonexistent or misspelled package" in c for c in cve_miss.caveats)
+        assert "ecosystem_source" not in cve_miss.probes[0].params
+
+        # Lockfile scan works without an ecosystem flag and omits coordinate-only caveat
+        lock_miss = osv.search("", lockfile=str(req), epss=False, store=st, limiter=lim, use_cache=False)
+        assert isinstance(lock_miss, VerifiedAbsence)
+        assert not any("nonexistent or misspelled package" in c for c in lock_miss.caveats)
+        assert "ecosystem_source" not in lock_miss.probes[0].params
+
+
+def test_release_suffix_only_on_distro_ecosystems():
+    """`PyPI:foo` is not an OSV ecosystem; sending it upstream would return a meaningless clean absence."""
+    from proviso.sources import osv as _osv
+    eco, err = _osv.canonical_ecosystem("PyPI:foo")
+    assert eco is None and "NOT an absence" in err
+    assert _osv.canonical_ecosystem("debian:12") == ("Debian:12", None)

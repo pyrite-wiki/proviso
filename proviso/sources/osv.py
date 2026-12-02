@@ -11,6 +11,7 @@ Endpoints:
 """
 from __future__ import annotations
 
+import difflib
 import json
 import math
 from pathlib import Path
@@ -72,6 +73,49 @@ _VULN_ID_RE = re.compile(
 )
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,7}$", re.I)
 
+KNOWN_OSV_ECOSYSTEMS: frozenset[str] = frozenset({
+    "PyPI",
+    "npm",
+    "crates.io",
+    "Go",
+    "Maven",
+    "NuGet",
+    "Packagist",
+    "RubyGems",
+    "Hex",
+    "Pub",
+    "Hackage",
+    "CRAN",
+    "Bioconductor",
+    "SwiftURL",
+    "GitHub Actions",
+    "Debian",
+    "Ubuntu",
+    "Alpine",
+    "Rocky Linux",
+    "AlmaLinux",
+    "Linux",
+    "Android",
+    "OSS-Fuzz",
+    "Chainguard",
+    "Wolfi",
+    "openSUSE",
+    "SUSE",
+    "Red Hat",
+    "Photon OS",
+    "Mageia",
+    "MinimOS",
+    "Bitnami",
+    "ConanCenter",
+})
+
+_KNOWN_ECOSYSTEMS_LOWER: dict[str, str] = {eco.lower(): eco for eco in KNOWN_OSV_ECOSYSTEMS}
+# Only OS/distro ecosystems take an OSV `<Ecosystem>:<release>` suffix; `PyPI:foo` is not an ecosystem.
+_VERSIONED_ECOSYSTEMS: frozenset[str] = frozenset({
+    "Debian", "Ubuntu", "Alpine", "Rocky Linux", "AlmaLinux", "Android", "Chainguard", "Wolfi",
+    "openSUSE", "SUSE", "Red Hat", "Photon OS", "Mageia", "MinimOS", "Bitnami",
+})
+
 _ECOSYSTEM_ALIASES: dict[str, str] = {
     "pypi": "PyPI",
     "pypi.org": "PyPI",
@@ -97,6 +141,15 @@ _ECOSYSTEM_ALIASES: dict[str, str] = {
     "hex": "Hex",
 }
 
+_ECOSYSTEM_LOOKUP: dict[str, str] = {**_KNOWN_ECOSYSTEMS_LOWER, **_ECOSYSTEM_ALIASES}
+_DISTRO_RELEASE_RE = re.compile(r"^[A-Za-z0-9._:+~/-]+(?:\s+[A-Za-z0-9._:+~/-]+)*$")
+
+_COORD_NONEXISTENT_CAVEAT = (
+    "OSV cannot distinguish a nonexistent or misspelled package from one with no "
+    "known advisories; confirm the package exists (e.g. `proviso packages <name> --registry <eco>` "
+    "for PyPI/npm/crates.io)."
+)
+
 _404_VULN_NOT_FOUND = {
     Blocker.NOT_FOUND: (
         "HTTP 404 from OSV /v1/vulns/<id> indicates no imported OSV record with that ID "
@@ -117,17 +170,62 @@ def normalize_vuln_id(raw: str) -> str:
     return up
 
 
+def _supported_ecosystems_str() -> str:
+    return ", ".join(sorted(KNOWN_OSV_ECOSYSTEMS, key=str.casefold))
+
+
+def _missing_ecosystem_detail() -> str:
+    return (
+        "An OSV ecosystem is required for package-coordinate lookups (no default ecosystem is assumed) — "
+        "this is NOT an absence. Pass `--ecosystem <eco>`, use a purl, or use a known `eco:` prefix. "
+        "Example: `proviso osv lodash@4.17.20 --ecosystem npm` or `pkg:npm/lodash@4.17.20`. "
+        f"Supported ecosystems: {_supported_ecosystems_str()} "
+        "(and versioned distro forms like `Debian:11`, `Alpine:v3.18`, `Ubuntu:22.04:LTS`)."
+    )
+
+
+def _unknown_ecosystem_detail(raw: str) -> str:
+    clean = raw.strip()
+    probe = clean.split(":", 1)[0].strip().lower() if ":" in clean else clean.lower()
+    raw_matches = difflib.get_close_matches(probe, sorted(_ECOSYSTEM_LOOKUP.keys()), n=6, cutoff=0.6)
+    suggestions: list[str] = []
+    for m in raw_matches:
+        canon = _ECOSYSTEM_LOOKUP[m]
+        if canon not in suggestions:
+            suggestions.append(canon)
+        if len(suggestions) >= 3:
+            break
+    hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""
+    return (
+        f"Unsupported OSV ecosystem {raw!r} — this is NOT an absence.{hint} "
+        f"Supported ecosystems: {_supported_ecosystems_str()} "
+        "(and versioned distro forms like `Debian:11`, `Alpine:v3.18`, `Ubuntu:22.04:LTS`)."
+    )
+
+
 def canonical_ecosystem(raw: str | None) -> tuple[str | None, str | None]:
     clean = (raw or "").strip()
     if not clean:
-        return "PyPI", None
-    mapped = _ECOSYSTEM_ALIASES.get(clean.lower())
+        return None, _missing_ecosystem_detail()
+    low = clean.lower()
+    mapped = _ECOSYSTEM_ALIASES.get(low)
     if mapped:
         return mapped, None
-    # Allow explicit upstream OSV ecosystems such as Debian, Ubuntu, Alpine, Linux, OSS-Fuzz
-    if re.fullmatch(r"[A-Za-z0-9._:-]{2,32}", clean):
-        return clean, None
-    return None, f"Unsupported OSV ecosystem {raw!r}."
+    known = _KNOWN_ECOSYSTEMS_LOWER.get(low)
+    if known:
+        return known, None
+    if ":" in clean:
+        base_raw, release_raw = clean.split(":", 1)
+        base_canon = _KNOWN_ECOSYSTEMS_LOWER.get(base_raw.strip().lower())
+        if base_canon is not None and base_canon in _VERSIONED_ECOSYSTEMS:
+            rel = release_raw.strip()
+            if rel and len(rel) <= 64 and _DISTRO_RELEASE_RE.fullmatch(rel):
+                return f"{base_canon}:{rel}", None
+            return None, (
+                f"Invalid versioned OSV ecosystem {raw!r} — this is NOT an absence. "
+                f"Use `{base_canon}` or `{base_canon}:<release>` (e.g. `Debian:11`, `Alpine:v3.18`, `Ubuntu:22.04:LTS`)."
+            )
+    return None, _unknown_ecosystem_detail(clean)
 
 
 def normalize_package_name(ecosystem: str, name: str) -> str:
@@ -143,17 +241,18 @@ def _resolve_coord(
     query: str,
     ecosystem: str | None,
     version: str | None,
-) -> tuple[str | None, str | None, str | None, str | None]:
-    """Resolve `(ecosystem, name, version, error)` from CLI/MCP inputs, prefix, or purl."""
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    """Resolve `(ecosystem, name, version, ecosystem_source, error)` from CLI/MCP inputs, prefix, or purl."""
     raw = (query or "").strip()
     eff_eco = (ecosystem or "").strip() or None
+    eco_source: str | None = "flag" if eff_eco is not None else None
     eff_ver = (version or "").strip() or None
     pkg_name = raw
 
     if raw.lower().startswith("pkg:"):
         body = raw[4:].lstrip("/")
         if "/" not in body:
-            return None, None, None, f"Malformed purl {query!r}; expected pkg:<ecosystem>/<name>@<version>."
+            return None, None, None, None, f"Malformed purl {query!r}; expected pkg:<ecosystem>/<name>@<version>."
         eco_part, rest = body.split("/", 1)
         decoded = unquote(rest.split("#", 1)[0].split("?", 1)[0].strip())
         if decoded.startswith("@") and "/" in decoded:
@@ -173,13 +272,21 @@ def _resolve_coord(
         else:
             pkg_name = decoded.strip()
         if eff_eco is None:
-            eff_eco = eco_part.strip()
+            eff_eco = eco_part.strip() or None
+            if eff_eco is not None:
+                eco_source = "purl"
     else:
         if ":" in pkg_name and not pkg_name.startswith("@"):
             pfx, rest = pkg_name.split(":", 1)
-            if pfx.strip().lower() in _ECOSYSTEM_ALIASES:
+            pfx_low = pfx.strip().lower()
+            is_known_prefix = pfx_low in _ECOSYSTEM_ALIASES or (
+                pfx_low in _KNOWN_ECOSYSTEMS_LOWER
+                and (eff_eco is None or _KNOWN_ECOSYSTEMS_LOWER[pfx_low] == _ECOSYSTEM_LOOKUP.get(eff_eco.lower()))
+            )
+            if is_known_prefix:
                 if eff_eco is None:
                     eff_eco = pfx.strip()
+                    eco_source = "prefix"
                 pkg_name = rest.strip()
         # Separate trailing @version carefully so scoped npm `@scope/pkg` without @ver works
         if "@" in pkg_name:
@@ -197,18 +304,21 @@ def _resolve_coord(
                     eff_ver = v_only.strip() or None
 
     if not pkg_name:
-        return None, None, None, "Package name, advisory ID, or --lockfile is required."
-    if eff_eco is None and pkg_name.startswith("@"):
-        eff_eco = "npm"
+        return None, None, None, None, "Package name, advisory ID, or --lockfile is required."
+    if eff_eco is None and pkg_name.startswith("@") and "/" in pkg_name:
+        scope_part, _, scoped_pkg = pkg_name[1:].partition("/")
+        if scope_part and scoped_pkg:
+            eff_eco = "npm"
+            eco_source = "scoped-npm-name"
 
     canon_eco, eco_err = canonical_ecosystem(eff_eco)
     if eco_err or canon_eco is None:
-        return None, None, None, eco_err or "Unsupported ecosystem."
+        return None, None, None, None, eco_err or "Unsupported ecosystem."
 
     norm_name = normalize_package_name(canon_eco, pkg_name)
     if not norm_name:
-        return None, None, None, f"Invalid package name {pkg_name!r}."
-    return canon_eco, norm_name, eff_ver, None
+        return None, None, None, None, f"Invalid package name {pkg_name!r}."
+    return canon_eco, norm_name, eff_ver, eco_source, None
 
 
 def _strip_toml_comment(raw_line: str) -> str:
@@ -940,8 +1050,8 @@ def search(
     if not ecosystem and not version and is_vuln_id(query):
         return by_id(query, epss=epss, store=store, limiter=limiter, use_cache=use_cache)
 
-    canon_eco, norm_name, eff_ver, err_msg = _resolve_coord(query, ecosystem, version)
-    if err_msg or canon_eco is None or norm_name is None:
+    canon_eco, norm_name, eff_ver, eco_source, err_msg = _resolve_coord(query, ecosystem, version)
+    if err_msg or canon_eco is None or norm_name is None or eco_source is None:
         return AccessBlocker(
             query=query,
             coverage=Coverage(queried=[SOURCE], errored={SOURCE: "bad-input"}),
@@ -958,7 +1068,7 @@ def search(
 
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
-        search_caveats = list(STANDING_CAVEATS)
+        search_caveats = list(STANDING_CAVEATS) + [_COORD_NONEXISTENT_CAVEAT]
 
         def _coord_post_transport(req_url: str, *, source: str, query: str = "", headers: dict | None = None):
             all_stubs: list[dict[str, Any]] = []
@@ -1096,6 +1206,7 @@ def search(
             cache_params={
                 "mode": "coord",
                 "ecosystem": canon_eco,
+                "ecosystem_source": eco_source,
                 "name": norm_name,
                 "version": eff_ver or "",
                 "epss": epss,
