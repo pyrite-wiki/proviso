@@ -292,13 +292,46 @@ def _entry_points_for(spec: SourceSpec, tmp_dir: Path) -> list[tuple[str, str, C
     """Return `(label, policy_name, fn(store, limiter))` callables for `spec`."""
     name = spec.name
     pol = spec.policy_name
+    probes = getattr(spec, "conformance_probes", ()) or ()
 
-    if name == "docs":
-        from ..sources import docs
-        return [("docs.search", pol,
-                 lambda s, L: docs.search("probe", store=s, limiter=L, use_cache=False))]
+    if probes:
+        from .investigate import invoke_source_spec
 
-    # Declarative manifest or custom callable plugin
+        entries: list[tuple[str, str, Callable]] = []
+        for probe in probes:
+            opts = {
+                k: (v.replace("{tmp_dir}", str(tmp_dir)) if isinstance(v, str) else v)
+                for k, v in (probe.options or {}).items()
+            }
+
+            def _run_probe(s, L, _probe=probe, _opts=opts):
+                if spec.run is None:
+                    raise RuntimeError(f"SourceSpec {name!r} declares conformance_probes without run")
+                if _probe.env:
+                    with env_overrides(_probe.env):
+                        return invoke_source_spec(
+                            spec,
+                            _probe.query,
+                            limit=25,
+                            store=s,
+                            limiter=L,
+                            use_cache=False,
+                            extra=_opts,
+                        )
+                return invoke_source_spec(
+                    spec,
+                    _probe.query,
+                    limit=25,
+                    store=s,
+                    limiter=L,
+                    use_cache=False,
+                    extra=_opts,
+                )
+
+            entries.append((probe.label, pol, _run_probe))
+        return entries
+
+    # External plugins (`entrypoint` or declarative manifest) without custom probes
     if spec.run is not None:
         return [(
             f"{name}.run",
@@ -306,141 +339,6 @@ def _entry_points_for(spec: SourceSpec, tmp_dir: Path) -> list[tuple[str, str, C
             lambda s, L: spec.run("probe", store=s, limiter=L, use_cache=False),
         )]
 
-    if name == "news":
-        from ..engines import news_rss
-        return [("news_rss.search", pol,
-                 lambda s, L: news_rss.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "web":
-        from ..engines import web
-
-        def _web_brave_probe(s, L):
-            with env_overrides({"BRAVE_API_KEY": "conformance-test-key"}):
-                return web.search("probe", provider="brave", store=s, limiter=L, use_cache=False)
-
-        return [("web.search", pol, _web_brave_probe)]
-    if name == "oscn":
-        from ..sources import oscn
-        return [("oscn.search", pol,
-                 lambda s, L: oscn.search("caddo", lname="Probe", store=s, limiter=L, use_cache=False))]
-    if name == "courtlistener":
-        from ..sources import courtlistener
-        return [
-            ("courtlistener.search", pol,
-             lambda s, L: courtlistener.search("probe", store=s, limiter=L, use_cache=False)),
-            ("courtlistener.docket", pol,
-             lambda s, L: courtlistener.docket("dcd:1:26-cv-01352", store=s, limiter=L, use_cache=False)),
-        ]
-    if name == "propublica":
-        from ..sources import propublica_disclosures
-        return [("propublica_disclosures.search", pol,
-                 lambda s, L: propublica_disclosures.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "usaspending":
-        from ..sources import usaspending
-        return [
-            ("usaspending.search", pol,
-             lambda s, L: usaspending.search("Probe LLC", store=s, limiter=L, use_cache=False)),
-            ("usaspending.counts", pol,
-             lambda s, L: usaspending.counts("Probe LLC", store=s, limiter=L, use_cache=False)),
-            ("usaspending.idv_orders", pol,
-             lambda s, L: usaspending.idv_orders("70CDCR20D00000011", store=s, limiter=L, use_cache=False)),
-            ("usaspending.transactions", pol,
-             lambda s, L: usaspending.transactions("CONT_AWD_0001", store=s, limiter=L, use_cache=False)),
-        ]
-    if name == "crossref":
-        from ..sources import crossref
-        return [("crossref.search", pol,
-                 lambda s, L: crossref.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "fedreg":
-        from ..sources import federal_register
-        return [("federal_register.search", pol,
-                 lambda s, L: federal_register.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "lda":
-        from ..sources import lda
-        return [("lda.search", pol,
-                 lambda s, L: lda.search(client_name="Probe LLC", store=s, limiter=L, use_cache=False))]
-    if name == "fec":
-        from ..sources import fec
-        return [("fec.between", pol,
-                 lambda s, L: fec.between("C00000001", "C00000002", 2008, 2008,
-                                          store=s, limiter=L, cache_dir=tmp_dir / "fec", use_cache=False))]
-    if name == "samgov":
-        from ..sources import samgov
-        return [("samgov.search", pol,
-                 lambda s, L: samgov.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "nonprofit":
-        from ..sources import nonprofit
-        return [("nonprofit.search", pol,
-                 lambda s, L: nonprofit.search("Probe Foundation", store=s, limiter=L, use_cache=False))]
-    if name == "sec":
-        from ..sources import sec
-        return [
-            ("sec.fulltext", pol,
-             lambda s, L: sec.fulltext('"Probe Corp"', store=s, limiter=L, use_cache=False)),
-            ("sec.submissions", pol,
-             lambda s, L: sec.submissions("0001070985", store=s, limiter=L, use_cache=False)),
-        ]
-    if name == "sanctions":
-        from ..sources import sanctions
-        return [("sanctions.search", pol,
-                 lambda s, L: sanctions.search("Probe Entity", store=s, limiter=L,
-                                               cache_dir=tmp_dir / "sanctions", use_cache=False))]
-    if name == "fara":
-        from ..sources import fara
-        return [("fara.search", pol,
-                 lambda s, L: fara.search("Probe Entity", store=s, limiter=L,
-                                          cache_dir=tmp_dir / "fara", use_cache=False))]
-    if name == "wayback":
-        from ..sources import wayback
-        return [("wayback.search", pol,
-                 lambda s, L: wayback.search("https://example.gov/contract", store=s, limiter=L, use_cache=False))]
-    if name == "openalex":
-        from ..sources import openalex
-        return [("openalex.search", pol,
-                 lambda s, L: openalex.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "socrata":
-        from ..sources import socrata
-        return [("socrata.query", pol,
-                 lambda s, L: socrata.query("data.cityofnewyork.us", "abcd-1234", "probe",
-                                            store=s, limiter=L, use_cache=False))]
-    if name == "arcgis":
-        from ..sources import arcgis
-        return [("arcgis.query", pol,
-                 lambda s, L: arcgis.query("https://gis.example.gov/arcgis/rest/services/Parcels/FeatureServer/0",
-                                           "probe", field="OWNER", store=s, limiter=L, use_cache=False))]
-    if name == "kev":
-        from ..sources import kev
-        return [("kev.search", pol,
-                 lambda s, L: kev.search("probe", store=s, limiter=L, use_cache=False))]
-    if name == "crtsh":
-        from ..sources import crtsh
-        return [("crtsh.search", pol,
-                 lambda s, L: crtsh.search("probe.example.gov", store=s, limiter=L, use_cache=False))]
-    if name == "epa":
-        from ..sources import epa
-        return [("epa.search", pol,
-                 lambda s, L: epa.search("Probe", store=s, limiter=L, use_cache=False))]
-    if name == "openfda":
-        from ..sources import openfda
-        return [("openfda.search", pol,
-                 lambda s, L: openfda.search("Probe", store=s, limiter=L, use_cache=False))]
-    if name == "cfpb":
-        from ..sources import cfpb
-        return [("cfpb.search", pol,
-                 lambda s, L: cfpb.search("Probe", store=s, limiter=L, use_cache=False))]
-    if name == "icij":
-        from ..sources import icij
-        return [("icij.search", pol,
-                 lambda s, L: icij.search("Probe Entity", store=s, limiter=L,
-                                          cache_dir=tmp_dir / "icij", use_cache=False))]
-    if name == "brokers":
-        from ..sources import brokers
-        return [("brokers.search", pol,
-                 lambda s, L: brokers.search("Probe Data", state="CA", store=s, limiter=L,
-                                             cache_dir=tmp_dir / "brokers", use_cache=False))]
-    if name == "gdelt":
-        from ..sources import gdelt
-        return [("gdelt.search", pol,
-                 lambda s, L: gdelt.search("probe", store=s, limiter=L, use_cache=False))]
     return []
 
 

@@ -30,9 +30,15 @@ FIELDS = ["document_number", "title", "type", "abstract", "publication_date",
           "regulation_id_numbers", "effective_on", "comments_close_on",
           "president", "executive_order_number"]
 
-#: type= filters the API accepts.
-DOC_TYPES = {"rule": "RULE", "proposed": "PRORULE", "notice": "NOTICE",
-             "presidential": "PRESDOCU"}
+#: type= filters the API accepts (includes API-style aliases prorule/presdocu).
+DOC_TYPES = {
+    "rule": "RULE",
+    "proposed": "PRORULE",
+    "prorule": "PRORULE",
+    "notice": "NOTICE",
+    "presidential": "PRESDOCU",
+    "presdocu": "PRESDOCU",
+}
 
 
 def _parse(body: str, query: str, page: int, store) -> list[Result]:

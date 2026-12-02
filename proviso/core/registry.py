@@ -38,8 +38,16 @@ from .limits import POLICIES, Policy, SOURCE_HOSTS
 
 
 @dataclass(frozen=True)
+class QueryArg:
+    """Declarative CLI positional query specification for a SourceSpec."""
+    name: str = "query"              # "query" | "url" | "domain"
+    mode: str = "optional_empty"     # "required" | "optional_none" | "optional_empty" | "none"
+    help: str = ""
+
+
+@dataclass(frozen=True)
 class Arg:
-    """Declarative CLI argument specification for a plugin."""
+    """Declarative CLI & MCP option specification for a source or plugin."""
     flags: tuple[str, ...]
     help: str = ""
     default: object = None
@@ -47,6 +55,12 @@ class Arg:
     type: type | None = None
     choices: tuple[str, ...] | None = None
     dest: str | None = None
+    metavar: str | None = None
+    required: bool = False           # enforced by argparse on CLI
+    aliases: tuple[str, ...] = ()    # extra keys accepted in MCP/investigate `options` dict
+    option_help: str | None = None   # optional override description for `proviso sources`
+    cli_only: bool = False           # excluded from MCP `resolved_options()`
+    option_only: bool = False        # accepted in `options` dict without registering a CLI flag
 
     def dest_name(self) -> str:
         if self.dest:
@@ -55,6 +69,15 @@ class Arg:
             if fl.startswith("--"):
                 return fl[2:].replace("-", "_")
         return self.flags[0].lstrip("-").replace("-", "_") if self.flags else "opt"
+
+
+@dataclass(frozen=True)
+class ConformanceProbe:
+    """Deterministic entry-point configuration exercised by `proviso plugin check`."""
+    label: str
+    query: str = "probe"
+    options: dict[str, Any] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
 
 
 from .builtin_specs import (
@@ -88,22 +111,73 @@ class SourceSpec:
     manifest: dict | None = None
     conformance_fixtures: dict[str, str] | None = None
     canary_query: str | None = None
+    cli_help: str | None = None
+    query_arg: QueryArg = field(default_factory=QueryArg)
+    limit_default: int | None = 25
+    limit_flags: tuple[str, ...] = ("--limit",)
+    limit_dest: str = "limit"
+    limit_help: str = "max results shown (the header still reports the true total)"
+    trim_emit_limit: bool = True
+    conformance_probes: tuple[ConformanceProbe, ...] = field(default_factory=tuple)
 
     def resolved_options(self) -> dict[str, str]:
-        """Return documented source options merged with any plugin `args` and driver options."""
-        opts = dict(SOURCE_OPTIONS.get(self.name, {}))
+        """Return documented source options derived from `args` merged with any legacy/driver options."""
+        opts: dict[str, str] = {}
+        if self.args:
+            for arg in self.args:
+                if arg.cli_only:
+                    continue
+                key = arg.dest_name()
+                if not key:
+                    continue
+                if arg.option_help is not None:
+                    desc = arg.option_help
+                elif arg.action == "store_true":
+                    desc = f"bool — {arg.help}" if arg.help else "bool"
+                elif arg.choices:
+                    choices_txt = " | ".join(arg.choices)
+                    if arg.default not in (None, ""):
+                        desc = f"{choices_txt} (default: {arg.default})"
+                    else:
+                        desc = choices_txt
+                elif arg.help:
+                    desc = arg.help
+                elif arg.type is not None:
+                    desc = f"{arg.type.__name__} (default: {arg.default})" if arg.default is not None else arg.type.__name__
+                else:
+                    desc = "option"
+                if arg.aliases:
+                    alias_note = f"alias: {', '.join(arg.aliases)}"
+                    if alias_note not in desc:
+                        desc = f"{desc} ({alias_note})" if "(" not in desc else f"{desc[:-1]}; {alias_note})"
+                if key not in opts:
+                    opts[key] = desc
+                for al in arg.aliases:
+                    if al and al not in opts:
+                        opts[al] = f"alias for {key}"
+        else:
+            opts = dict(SOURCE_OPTIONS.get(self.name, {}))
         if self.origin != "builtin" and self.driver in ("socrata", "arcgis") and self.manifest is not None:
             for k, desc in SOURCE_OPTIONS.get(self.driver, {}).items():
                 if k not in ("domain", "dataset", "dataset_id", "layer_url") and k not in opts:
                     opts[k] = desc
-        for arg in self.args:
-            key = arg.dest_name()
-            if key and key not in opts:
-                opts[key] = (
-                    arg.help
-                    or (f"choices: {', '.join(arg.choices)}" if arg.choices else "plugin option")
-                )
         return opts
+
+    def allowed_option_keys(self) -> set[str]:
+        """Return every valid key accepted in `extra` / `options` for this spec."""
+        allowed = set(self.resolved_options())
+        for arg in self.args:
+            dname = arg.dest_name()
+            if not arg.cli_only and dname:
+                allowed.add(dname)
+                allowed.update(arg.aliases)
+            elif arg.cli_only and dname == "cache_dir":
+                allowed.add("cache_dir")
+        if self.driver == "bulk":
+            allowed.add("cache_dir")
+        if self.driver in ("socrata", "arcgis"):
+            allowed.add("where")
+        return allowed
 
     def to_brief_dict(self) -> dict:
         """Compact discovery summary omitting verbose boundary prose."""
@@ -336,7 +410,7 @@ def include_optional_plugins():
 def _optional_specs_map() -> dict[str, SourceSpec]:
     """Build shipped optional Python & manifest SourceSpecs without mutating REGISTRY."""
     opts: dict[str, SourceSpec] = {}
-    for opt_sp in build_optional_python_specs(SourceSpec, Arg):
+    for opt_sp in build_optional_python_specs(SourceSpec, Arg, QueryArg, ConformanceProbe):
         if opt_sp.pack == "general" and opt_sp.name in SOURCE_PACKS:
             opt_sp = replace(opt_sp, pack=SOURCE_PACKS[opt_sp.name])
         if not validate_spec(opt_sp):
@@ -668,7 +742,7 @@ def load_plugins(
         # 2. Shipped optional Python source-pack sources (opt-in, e.g. vendor-docs/docs)
         for k in [k for k in PLUGIN_LOAD_ERRORS if k.startswith("builtin-optional:")]:
             PLUGIN_LOAD_ERRORS.pop(k, None)
-        for opt_sp in build_optional_python_specs(SourceSpec, Arg):
+        for opt_sp in build_optional_python_specs(SourceSpec, Arg, QueryArg, ConformanceProbe):
             origin_key = opt_sp.origin
             if not show_all_optional and opt_sp.pack not in enabled:
                 cur = REGISTRY.get(opt_sp.name)
@@ -1022,11 +1096,14 @@ def scaffold_manifest(
 
 # --- Built-in source specifications ---
 
-_BUILTIN_SPECS: list[SourceSpec] = build_builtin_specs(SourceSpec)
+_BUILTIN_SPECS: list[SourceSpec] = build_builtin_specs(
+    SourceSpec, Arg, QueryArg, ConformanceProbe
+)
 BUILTIN_SPECS = _BUILTIN_SPECS
 
 for _s in _BUILTIN_SPECS:
     register(_s)
+    SOURCE_OPTIONS[_s.name] = _s.resolved_options()
 load_plugins()
 
 
