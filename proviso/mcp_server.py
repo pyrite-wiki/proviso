@@ -347,8 +347,11 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
     source = str(args.get("source") or "").strip()
     query = str(args.get("query") or "")
     extra = dict(args["options"]) if isinstance(args.get("options"), dict) else None
-    if extra is not None and isinstance(extra.get("goggles"), str):
-        extra["goggles"] = [extra["goggles"]]
+    if extra is not None:
+        if isinstance(extra.get("goggles"), str):
+            extra["goggles"] = [extra["goggles"]]
+        if isinstance(extra.get("goggle"), str):
+            extra["goggle"] = [extra["goggle"]]
     if not source or (not query and not extra):
         return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
     limit = max(1, int(args.get("limit") or 10))

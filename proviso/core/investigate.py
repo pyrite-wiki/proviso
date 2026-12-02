@@ -118,6 +118,14 @@ def _invoke_plugin_run(
     return run_fn(query, **kwargs)
 
 
+def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -> Any:
+    """Return the first non-None option value across `primary` and `aliases`."""
+    for key in (primary, *aliases):
+        if key in ex and ex[key] is not None:
+            return ex[key]
+    return default
+
+
 def _run_single_source_with_store(
     source_name: str,
     query: str,
@@ -216,12 +224,12 @@ def _run_single_source_with_store(
             return courtlistener.docket(
                 str(ex["docket"]),
                 since=ex.get("since"),
-                grep_pattern=ex.get("grep"),
+                grep_pattern=_opt(ex, "grep", "docket_grep"),
                 store=store,
                 limiter=limiter,
                 use_cache=use_cache,
             )
-        cl_kind = str(ex.get("type") or ex.get("kind") or "r")
+        cl_kind = str(_opt(ex, "type", "kind", default="r"))
         return courtlistener.search(
             query, cl_kind, ex.get("court"), store, limiter, use_cache,
             cursor=ex.get("cursor"),
@@ -235,9 +243,10 @@ def _run_single_source_with_store(
                 str(ex["idv"]), limit=cap, page=int(ex.get("page") or 1),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
-        if ex.get("transactions"):
+        tx_id = _opt(ex, "transactions", "modifications")
+        if tx_id:
             return usaspending.transactions(
-                str(ex["transactions"]), limit=cap, page=int(ex.get("page") or 1),
+                str(tx_id), limit=cap, page=int(ex.get("page") or 1),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
         if "keywords" in ex:
@@ -246,8 +255,8 @@ def _run_single_source_with_store(
             by_rec = bool(ex["by_recipient"])
         else:
             by_rec = True
-        date_from = ex.get("date_from")
-        date_to = ex.get("date_to")
+        date_from = _opt(ex, "date_from", "from")
+        date_to = _opt(ex, "date_to", "to")
         agency = ex.get("agency")
         group = str(ex.get("group") or "contracts").strip()
         if group not in usaspending.AWARD_GROUPS:
@@ -297,12 +306,12 @@ def _run_single_source_with_store(
                 str(ex["attachments"]), download=bool(ex.get("download", False)),
                 store=store, limiter=limiter, use_cache=use_cache,
             )
-        opp_id = ex.get("detail") or ex.get("opp_id")
+        opp_id = _opt(ex, "detail", "opp_id")
         if opp_id:
             return samgov.detail(str(opp_id), store=store, limiter=limiter, use_cache=use_cache)
         return samgov.search(
             query, active_only=bool(ex.get("active_only", False)),
-            notice_type=ex.get("notice_type"),
+            notice_type=_opt(ex, "notice_type", "type"),
             limit=cap, page=int(ex.get("page") or 1),
             store=store, limiter=limiter, use_cache=use_cache,
         )
@@ -366,7 +375,7 @@ def _run_single_source_with_store(
         )
 
     def _sanctions() -> Outcome:
-        lc = str(ex.get("list_choice") or "all").strip().lower()
+        lc = str(_opt(ex, "list_choice", "list", default="all")).strip().lower()
         if lc not in ("all", "ofac", "eu"):
             return AccessBlocker(
                 query=query,
@@ -401,21 +410,23 @@ def _run_single_source_with_store(
             provider=ex.get("provider", "auto"),
             limit=cap,
             freshness=ex.get("freshness"),
-            goggles=ex.get("goggles"),
+            goggles=([_opt(ex, "goggles", "goggle")]
+                     if isinstance(_opt(ex, "goggles", "goggle"), str)
+                     else _opt(ex, "goggles", "goggle")),
             allow_goggle_files=allow_goggle_files,
         ),
         "oscn": _oscn,
         "courtlistener": _courtlistener,
         "propublica": lambda: propublica_disclosures.search(query, store, limiter, use_cache),
         "usaspending": _usaspending,
-        "crossref": lambda: crossref.search(query, cap, store, limiter, use_cache),
+        "crossref": lambda: crossref.search(query, int(_opt(ex, "rows", default=cap)), store, limiter, use_cache),
         "fedreg": lambda: federal_register.search(
             query,
-            doc_type=ex.get("doc_type"),
+            doc_type=_opt(ex, "doc_type", "type"),
             agency=ex.get("agency"),
-            date_from=ex.get("date_from"),
-            date_to=ex.get("date_to"),
-            per_page=cap,
+            date_from=_opt(ex, "date_from", "from"),
+            date_to=_opt(ex, "date_to", "to"),
+            per_page=int(_opt(ex, "per_page", default=cap)),
             page=int(ex.get("page") or 1),
             store=store,
             limiter=limiter,
@@ -444,15 +455,15 @@ def _run_single_source_with_store(
         ),
         "sec": lambda: (
             sec.submissions(
-                str(ex.get("company") or ex.get("cik")), forms=ex.get("forms"),
+                str(_opt(ex, "company", "cik")), forms=ex.get("forms"),
                 limit=cap, store=store, limiter=limiter, use_cache=use_cache,
             )
-            if (ex.get("company") or ex.get("cik"))
+            if _opt(ex, "company", "cik")
             else sec.fulltext(
-                query,
+                str(_opt(ex, "fulltext") or query),
                 forms=ex.get("forms"),
-                date_from=ex.get("date_from"),
-                date_to=ex.get("date_to"),
+                date_from=_opt(ex, "date_from", "from"),
+                date_to=_opt(ex, "date_to", "to"),
                 entity=ex.get("entity"),
                 page=int(ex.get("page") or 1),
                 limit=cap,
@@ -479,8 +490,8 @@ def _run_single_source_with_store(
         "wayback": lambda: wayback.search(
             query,
             match_type=str(ex.get("match_type") or "exact"),
-            date_from=ex.get("date_from"),
-            date_to=ex.get("date_to"),
+            date_from=_opt(ex, "date_from", "from"),
+            date_to=_opt(ex, "date_to", "to"),
             status_code=ex.get("status_code"),
             collapse_digest=bool(ex.get("collapse_digest", False)),
             limit=cap,
@@ -505,7 +516,7 @@ def _run_single_source_with_store(
             query,
             vendor=ex.get("vendor"),
             product=ex.get("product"),
-            cve_id=ex.get("cve_id"),
+            cve_id=_opt(ex, "cve_id", "cve"),
             ransomware_only=bool(ex.get("ransomware_only", False)),
             nvd=bool(ex.get("nvd", False)),
             limit=cap,
@@ -524,7 +535,7 @@ def _run_single_source_with_store(
         "epa": lambda: epa.search(
             query,
             state=ex.get("state"),
-            zip_code=ex.get("zip_code"),
+            zip_code=_opt(ex, "zip_code", "zip"),
             violators_only=bool(ex.get("violators_only", False)),
             limit=cap,
             store=store,
@@ -552,7 +563,7 @@ def _run_single_source_with_store(
         ),
         "icij": lambda: icij.search(
             query,
-            node_type=str(ex.get("node_type") or "all"),
+            node_type=str(_opt(ex, "node_type", "type", default="all")),
             jurisdiction=ex.get("jurisdiction"),
             dataset=ex.get("dataset"),
             refresh=bool(ex.get("refresh", False)),

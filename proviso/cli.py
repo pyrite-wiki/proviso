@@ -474,7 +474,8 @@ def _collect_value_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
     return frozenset(flags)
 
 
-def main(argv=None) -> int:
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
+    """Build the top-level ArgumentParser and dynamic plugin map."""
     p = argparse.ArgumentParser(prog="proviso",
                                 description="Federated research client with typed outcomes.")
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
@@ -953,6 +954,12 @@ def main(argv=None) -> int:
                     seen_flags.update(_arg.flags or ())
             _limit(_dp)
             _dynamic_plugins[_sp.name] = _sp
+
+    return p, _dynamic_plugins
+
+
+def main(argv=None) -> int:
+    p, _dynamic_plugins = build_parser()
 
     _raw_argv = list(sys.argv[1:] if argv is None else argv)
     if "--" in _raw_argv:
