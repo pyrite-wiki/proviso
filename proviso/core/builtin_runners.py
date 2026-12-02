@@ -128,8 +128,9 @@ def _run_courtlistener(
     docket_grep: str | None = None,
     exact: bool = False,
     cursor: str | None = None,
+    offset: int = 0,
     format: str = "rich",
-    limit: int = 25,
+    limit: int | None = 25,
     store: Any = None,
     limiter: Any = None,
     use_cache: bool = True,
@@ -156,6 +157,8 @@ def _run_courtlistener(
             use_cache,
             cursor=cursor,
             exact=_as_bool(exact, False),
+            limit=int(limit) if limit is not None else None,
+            offset=int(offset) if offset is not None else 0,
         )
 
 

@@ -36,7 +36,8 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "grep": "regex filter for docket-watch entries (alias: docket_grep)",
         "docket_grep": "alias for grep",
         "exact": "bool — wrap query in phrase quotes for exact-phrase matching",
-        "cursor": "pagination cursor from prior meta.next_cursor",
+        "cursor": "pagination cursor from prior next.cursor (or meta.next_cursor)",
+        "offset": "skip N rows of the current cursor page; use the value from `next`",
     },
     "usaspending": {
         "agency": "awarding agency code or name (e.g. ICE, CBP, DHS, DOD)",
@@ -484,8 +485,16 @@ def build_builtin_specs(
                 ),
                 _A(
                     "--cursor",
-                    help="next page: pass meta.next_cursor from a prior result (v4 pages by cursor, not page number)",
-                    option_help="pagination cursor from prior meta.next_cursor",
+                    help="next page: pass next.cursor from a prior result (v4 pages by cursor, not page number)",
+                    option_help="pagination cursor from prior next.cursor (or meta.next_cursor)",
+                ),
+                _A(
+                    "--offset",
+                    type=int,
+                    default=0,
+                    metavar="N",
+                    help="skip N rows of the current cursor page; use the value from `next`",
+                    option_help="skip N rows of the current cursor page; use the value from `next`",
                 ),
             ),
             run=_r._run_courtlistener,
