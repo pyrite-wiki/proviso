@@ -571,72 +571,132 @@ def _fixture_body(spec: SourceSpec, label: str, *, positive: bool, url: str) -> 
     return table.get(label, "{}")
 
 
-def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
-    """Run one live read-only network canary for `spec`."""
+_sleep = time.sleep
+
+# Sources whose live canary query is intentionally designed to return VerifiedAbsence.
+# Mapping of source name -> reason. Starts empty because all current canary queries
+# are known positives where an absence signals upstream schema drift.
+EXPECT_ABSENCE: dict[str, str] = {}
+
+LIVE_TRANSIENT_RETRY_SLEEP_S = 5.0
+
+
+def _invoke_live_canary(spec: SourceSpec, ep_fn: Callable, s_live: Store, L_live: Limiter):
+    if spec.name == "openalex":
+        from ..sources import openalex
+        return openalex.search("CISA", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "kev":
+        from ..sources import kev
+        return kev.search("Ivanti", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "openfda":
+        from ..sources import openfda
+        return openfda.search("infusion pump", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "cfpb":
+        from ..sources import cfpb
+        return cfpb.search("Experian", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "epa":
+        from ..sources import epa
+        return epa.search("Exxon", state="TX", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "wayback":
+        from ..sources import wayback
+        return wayback.search("https://www.courtlistener.com/", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "gdelt":
+        from ..sources import gdelt
+        return gdelt.search("court", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "crtsh":
+        from ..sources import crtsh
+        return crtsh.search("courtlistener.com", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "montana_cadastral":
+        return spec.run("SMITH", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "nyc_contracts":
+        return spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "web":
+        from ..engines import web
+        return web.search("courtlistener", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "chicago_contracts":
+        return spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "datagov_catalog":
+        return spec.run("climate", limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "gleif":
+        from ..sources import gleif
+        return gleif.search("CoreCivic", exact=True, limit=2, store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "packages":
+        from ..sources import packages
+        return packages.search("httpx", registry="pypi", store=s_live, limiter=L_live, use_cache=False)
+    if spec.name == "osv":
+        from ..sources import osv
+        return osv.search("jinja2", ecosystem="PyPI", version="2.4.1", store=s_live, limiter=L_live, use_cache=False)
+    if spec.canary_query and spec.run is not None:
+        return spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
+    return ep_fn(s_live, L_live)
+
+
+def _score_live_outcome(
+    spec: SourceSpec,
+    out,
+    *,
+    min_results: int = 1,
+) -> tuple[bool, str | None, str]:
+    """Score one live canary outcome as `(ok, live_failure_kind, live_outcome)`."""
+    if isinstance(out, Hit):
+        outcome = f"Hit ({len(out.results)} hits)"
+        if len(out.results) >= min_results:
+            return True, None, outcome
+        return False, "drift-suspected", outcome
+    if isinstance(out, VerifiedAbsence):
+        outcome = "VerifiedAbsence"
+        if spec.name in EXPECT_ABSENCE:
+            return True, None, outcome
+        return False, "drift-suspected", outcome
+    if isinstance(out, RateLimited):
+        return False, "transient", "RateLimited"
+    if isinstance(out, AccessBlocker):
+        mech = out.mechanism.value if isinstance(out.mechanism, Blocker) else str(out.mechanism)
+        outcome = f"AccessBlocker ({mech})"
+        if out.mechanism == Blocker.TIMEOUT:
+            return False, "transient", outcome
+        return False, "blocked", outcome
+    return False, "blocked", type(out).__name__
+
+
+def _run_live_canary(
+    spec: SourceSpec,
+    ep_fn: Callable,
+    tmp_root: Path,
+    *,
+    min_results: int = 1,
+) -> dict:
+    """Run one live read-only network canary for `spec` (retrying once on transient failure)."""
     t0 = time.time()
-    with Store(tmp_root / f"live_{spec.name}.db") as s_live:
-        L_live = Limiter(s_live)
-        try:
-            if spec.name == "openalex":
-                from ..sources import openalex
-                out = openalex.search("CISA", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "kev":
-                from ..sources import kev
-                out = kev.search("Ivanti", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "openfda":
-                from ..sources import openfda
-                out = openfda.search("infusion pump", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "cfpb":
-                from ..sources import cfpb
-                out = cfpb.search("Experian", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "epa":
-                from ..sources import epa
-                out = epa.search("Exxon", state="TX", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "wayback":
-                from ..sources import wayback
-                out = wayback.search("https://www.courtlistener.com/", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "gdelt":
-                from ..sources import gdelt
-                out = gdelt.search("court", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "crtsh":
-                from ..sources import crtsh
-                out = crtsh.search("courtlistener.com", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "montana_cadastral":
-                out = spec.run("SMITH", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "nyc_contracts":
-                out = spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "web":
-                from ..engines import web
-                out = web.search("courtlistener", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "chicago_contracts":
-                out = spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "datagov_catalog":
-                out = spec.run("climate", limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "gleif":
-                from ..sources import gleif
-                out = gleif.search("CoreCivic", exact=True, limit=2, store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "packages":
-                from ..sources import packages
-                out = packages.search("httpx", registry="pypi", store=s_live, limiter=L_live, use_cache=False)
-            elif spec.name == "osv":
-                from ..sources import osv
-                out = osv.search("jinja2", ecosystem="PyPI", version="2.4.1", store=s_live, limiter=L_live, use_cache=False)
-            elif spec.canary_query and spec.run is not None:
-                out = spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
-            else:
-                out = ep_fn(s_live, L_live)
-        except Exception as e:
-            return {
-                "live_canary_ok": False,
-                "live_outcome": f"Exception: {type(e).__name__}: {e}",
-                "live_elapsed_ms": int((time.time() - t0) * 1000),
-            }
+    ok = False
+    failure_kind: str | None = None
+    outcome = ""
+
+    for attempt in range(2):
+        db_suffix = "" if attempt == 0 else "_retry"
+        with Store(tmp_root / f"live_{spec.name}{db_suffix}.db") as s_live:
+            L_live = Limiter(s_live)
+            try:
+                out = _invoke_live_canary(spec, ep_fn, s_live, L_live)
+            except Exception as e:
+                return {
+                    "live_canary_ok": False,
+                    "live_outcome": f"Exception: {type(e).__name__}: {e}",
+                    "live_failure_kind": "exception",
+                    "live_elapsed_ms": int((time.time() - t0) * 1000),
+                }
+
+        ok, failure_kind, outcome = _score_live_outcome(spec, out, min_results=min_results)
+        if failure_kind == "transient" and attempt == 0:
+            _sleep(LIVE_TRANSIENT_RETRY_SLEEP_S)
+            continue
+        break
 
     elapsed = int((time.time() - t0) * 1000)
-    ok = isinstance(out, (Hit, VerifiedAbsence))
     return {
         "live_canary_ok": ok,
-        "live_outcome": type(out).__name__ + (f" ({len(out.results)} hits)" if isinstance(out, Hit) else ""),
+        "live_outcome": outcome,
+        "live_failure_kind": failure_kind,
         "live_elapsed_ms": elapsed,
     }
 
@@ -1023,7 +1083,9 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
         checks["live_canary_ok"] = bool(live_info["live_canary_ok"])
         report["live"] = live_info
         if not live_info["live_canary_ok"]:
-            errors.append(f"live canary returned {live_info['live_outcome']}")
+            kind = live_info.get("live_failure_kind")
+            suffix = f" [{kind}]" if kind else ""
+            errors.append(f"live canary returned {live_info['live_outcome']}{suffix}")
 
     shutil.rmtree(tmp_root, ignore_errors=True)
     report["passed"] = all(checks.values()) and len(errors) == 0
