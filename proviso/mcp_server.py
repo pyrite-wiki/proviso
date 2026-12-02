@@ -35,7 +35,7 @@ from .core.registry import (
     include_optional_plugins,
     known_packs,
 )
-from .core.results import Hit, RateLimited
+from .core.results import Hit
 from .core.store import Store
 
 _MCP_SENSITIVE_PARTS = frozenset({
@@ -140,7 +140,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_extract",
-            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text.",
+            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman) with isError=false.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -418,12 +418,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         return _text_result({"error": f"File not found: {target}"}, is_error=True)
     out = res.get("outcome")
     if out is not None:
-        if isinstance(out, RateLimited):
-            return _text_result(
-                {"error": "rate_limited", "source": out.source, "retry_after_s": out.retry_after_s, "detail": out.detail},
-                is_error=True,
-            )
-        return _text_result(out.to_dict(), is_error=True)
+        return _text_result(out.to_dict())
     out_payload = {"target": target, **res["payload"], "savings": res["stats"]}
     if res.get("archived"):
         out_payload["archived"] = res["archived"]
