@@ -180,7 +180,7 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "ecosystem": "alias for registry",
     },
     "osv": {
-        "ecosystem": "PyPI | npm | crates.io | Go | Maven | NuGet | Packagist | RubyGems (alias: registry)",
+        "ecosystem": "OSV ecosystem (PyPI, npm, crates.io, Go, Maven, NuGet, Packagist, RubyGems, Debian:11, Alpine:v3.18, etc.; required unless given in purl, eco: prefix, or @scope/pkg; alias: registry)",
         "registry": "alias for ecosystem",
         "version": "exact package version string (optional; or pass name@version)",
         "vuln_id": "OSV / GHSA / CVE / PYSEC / RUSTSEC advisory ID (alias: id)",
@@ -1697,8 +1697,8 @@ def build_builtin_specs(
                 _A(
                     "--ecosystem",
                     aliases=("registry",),
-                    help="OSV ecosystem (PyPI, npm, crates.io, Go, Maven, NuGet, Packagist, RubyGems; default: PyPI)",
-                    option_help="PyPI | npm | crates.io | Go | Maven | NuGet | Packagist | RubyGems (alias: registry)",
+                    help="OSV ecosystem (PyPI, npm, crates.io, Go, Maven, NuGet, Packagist, RubyGems, Debian:11, Alpine:v3.18, etc.; required unless given in purl, eco: prefix, or @scope/pkg)",
+                    option_help="OSV ecosystem (PyPI, npm, crates.io, Go, Maven, NuGet, Packagist, RubyGems, Debian:11, Alpine:v3.18, etc.; required unless given in purl, eco: prefix, or @scope/pkg; alias: registry)",
                 ),
                 _A("--version", help="exact package version string (or use name@version)"),
                 _A(
