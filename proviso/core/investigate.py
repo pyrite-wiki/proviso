@@ -28,6 +28,7 @@ from .results import (
     AwaitingHuman,
     Blocker,
     Coverage,
+    Held,
     Hit,
     Outcome,
     RateLimited,
@@ -679,9 +680,9 @@ def run_investigation(
     hit_sources = [k for k, o in all_outcomes.items() if isinstance(o, Hit)]
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
     incomplete_sources: dict[str, dict[str, str]] = {
-        k: {"type": type(o).__name__, "detail": getattr(o, "detail", "")}
+        k: {"type": type(o).__name__, "detail": getattr(o, "detail", "") or getattr(o, "reason", "")}
         for k, o in all_outcomes.items()
-        if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman))
+        if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman, Held))
     }
     for src in skipped_cold_bulk:
         incomplete_sources[src] = {

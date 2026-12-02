@@ -100,6 +100,7 @@ def test_hidden_text_vectors_stripped_from_all_outputs(
             want_ids=True,
             want_tables=True,
             want_text=True,
+            safety_policy="off",
         )
 
     payload = res["payload"]

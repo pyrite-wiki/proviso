@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .env import env_get
 from .archive import archive
-from .results import AccessBlocker, AwaitingHuman, GateType, Hit, Outcome, Result, Coverage
+from .results import AccessBlocker, AwaitingHuman, GateType, Held, Hit, Outcome, Result, Coverage
 from .source import ingest_captured_body
 from .store import Store, cache_key
 
@@ -159,13 +159,158 @@ def resolve_gate_parser(
     return None
 
 
-def _close_same_url_duplicates(store: Store, primary_token: str, job: dict, result_payload: dict) -> None:
-    url = (job.get("payload") or {}).get("url")
-    if not url:
+def _job_dedup_key(job: dict) -> tuple[str, str, str]:
+    p = (job.get("payload") or {})
+    return (
+        str(p.get("url") or ""),
+        str(p.get("gate_type") or "captcha"),
+        str(p.get("capture_id") or ""),
+    )
+
+
+def _close_same_url_duplicates(
+    store: Store,
+    primary_token: str,
+    job: dict,
+    result_payload: dict,
+    *,
+    state: str = "done",
+) -> None:
+    target_key = _job_dedup_key(job)
+    if not target_key[0]:
         return
     for j in list_gates(store, state="awaiting_human", source=job.get("source")):
-        if j["token"] != primary_token and (j.get("payload") or {}).get("url") == url:
-            store.set_job(j["token"], "done", result_payload)
+        if j["token"] != primary_token and _job_dedup_key(j) == target_key:
+            store.set_job(j["token"], state, result_payload)
+
+
+def open_safety_gate(
+    store: Store,
+    *,
+    source: str,
+    url: str,
+    query: str,
+    reason: str,
+    archive_ref: dict[str, Any],
+    full_mechanical_checks: dict[str, Any],
+    redacted_mechanical_flags: dict[str, Any],
+    classifier_trace: dict[str, Any] | None = None,
+    extracted_preview: str = "",
+    requested_by: str | None = None,
+) -> Held:
+    """Quarantine a captured document behind a `SAFETY_REVIEW` human gate and return `Held`."""
+    req = (requested_by if requested_by is not None else env_get("PROVISO_TASK") or "").strip()
+    raw_info = archive_ref.get("raw") if isinstance(archive_ref.get("raw"), dict) else archive_ref
+    ext_info = archive_ref.get("extracted") if isinstance(archive_ref.get("extracted"), dict) else {}
+    capture_id = str(archive_ref.get("capture_id") or "")
+    raw_sha = str((raw_info or {}).get("sha256") or "")
+    ext_sha = str((ext_info or {}).get("sha256") or "")
+
+    payload: dict[str, Any] = {
+        "url": url,
+        "query": query,
+        "gate_type": GateType.SAFETY_REVIEW.value,
+        "capture_id": capture_id,
+        "raw_sha256": raw_sha,
+        "extracted_sha256": ext_sha,
+        "archive_ref": archive_ref,
+        "reason": reason,
+        "mechanical_checks": full_mechanical_checks,
+        "redacted_mechanical_flags": redacted_mechanical_flags,
+        "classifier_trace": classifier_trace,
+        "extracted_preview": (extracted_preview or "")[:4000],
+        "capture": ["human safety verdict (approve stripped text or reject as adversarial)"],
+    }
+    if req:
+        payload["requested_by"] = req
+    token = store.create_job(source, "awaiting_human", payload)
+    instructions = (
+        f"Quarantined by safety check: {reason}\n"
+        f"Review the full capture trace in:\n"
+        f"  proviso gate ui\n"
+        f"or inspect & decide via terminal:\n"
+        f"  proviso gate review {token} --approve   # or --reject"
+    )
+    return Held(
+        query=query,
+        coverage=Coverage(queried=[source], errored={source: "safety-quarantine"}),
+        url=url,
+        reason=reason,
+        archive_ref=archive_ref,
+        mechanical_flags=redacted_mechanical_flags,
+        classifier_trace=classifier_trace,
+        resume_token=token,
+        instructions=instructions,
+    )
+
+
+def review_safety_gate(
+    store: Store,
+    token: str,
+    *,
+    verdict: str,
+    note: str = "",
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Record a human operator verdict ('approve' | 'reject') on a SAFETY_REVIEW gate."""
+    clean_verdict = (verdict or "").strip().lower()
+    if clean_verdict not in ("approve", "reject"):
+        return None, f"invalid safety verdict {verdict!r}; expected 'approve' or 'reject'"
+
+    job = store.get_job(token)
+    if not job:
+        return None, f"no gate with token {token!r}"
+    if job["state"] != "awaiting_human":
+        return None, f"gate {token} is in state {job['state']!r}, not awaiting_human"
+
+    payload = job.get("payload") or {}
+    if payload.get("gate_type") != GateType.SAFETY_REVIEW.value:
+        return None, f"gate {token} is gate_type={payload.get('gate_type')!r}, not {GateType.SAFETY_REVIEW.value!r}"
+
+    archive_ref = payload.get("archive_ref") or {}
+    raw_info = archive_ref.get("raw") if isinstance(archive_ref.get("raw"), dict) else archive_ref
+    ext_info = archive_ref.get("extracted") if isinstance(archive_ref.get("extracted"), dict) else {}
+    capture_id = str(payload.get("capture_id") or archive_ref.get("capture_id") or "")
+    raw_sha = str(payload.get("raw_sha256") or (raw_info or {}).get("sha256") or "")
+    ext_sha = str(payload.get("extracted_sha256") or (ext_info or {}).get("sha256") or "") or None
+    mech_flags = payload.get("redacted_mechanical_flags") or payload.get("mechanical_checks") or {}
+    cls_trace = payload.get("classifier_trace")
+
+    cal_id = store.record_safety_calibration(
+        token=token,
+        url=str(payload.get("url") or ""),
+        capture_id=capture_id,
+        raw_sha256=raw_sha,
+        extracted_sha256=ext_sha,
+        mechanical_flags=mech_flags,
+        classifier_trace=cls_trace,
+        human_verdict=clean_verdict,
+        operator_note=note,
+    )
+
+    new_state = "done" if clean_verdict == "approve" else "rejected"
+    decided_at = time.time()
+    result_payload = {
+        "verdict": clean_verdict,
+        "note": note,
+        "calibration_id": cal_id,
+        "decided_at": decided_at,
+        "archive_ref": archive_ref,
+        "raw_sha256": raw_sha,
+        "extracted_sha256": ext_sha,
+    }
+    store.set_job(token, new_state, result_payload)
+    _close_same_url_duplicates(store, token, job, result_payload, state=new_state)
+    return {
+        "token": token,
+        "state": new_state,
+        "verdict": clean_verdict,
+        "calibration_id": cal_id,
+        "capture_id": capture_id,
+        "raw_sha256": raw_sha,
+        "extracted_sha256": ext_sha,
+        "decided_at": decided_at,
+        "note": note,
+    }, None
 
 
 def cancel(store: Store, token: str | None = None, *,
@@ -186,10 +331,10 @@ def cancel(store: Store, token: str | None = None, *,
             return [], f"no job with token {token!r}"
         if job["state"] != "awaiting_human":
             return [], f"job {token} is in state {job['state']!r}, not awaiting_human"
-        url = (job.get("payload") or {}).get("url")
+        target_key = _job_dedup_key(job)
         cancelled = []
         for j in list_gates(store):
-            if j["token"] == token or (url and (j.get("payload") or {}).get("url") == url
+            if j["token"] == token or (target_key[0] and _job_dedup_key(j) == target_key
                                        and j.get("source") == job.get("source")):
                 store.set_job(j["token"], "cancelled", rec)
                 cancelled.append(j["token"])

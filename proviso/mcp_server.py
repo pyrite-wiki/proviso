@@ -227,7 +227,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_extract",
-            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman) with isError=false.",
+            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, safety quarantines, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman, Held) with isError=false.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -241,6 +241,16 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "max_chars": {"type": "integer", "default": _extract.DEFAULT_EXTRACT_MAX_CHARS, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
+                    "safety_policy": {
+                        "type": "string",
+                        "enum": ["auto", "strict", "off"],
+                        "default": "auto",
+                        "description": "Safety quarantine policy for hidden/adversarial text (default: auto).",
+                    },
+                    "resume_token": {
+                        "type": "string",
+                        "description": "SAFETY_REVIEW gate resume_token after human approval via `proviso gate ui` or `proviso gate review`.",
+                    },
                 },
             },
         },
@@ -278,7 +288,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                 "properties": {
                     "state": {
                         "type": "string",
-                        "enum": ["awaiting_human", "done", "cancelled", "all"],
+                        "enum": ["awaiting_human", "done", "cancelled", "rejected", "all"],
                         "default": "awaiting_human",
                         "description": "Filter by gate state (default: awaiting_human).",
                     },
@@ -428,6 +438,7 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
             else:
                 for key_field in (
                     "detail",
+                    "reason",
                     "mechanism",
                     "source",
                     "retry_after_s",
@@ -435,6 +446,9 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                     "url",
                     "resume_token",
                     "instructions",
+                    "archive_ref",
+                    "mechanical_flags",
+                    "classifier_trace",
                 ):
                     if out_d.get(key_field) not in (None, ""):
                         entry[key_field] = out_d[key_field]
@@ -618,6 +632,8 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         ocr_pages=ocr_pages,
         http_fetch=_http.fetch,
         read_pdf_fn=_pdf.read_with_outcome,
+        safety_policy=str(args.get("safety_policy") or "auto"),
+        resume_token=str(args["resume_token"]) if args.get("resume_token") else None,
     )
     if res.get("file_not_found"):
         return _text_result({"error": f"File not found: {target}"}, is_error=True)
@@ -661,8 +677,8 @@ def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
 def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None = None) -> dict[str, Any]:
     params = dict(args or {})
     state = str(params.get("state") or "awaiting_human").strip().lower()
-    if state not in ("awaiting_human", "done", "cancelled", "all"):
-        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, or all."}, is_error=True)
+    if state not in ("awaiting_human", "done", "cancelled", "rejected", "all"):
+        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, rejected, or all."}, is_error=True)
     source = str(params.get("source") or "").strip() or None
     if store is None and not db_location().path.is_file():
         return _text_result({"gates": []})

@@ -581,6 +581,9 @@ def extract_target(
     http_fetch=None,
     read_pdf_fn=None,
     html_parser: str | None = None,
+    safety_policy: str = "auto",
+    resume_token: str | None = None,
+    classifier: Any = None,
 ) -> dict:
     """Fetch a URL or read a local file and extract fields/grep/tables/text.
 
@@ -597,11 +600,119 @@ def extract_target(
     from urllib.parse import urlsplit
     from . import archive as _archive
     from . import browser as _browser
+    from . import gates as _gates
+    from . import safety as _safety
     from .env import env_get
     from . import http as _http
     from . import pdf as _pdf
     from .limits import bucket_for_url
-    from .results import AccessBlocker, Blocker, Coverage, RateLimited
+    from .results import AccessBlocker, Blocker, Coverage, GateType, Held, RateLimited
+
+    if resume_token:
+        job = store.get_job(str(resume_token).strip())
+        jp = (job.get("payload") or {}) if job else {}
+        if not job or jp.get("gate_type") != GateType.SAFETY_REVIEW.value:
+            return {
+                "outcome": AccessBlocker(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "bad-resume-token"}),
+                    mechanism=Blocker.WRONG_ID_TYPE,
+                    url=target,
+                    detail=f"No safety-review gate found for token {resume_token!r}.",
+                )
+            }
+        arch_ref = jp.get("archive_ref") or {}
+        red_flags = jp.get("redacted_mechanical_flags") or _safety.redact_mechanical_flags(
+            jp.get("mechanical_checks")
+        )
+        cls_trace = jp.get("classifier_trace")
+        if job["state"] == "awaiting_human":
+            return {
+                "outcome": Held(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "safety-quarantine"}),
+                    url=str(jp.get("url") or target),
+                    reason=str(jp.get("reason") or "Awaiting human safety review"),
+                    archive_ref=arch_ref,
+                    mechanical_flags=red_flags,
+                    classifier_trace=cls_trace,
+                    resume_token=job["token"],
+                    instructions=(
+                        f"Gate {job['token']} is still awaiting_human. "
+                        f"Review in `proviso gate ui` or `proviso gate review {job['token']} --approve`."
+                    ),
+                )
+            }
+        jres = job.get("result") or {}
+        if job["state"] != "done" or jres.get("verdict") != "approve":
+            return {
+                "outcome": Held(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "safety-rejected"}),
+                    url=str(jp.get("url") or target),
+                    reason="Capture was rejected by human safety review; do not rely on its text.",
+                    archive_ref=arch_ref,
+                    mechanical_flags=red_flags,
+                    classifier_trace=cls_trace,
+                    resume_token=job["token"],
+                    instructions="Archived raw bytes remain sealed as forensic evidence.",
+                )
+            }
+        ext_info = arch_ref.get("extracted") if isinstance(arch_ref.get("extracted"), dict) else {}
+        ext_path = Path(str(ext_info["path"])) if ext_info.get("path") else None
+        clean_doc = (
+            ext_path.read_text(encoding="utf-8", errors="replace")
+            if ext_path is not None and ext_path.is_file()
+            else str(jp.get("extracted_preview") or "")
+        )
+        payload: dict = {}
+        if grep_patterns:
+            payload["matches"] = grep(clean_doc, list(grep_patterns), is_html=False)
+        if want_ids:
+            payload["identifiers"] = identifiers(clean_doc, is_html=False)
+        if want_tables:
+            payload["tables"] = []
+        if want_text or not payload:
+            total_chars = len(clean_doc)
+            if max_chars and total_chars > max_chars:
+                payload["text"] = clean_doc[:max_chars]
+                payload["truncated"] = True
+                payload["returned_chars"] = max_chars
+            else:
+                payload["text"] = clean_doc
+                payload["truncated"] = False
+                payload["returned_chars"] = total_chars
+            payload["total_chars"] = total_chars
+        ret_chars = int(payload.get("returned_chars") or 0)
+        payload["mechanical_checks"] = red_flags
+        payload["what_was_cut"] = {
+            "raw_bytes": int(((arch_ref.get("raw") or {}) if isinstance(arch_ref.get("raw"), dict) else {}).get("bytes", 0) or 0),
+            "raw_chars": len(clean_doc),
+            "visible_chars": len(clean_doc),
+            "returned_chars": ret_chars,
+            "omitted_chrome_chars": 0,
+            "stripped_hidden_chars": int(red_flags.get("hidden_chars", 0) or 0),
+            "stripped_hidden_spans": int(red_flags.get("hidden_span_count", 0) or 0),
+            "truncated_chars": max(0, len(clean_doc) - ret_chars) if payload.get("truncated") else 0,
+            "truncated": bool(payload.get("truncated", False)),
+        }
+        payload["provenance"] = {
+            "human_safety_verified": True,
+            "safety_calibration_token": job["token"],
+            "safety_decided_at": jres.get("decided_at"),
+            "safety_operator_note": jres.get("note") or "",
+        }
+        return {
+            "outcome": None,
+            "payload": payload,
+            "raw": clean_doc,
+            "is_html": False,
+            "visible": len(clean_doc),
+            "pdf_provenance": None,
+            "render_backend": None,
+            "archived": arch_ref or None,
+            "stats": savings(clean_doc, json.dumps(payload, default=str)),
+        }
 
     fetch_fn = http_fetch or _http.fetch
     if read_pdf_fn is None:
@@ -755,18 +866,19 @@ def extract_target(
         p = Path(target).expanduser()
         if not p.exists():
             return {"file_not_found": target}
-        head = b""
         try:
-            with open(p, "rb") as fh:
-                head = fh.read(5)
+            raw_bytes = p.read_bytes()
         except OSError:
-            pass
+            raw_bytes = b""
+        head = raw_bytes[:5]
         if head.startswith(b"%PDF"):
             raw, pdf_provenance, pdf_blk = read_pdf_fn(p, target, allow_ocr, ocr_pages)
             if pdf_blk is not None:
                 return {"outcome": pdf_blk}
         else:
             raw = p.read_text(errors="replace")
+            if not raw_bytes:
+                raw_bytes = raw.encode("utf-8", errors="replace")
 
     is_html = (is_url or target.endswith((".html", ".htm"))) and not pdf_provenance
     payload: dict = {}
@@ -786,6 +898,88 @@ def extract_target(
     else:
         clean_doc, mechanical_checks, _ = inspect_and_strip_hidden(raw, is_html=False)
         visible = len(clean_doc.strip())
+
+    raw_sha256 = hashlib.sha256(raw_bytes or raw.encode("utf-8", errors="replace")).hexdigest()
+    eff_policy = (safety_policy or "auto").strip().lower()
+    if eff_policy not in ("auto", "strict", "off"):
+        eff_policy = "auto"
+
+    safety_verified_prov: dict[str, Any] | None = None
+    decision_trace: dict[str, Any] | None = None
+
+    if eff_policy != "off":
+        cal = store.get_safety_calibration(raw_sha256)
+        if cal is not None:
+            if cal["human_verdict"] == "approve":
+                safety_verified_prov = {
+                    "human_safety_verified": True,
+                    "safety_calibration_token": cal["token"],
+                    "safety_decided_at": cal["decided_at"],
+                    "safety_operator_note": cal["operator_note"],
+                }
+            elif cal["human_verdict"] == "reject":
+                if archived_rec is None and (raw_bytes or raw):
+                    try:
+                        archived_rec = _archive.archive_capture_triple(
+                            raw_bytes or raw.encode("utf-8", errors="replace"),
+                            _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
+                            target,
+                            "proviso:extract",
+                            extracted_text=clean_doc,
+                            screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
+                        )
+                    except OSError:
+                        archived_rec = None
+                return {
+                    "outcome": Held(
+                        query=target,
+                        coverage=Coverage(queried=["extract"], errored={"extract": "safety-rejected"}),
+                        url=target,
+                        reason="Capture previously rejected as adversarial by human safety review.",
+                        archive_ref=archived_rec or {},
+                        mechanical_flags=_safety.redact_mechanical_flags(mechanical_checks),
+                        classifier_trace=cal.get("classifier_trace"),
+                        resume_token=cal["token"],
+                        instructions="This capture was rejected as adversarial; raw bytes remain sealed in archive.",
+                    )
+                }
+        else:
+            decision = _safety.evaluate_safety(
+                clean_doc,
+                mechanical_checks,
+                policy=eff_policy,
+                classifier=classifier,
+            )
+            decision_trace = decision.classifier_trace
+            if decision.should_hold:
+                if archived_rec is None:
+                    try:
+                        archived_rec = _archive.archive_capture_triple(
+                            raw_bytes or raw.encode("utf-8", errors="replace"),
+                            _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
+                            target,
+                            "proviso:extract",
+                            extracted_text=clean_doc,
+                            screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
+                        )
+                    except OSError:
+                        archived_rec = {
+                            "capture_id": raw_sha256[:16],
+                            "raw": {"sha256": raw_sha256, "bytes": len(raw_bytes)},
+                        }
+                held = _gates.open_safety_gate(
+                    store,
+                    source="extract",
+                    url=target,
+                    query=target,
+                    reason=decision.reason,
+                    archive_ref=archived_rec,
+                    full_mechanical_checks=mechanical_checks,
+                    redacted_mechanical_flags=decision.redacted_mechanical_flags,
+                    classifier_trace=decision.classifier_trace,
+                    extracted_preview=clean_doc,
+                )
+                return {"outcome": held}
 
     if grep_patterns:
         payload["matches"] = grep(clean_doc, list(grep_patterns), is_html=False)
@@ -865,8 +1059,13 @@ def extract_target(
         "truncated": bool(payload.get("truncated", False)),
     }
 
-    if pdf_provenance:
-        payload["provenance"] = pdf_provenance
+    if pdf_provenance or safety_verified_prov:
+        prov = dict(pdf_provenance or {})
+        if safety_verified_prov:
+            prov.update(safety_verified_prov)
+        payload["provenance"] = prov
+    if decision_trace is not None:
+        payload["classifier_trace"] = decision_trace
     if render_backend:
         payload["render_backend"] = render_backend
 

@@ -116,6 +116,7 @@ Shell callers branch directly on exit code without parsing output:
 | `AccessBlocker` | `12` | Blocked (403, Cloudflare, Turnstile, JS-only SPA, bad option/ID) — **never an absence** |
 | `RateLimited` | `13` | Shared budget, spacing, 429 block, or dirty coverage — retry later |
 | `AwaitingHuman` | `14` | Public-records gate queued with `resume_token` (`proviso gate ui`) |
+| `Held` | `15` | Retrieved & hashed, quarantined by safety check (`proviso gate ui` / `proviso gate review`) |
 | Tool error | `< 10` | `1` exception, `2` usage error, `3` no local record, `70` internal error |
 
 ---

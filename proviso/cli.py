@@ -13,7 +13,7 @@ from dataclasses import replace
 from typing import Any
 
 from . import __version__, version_banner
-from .core.results import AccessBlocker, AwaitingHuman, Blocker, Hit, RateLimited, VerifiedAbsence
+from .core.results import AccessBlocker, AwaitingHuman, Blocker, Held, Hit, RateLimited, VerifiedAbsence
 from .core.store import Store
 from .core.limits import Limiter
 
@@ -27,6 +27,7 @@ EXIT_VERIFIED_ABSENCE = 11
 EXIT_ACCESS_BLOCKER = 12
 EXIT_RATE_LIMITED = 13
 EXIT_AWAITING_HUMAN = 14
+EXIT_HELD = 15
 
 EXIT_BY_OUTCOME = {
     Hit: EXIT_HIT,
@@ -34,6 +35,7 @@ EXIT_BY_OUTCOME = {
     AccessBlocker: EXIT_ACCESS_BLOCKER,
     RateLimited: EXIT_RATE_LIMITED,
     AwaitingHuman: EXIT_AWAITING_HUMAN,
+    Held: EXIT_HELD,
 }
 
 
@@ -150,6 +152,20 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
             print(f"gate:  {outcome.gate_type.value}")
             print(f"url:   {outcome.url}")
             print(f"token: {outcome.resume_token}")
+            print(f"\n{outcome.instructions}")
+        elif isinstance(outcome, Held):
+            cap_id = (outcome.archive_ref or {}).get("capture_id", "")
+            print(f"HELD (safety quarantine)  reason={outcome.reason}")
+            print(f"url:        {outcome.url}")
+            print(f"token:      {outcome.resume_token}")
+            if cap_id:
+                print(f"capture_id: {cap_id}")
+            if outcome.mechanical_flags:
+                print(
+                    f"flags:      {outcome.mechanical_flags.get('hidden_span_count', 0)} span(s), "
+                    f"{outcome.mechanical_flags.get('hidden_chars', 0)} hidden char(s) "
+                    f"({', '.join(outcome.mechanical_flags.get('mechanisms') or [])})"
+                )
             print(f"\n{outcome.instructions}")
     return EXIT_BY_OUTCOME.get(type(outcome), EXIT_INTERNAL_ERROR)
 
@@ -537,7 +553,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     g = sub.add_parser("gate", help="humanomation: list, inspect, resume, and cancel human gates")
     gs = g.add_subparsers(dest="gate_cmd", required=True)
     gl = gs.add_parser("list", help="list gate jobs (default: awaiting_human)")
-    gl.add_argument("--state", choices=["awaiting_human", "done", "cancelled", "all"],
+    gl.add_argument("--state", choices=["awaiting_human", "done", "cancelled", "rejected", "all"],
                     default="awaiting_human", help="filter gates by state (default: awaiting_human)")
     gl.add_argument("--source", default=None, help="optional source filter")
     gg = gs.add_parser("get", help="inspect a gate job by resume_token")
@@ -546,6 +562,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     gu.add_argument("--port", type=int, default=8787)
     gu.add_argument("--no-open", action="store_true", help="print the URL, do not launch a browser")
     gr = gs.add_parser("resume"); gr.add_argument("token"); gr.add_argument("--file", action="append")
+    grev = gs.add_parser("review", help="approve or reject a Held SAFETY_REVIEW gate by token")
+    grev.add_argument("token", help="SAFETY_REVIEW gate resume_token")
+    grev_grp = grev.add_mutually_exclusive_group(required=True)
+    grev_grp.add_argument("--approve", action="store_true", help="approve stripped text and mark capture human-verified")
+    grev_grp.add_argument("--reject", action="store_true", help="reject capture as adversarial")
+    grev.add_argument("--note", default="", help="optional operator calibration note")
     gc = gs.add_parser("cancel", help="dismiss one gate by token, or bulk-cancel by --older-than / --source")
     gc.add_argument("token", nargs="?", default=None, help="gate token to cancel")
     gc.add_argument("--older-than", dest="older_than",
@@ -568,6 +590,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                     help="do not OCR a scanned PDF; report it as unreadable instead")
     ex.add_argument("--ocr-pages", type=int, default=50,
                     help="page cap when OCR is used (default 50)")
+    ex.add_argument("--safety-policy", choices=["auto", "strict", "off"], default="auto",
+                    help="quarantine policy for suspect/hidden text (default: auto)")
+    ex.add_argument("--resume-token", default=None,
+                    help="release human-verified stripped text from an approved SAFETY_REVIEW token")
 
     rec = sub.add_parser("record", help="fetch the FULL upstream record behind a result")
     rec.add_argument("record_id", nargs="?",
@@ -1358,6 +1384,17 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     return EXIT_NO_LOCAL_DATA
                 print(f"Cancelled {len(cancelled)} gate(s): {', '.join(cancelled)}")
             return 0
+        if a.gate_cmd == "review":
+            verdict = "approve" if a.approve else "reject"
+            rev_obj, err = gates.review_safety_gate(store, a.token, verdict=verdict, note=a.note)
+            if err:
+                print(f"gate review: {err}", file=sys.stderr)
+                return EXIT_NO_LOCAL_DATA if "no gate" in err else EXIT_USAGE
+            if a.json:
+                print(json.dumps(rev_obj, indent=2))
+            else:
+                print(f"Safety review recorded ({rev_obj['verdict']} -> state={rev_obj['state']}) for {a.token}")
+            return 0
         res, err = gates.resume(store, a.token, a.file or [])
         if err:
             print(f"ERROR: {err}"); return EXIT_INTERNAL_ERROR
@@ -1389,6 +1426,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             min_visible_chars=EXTRACT_MIN_VISIBLE_CHARS,
             http_fetch=_fetch,
             read_pdf_fn=_read_pdf,
+            safety_policy=a.safety_policy,
+            resume_token=a.resume_token,
         )
         if res.get("file_not_found"):
             print(f"extract: file not found: {res['file_not_found']}", file=sys.stderr)
