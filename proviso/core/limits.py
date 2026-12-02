@@ -574,7 +574,7 @@ class Limiter:
         return kind in ("busy", "spacing", "blocked", "backoff")
 
     def reserve(self, source: str, *, wait_s: float | None = None,
-                honor_backoff: bool = True) -> tuple[bool, float | None, str]:
+                honor_backoff: bool = True, wait_spacing: bool = False) -> tuple[bool, float | None, str]:
         """Atomically claim one call. (allowed, retry_after_s, reason).
 
         This is the gate every fetch must pass. By default it never sleeps and
@@ -597,7 +597,7 @@ class Limiter:
         p = self.policy(source)
         budget = max(self.wait_max_s, wait_s or 0.0)
         deadline = time.monotonic() + budget
-        spacing_retry_left = self.wait_for_spacing
+        spacing_retries_left = 3 if (self.wait_for_spacing or wait_spacing) else 0
 
         while True:
             allowed, retry, why, kind = self._attempt(source, p, honor_backoff)
@@ -608,11 +608,12 @@ class Limiter:
                 jitter = random.uniform(0.0, min(2.0, 0.1 + 0.25 * retry))
                 time.sleep(min(left, retry + jitter))
                 continue
-            # `--wait` alone: retry once after a SHORT spacing wait.
-            if (spacing_retry_left and kind == "spacing" and retry is not None
+            # Spacing retry with anti-herd jitter, bounded by MAX_SPACING_WAIT_S
+            if (spacing_retries_left > 0 and kind == "spacing" and retry is not None
                     and retry <= self.MAX_SPACING_WAIT_S):
-                spacing_retry_left = False
-                time.sleep(retry)
+                spacing_retries_left -= 1
+                jitter = random.uniform(0.0, min(0.2, 0.25 * retry))
+                time.sleep(min(self.MAX_SPACING_WAIT_S, retry + jitter))
                 continue
             return False, retry, why
 
@@ -651,9 +652,12 @@ class Limiter:
                 u = max(full, key=lambda u: u["reopens_in_s"] or 0)
                 refused = (f"{u['used']}/{u['max']} in the {int(u['window_s'])}s window, "
                            f"reopens in {int(u['reopens_in_s'] or 0) + 1}s")
+        cap_60 = next((mc for ws, mc in p.windows if ws == 60), None)
+        contention = self.store.recent_call_telemetry(source, now=now, capacity_60s=cap_60)
         return {
             "source": source,
             "usage": usage,
+            "contention": contention,
             "session": session,
             "min_interval_s": p.min_interval_s,
             "blocked_until": until or None,

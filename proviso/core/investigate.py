@@ -305,7 +305,7 @@ def _run_single_source_with_store(
                 query, by_recipient=by_rec, award_types=award_types,
                 date_from=date_from, date_to=date_to, agency=agency,
                 max_pages=int(ex.get("max_pages") or 10),
-                store=store, limiter=limiter,
+                store=store, limiter=limiter, use_cache=use_cache,
             )
         return usaspending.search(
             query, by_recipient=by_rec, award_types=award_types,

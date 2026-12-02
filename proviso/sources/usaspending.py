@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import re
 import time
 from urllib.parse import quote
@@ -483,7 +484,7 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                date_from: str | None = None, date_to: str | None = None,
                agency: str | None = None,
                max_pages: int = 10, store: Store | None = None,
-               limiter: Limiter | None = None):
+               limiter: Limiter | None = None, use_cache: bool = True):
     """Sum Award Amount across pages."""
     blocked = _solicitation_blocker(query, f"{API}/search/spending_by_award/")
     if blocked:
@@ -494,67 +495,118 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
         inst = _piid_instrument(query)
         if inst in _IDV_INSTRUMENTS and award_types is None:
             types = list(IDV_TYPES)
+        ag = resolve_agency(agency)
+        flt = _filters(query, by_recipient, types, date_from, date_to, agency=agency)
+        sort_spec = (
+            {"sort": "Award Amount", "order": "desc"}
+            if set(types) & set(CONTRACT_TYPES + IDV_TYPES)
+            else {"sort": "Award ID", "order": "desc"}
+        )
+
+        def _page_cache_key(pno: int) -> str:
+            return cache_key(
+                SOURCE,
+                query,
+                mode="dollar_sum_page",
+                recipient=by_recipient,
+                types=",".join(types),
+                date_from=date_from or "",
+                date_to=date_to or "",
+                agency=(ag["name"] if ag else ""),
+                sort=sort_spec["sort"],
+                page=pno,
+            )
+
         total = 0.0
         n = 0
         seen_rows = 0
         unpriced = 0
+        cache_hits = 0
+        oldest_cached_at: float | None = None
         page = 1
         more = False
         recipients: set[str] = set()
         while page <= max_pages:
-            allowed, retry, why = limiter.reserve(SOURCE)
-            if not allowed:
-                if retry and retry <= 5 and "min interval" in why:
-                    time.sleep(retry)
+            rows = None
+            from_cache = False
+            if use_cache:
+                entry = store.get_entry(_page_cache_key(page), with_meta=True)
+                if entry is not None and isinstance(entry[0], dict) and "rows" in entry[0]:
+                    rows = entry[0]["rows"]
+                    more = bool(entry[0].get("has_next"))
+                    from_cache = True
+                    cache_hits += 1
+                    oldest_cached_at = entry[1] if oldest_cached_at is None else min(oldest_cached_at, entry[1])
+
+            if not from_cache:
+                if page > 1 and isinstance(limiter, Limiter):
+                    allowed, retry, why = limiter.reserve(SOURCE, wait_spacing=True)
+                else:
                     allowed, retry, why = limiter.reserve(SOURCE)
                 if not allowed:
-                    return RateLimited(
-                        query=query,
-                        coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                        source=SOURCE, retry_after_s=int(retry) if retry else None,
-                        detail=(f"{why} -- summed {n} awards across {page-1} page(s) before "
-                                "stopping. This is a PARTIAL sum; do not report it as a total."))
-            data, err = _post("/search/spending_by_award/", {
-                "filters": _filters(query, by_recipient, types, date_from, date_to, agency=agency),
-                "fields": ["Award ID", "Recipient Name", "Award Amount"],
-                "limit": 100, "page": page,
-                **({"sort": "Award Amount", "order": "desc"}
-                   if set(types) & set(CONTRACT_TYPES + IDV_TYPES)
-                   else {"sort": "Award ID", "order": "desc"})})
-            limiter.note_outcome(SOURCE, err)
-            if err:
-                kind, detail = err
-                if kind == "rate":
-                    from ..core.http import retry_after_seconds
-                    return RateLimited(
-                        query=query,
-                        coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                        source=SOURCE,
-                        retry_after_s=retry_after_seconds(detail),
-                        detail=f"HTTP 429 (Retry-After: {detail})",
+                    pages_done = page - 1
+                    live_pages = pages_done - cache_hits
+                    resume_hint = (
+                        f"; pages 1..{pages_done} are cached so retry resumes at page {page}"
+                        if use_cache and pages_done > 0 else ""
                     )
-                if kind == "timeout":
+                    return RateLimited(
+                        query=query,
+                        coverage=Coverage(
+                            queried=[SOURCE],
+                            rate_limited=[SOURCE],
+                            cache_hits=cache_hits,
+                        ),
+                        source=SOURCE,
+                        retry_after_s=math.ceil(retry) if retry else None,
+                        detail=(
+                            f"{why} -- summed {n} awards across {pages_done} page(s) "
+                            f"({cache_hits} cached, {live_pages} live) before stopping{resume_hint}. "
+                            "This is a PARTIAL sum; do not report it as a total."
+                        ),
+                    )
+                data, err = _post("/search/spending_by_award/", {
+                    "filters": flt,
+                    "fields": ["Award ID", "Recipient Name", "Award Amount"],
+                    "limit": 100, "page": page,
+                    **sort_spec,
+                })
+                limiter.note_outcome(SOURCE, err)
+                if err:
+                    kind, detail = err
+                    if kind == "rate":
+                        from ..core.http import retry_after_seconds
+                        return RateLimited(
+                            query=query,
+                            coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE], cache_hits=cache_hits),
+                            source=SOURCE,
+                            retry_after_s=retry_after_seconds(detail),
+                            detail=f"HTTP 429 (Retry-After: {detail})",
+                        )
+                    if kind == "timeout":
+                        return AccessBlocker(
+                            query=query,
+                            coverage=Coverage(queried=[SOURCE], errored={SOURCE: "timeout"}, cache_hits=cache_hits),
+                            mechanism=Blocker.TIMEOUT,
+                            url=f"{API}/search/spending_by_award/",
+                            detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
+                        )
+                    return AccessBlocker(query=query,
+                                         coverage=Coverage(queried=[SOURCE], errored={SOURCE: kind}, cache_hits=cache_hits),
+                                         mechanism=Blocker.SERVER_ERROR,
+                                         url=f"{API}/search/spending_by_award/", detail=detail)
+                try:
+                    rows = json_rows(data, "results", total_key=None)
+                except ValueError as e:
                     return AccessBlocker(
                         query=query,
-                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "timeout"}),
-                        mechanism=Blocker.TIMEOUT,
+                        coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}, cache_hits=cache_hits),
+                        mechanism=Blocker.SERVER_ERROR,
                         url=f"{API}/search/spending_by_award/",
-                        detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
-                    )
-                return AccessBlocker(query=query,
-                                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: kind}),
-                                     mechanism=Blocker.SERVER_ERROR,
-                                     url=f"{API}/search/spending_by_award/", detail=detail)
-            try:
-                rows = json_rows(data, "results", total_key=None)
-            except ValueError as e:
-                return AccessBlocker(
-                    query=query,
-                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
-                    mechanism=Blocker.SERVER_ERROR,
-                    url=f"{API}/search/spending_by_award/",
-                    detail=f"payload shape changed ({e}) -- NOT an absence.")
-            seen_rows += len(rows)
+                        detail=f"payload shape changed ({e}) -- NOT an absence.")
+                more = bool((data.get("page_metadata") or {}).get("hasNext"))
+
+            page_priced = 0
             for r in rows:
                 if not isinstance(r, dict):
                     unpriced += 1
@@ -563,16 +615,35 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                 if isinstance(v, (int, float)):
                     total += v
                     n += 1
+                    page_priced += 1
                 else:
                     unpriced += 1
                 if r.get("Recipient Name"):
                     recipients.add(r["Recipient Name"])
-            more = bool((data.get("page_metadata") or {}).get("hasNext"))
+            seen_rows += len(rows)
+
+            if not from_cache and use_cache:
+                bad_page = (bool(rows) and page_priced == 0) or (not rows and more)
+                if not bad_page:
+                    store.put(
+                        _page_cache_key(page),
+                        SOURCE,
+                        {"rows": list(rows), "has_next": more},
+                        ttl_s=86400,
+                    )
+
             if not more:
                 break
             page += 1
 
-        cov = Coverage(queried=[SOURCE], responsive=[SOURCE], indexes=["n/a"])
+        cache_age_s = round(time.time() - oldest_cached_at, 1) if oldest_cached_at is not None else None
+        cov = Coverage(
+            queried=[SOURCE],
+            responsive=[SOURCE],
+            indexes=["n/a"],
+            cache_hits=cache_hits,
+            cache_age_s=cache_age_s,
+        )
         if not n:
             if seen_rows:
                 return AccessBlocker(

@@ -593,8 +593,12 @@ class Store:
                 spans.append(float(w_s))
 
             if spans:
-                select_exprs = ["MAX(at)"]
-                sql_args: list[float | str] = []
+                select_exprs = [
+                    "MAX(at)",
+                    "COUNT(CASE WHEN at > ? THEN 1 END)",
+                    "COUNT(CASE WHEN at > ? THEN 1 END)",
+                ]
+                sql_args: list[float | str] = [now - 10.0, now - 60.0]
                 if session_max is not None:
                     s_cut = now - session_window_s
                     select_exprs.append("COUNT(CASE WHEN at > ? THEN 1 END)")
@@ -606,10 +610,13 @@ class Store:
                     select_exprs.append("MIN(CASE WHEN at > ? THEN at END)")
                     sql_args.extend([w_cut, w_cut])
 
+                max_lookback = max([*spans, 60.0])
                 sql = f"SELECT {', '.join(select_exprs)} FROM calls WHERE source = ? AND at > ?"
-                sql_args.extend([source, now - max(spans)])
+                sql_args.extend([source, now - max_lookback])
                 stats = self.conn.execute(sql, sql_args).fetchone()
-                idx = 1
+                c10 = int(stats[1] or 0)
+                c60 = int(stats[2] or 0)
+                idx = 3
 
                 if min_interval_s > 0:
                     last = stats[0] if stats and stats[0] else None
@@ -617,7 +624,8 @@ class Store:
                         self.conn.execute("ROLLBACK")
                         return False, round(min_interval_s - gap, 3), (
                             f"{source}: min interval {min_interval_s}s "
-                            f"({round(min_interval_s - gap, 2)}s remaining)"), "spacing"
+                            f"({round(min_interval_s - gap, 2)}s remaining; "
+                            f"recent velocity: {c10} in 10s, {c60} in 60s)"), "spacing"
 
                 if session_max is not None:
                     used = int(stats[idx] or 0)
@@ -641,7 +649,8 @@ class Store:
                         if worst is None or retry > worst[0]:
                             worst = (
                                 retry,
-                                f"{source}: {prior_count}/{max_calls} calls in {int(window_s)}s window",
+                                f"{source}: {prior_count}/{max_calls} calls in {int(window_s)}s window "
+                                f"(reopens in {round(retry, 1)}s; recent velocity: {c10} in 10s, {c60} in 60s)",
                                 f"window:{window_s:g}",
                             )
                 if worst is not None:
@@ -691,6 +700,38 @@ class Store:
             "SELECT MIN(at) FROM calls WHERE source=? AND at > ?",
             (source, time.time() - window_s)).fetchone()
         return row[0] if row and row[0] else None
+
+    def recent_call_telemetry(
+        self,
+        source: str,
+        *,
+        now: float | None = None,
+        capacity_60s: int | None = None,
+    ) -> dict:
+        """Read-only call velocity in the shared ledger over the last 10s and 60s."""
+        t_now = time.time() if now is None else now
+        rows = self.conn.execute(
+            "SELECT at FROM calls WHERE source=? AND at > ? ORDER BY at ASC",
+            (source, t_now - 60.0),
+        ).fetchall()
+        ts = [float(r[0]) for r in rows]
+        c60 = len(ts)
+        c10 = sum(1 for t in ts if t > t_now - 10.0)
+        last_age = round(max(0.0, t_now - ts[-1]), 2) if ts else None
+        if c60 == 0:
+            regime = "idle"
+        elif capacity_60s is not None and c60 >= capacity_60s:
+            regime = "saturated"
+        elif c10 >= 5 or (c60 >= 4 and c10 >= max(3, (c60 + 1) // 2)):
+            regime = "burst"
+        else:
+            regime = "steady"
+        return {
+            "calls_last_10s": c10,
+            "calls_last_60s": c60,
+            "last_call_age_s": last_age,
+            "regime": regime,
+        }
 
     # ---- jobs (incl. humanomation gates, spec P8) --------------------------
     def create_job(self, source: str, state: str, payload: dict) -> str:

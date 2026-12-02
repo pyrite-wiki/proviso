@@ -142,6 +142,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 print("hint:      local politeness spacing between calls -- pass --wait or --wait-max 5 to wait automatically.")
             elif (outcome.detail or "").startswith("HTTP 429"):
                 print("origin:    upstream HTTP 429 response (recorded as a shared block in `proviso limits`).")
+            elif "recent velocity:" in det_low:
+                print("hint:      shared local budget window saturated -- pass --wait-max N or inspect `proviso limits`.")
             print("\nTOOLING-LIMITED NEGATIVE -- explicitly NOT content-exhausted. Retry.")
         elif isinstance(outcome, AwaitingHuman):
             print(f"gate:  {outcome.gate_type.value}")
@@ -347,7 +349,8 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
                      else usa.AWARD_GROUPS[a.group])
             return _emit(usa.dollar_sum(a.query, by_recipient=not a.keywords, award_types=types,
                                         date_from=a.date_from, date_to=a.date_to, agency=a.agency,
-                                        max_pages=a.max_pages, store=store, limiter=limiter), a.json)
+                                        max_pages=a.max_pages, store=store, limiter=limiter,
+                                        use_cache=use_cache), a.json)
         if a.count:
             types = usa.ALL_AWARD_TYPES if a.all_types else usa.CONTRACT_TYPES
             return _emit(usa.counts(a.query, by_recipient=not a.keywords, award_types=types,
@@ -1829,6 +1832,9 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             for r in rows:
                 print(f"\n{r['source']}")
                 print(f"  usage:     {', '.join(r['windows'])}")
+                c = r.get("contention") or {}
+                if c.get("calls_last_60s", 0) > 0:
+                    print(f"  velocity:  {c['calls_last_10s']} in 10s, {c['calls_last_60s']} in 60s ({c['regime']})")
                 if r["session"]:
                     ss = r["session"]
                     print(f"  session:   {ss['used']}/{ss['max']} per {int(ss['window_s'])}s")
