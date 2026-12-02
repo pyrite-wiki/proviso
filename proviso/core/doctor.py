@@ -181,6 +181,18 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         cmd: shutil.which(cmd)
         for cmd in ("pdftotext", "pdftoppm", "tesseract", "curl")
     }
+    pypdf_ok = importlib.util.find_spec("pypdf") is not None
+    ocr_missing = [cmd for cmd in ("pdftoppm", "tesseract") if not binaries[cmd]]
+    pdf_info = {
+        "embedded_text_ready": bool(binaries["pdftotext"] or pypdf_ok),
+        "embedded_text_backend": (
+            "pdftotext" if binaries["pdftotext"] else ("pypdf" if pypdf_ok else None)
+        ),
+        "pdftotext_installed": bool(binaries["pdftotext"]),
+        "pypdf_installed": pypdf_ok,
+        "scanned_ocr_ready": len(ocr_missing) == 0,
+        "ocr_missing_binaries": ocr_missing,
+    }
 
     browser_info = {
         "playwright_installed": importlib.util.find_spec("playwright") is not None,
@@ -224,10 +236,21 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             f"Archive issues detected ({len(archive_health['missing'])} missing, "
             f"{len(archive_health['mismatched'])} hash-mismatched); inspect with `proviso archive verify`."
         )
-    if not binaries["pdftotext"]:
-        notes.append("pdftotext not found; install poppler (`brew install poppler`) for PDF text extraction.")
-    if not binaries["tesseract"]:
-        notes.append("tesseract not found; install tesseract (`brew install tesseract`) for scanned PDF OCR.")
+    if not binaries["pdftotext"] and pypdf_ok:
+        notes.append(
+            "Embedded PDF text uses pure-Python pypdf; install poppler (`brew install poppler` / "
+            "`apt-get install poppler-utils`) for faster C++ pdftotext extraction on large filings."
+        )
+    elif not binaries["pdftotext"] and not pypdf_ok:
+        notes.append(
+            "Neither pdftotext nor pypdf found; install `pypdf` or poppler (`brew install poppler`) "
+            "for embedded PDF text extraction."
+        )
+    if ocr_missing:
+        notes.append(
+            f"Scanned-PDF OCR unavailable (missing: {', '.join(ocr_missing)}); install via "
+            "`brew install poppler tesseract` or `sudo apt-get install poppler-utils tesseract-ocr`."
+        )
     if active_provider == "mwmbl":
         notes.append("Web backend is keyless Mwmbl; set BRAVE_API_KEY, SERPER_API_KEY, or TAVILY_API_KEY for commercial breadth.")
     if open_gates:
@@ -296,6 +319,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             "bulk_dirs": bulk_dirs,
         },
         "binaries": binaries,
+        "pdf": pdf_info,
         "browser": browser_info,
         "limits": {
             "overrides_loaded": overrides_loaded,
@@ -354,6 +378,18 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"{k}={'ok' if v else 'missing'}" for k, v in report["binaries"].items()
     )
     lines.append(f"binaries: {bins}")
+    pdf_cap = report.get("pdf") or {}
+    emb = (
+        f"ok ({pdf_cap.get('embedded_text_backend')})"
+        if pdf_cap.get("embedded_text_ready")
+        else "missing"
+    )
+    ocr_cap = (
+        "ok (pdftoppm+tesseract)"
+        if pdf_cap.get("scanned_ocr_ready")
+        else f"missing ({', '.join(pdf_cap.get('ocr_missing_binaries') or [])})"
+    )
+    lines.append(f"pdf:      embedded_text={emb} | scanned_ocr={ocr_cap}")
     br = report["browser"]
     lines.append(
         f"browser:  playwright={'installed' if br['playwright_installed'] else 'not installed'}, "

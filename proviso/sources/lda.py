@@ -197,7 +197,14 @@ def search(client_name: str | None = None, registrant_name: str | None = None,
         params.append(("page_size", str(page_size)))
         first_url = f"{API}/filings/?{urlencode(params)}"
 
-        from ..core.http import fetch as http_fetch
+        from ..core.http import DEFAULT_TRANSPORT, active_transport, fetch as http_fetch
+
+        eff_tx = active_transport()
+        fetch_call = (
+            eff_tx.get
+            if (eff_tx is not None and eff_tx is not DEFAULT_TRANSPORT)
+            else http_fetch
+        )
 
         filings: list[dict] = []
         pages_read = 0
@@ -219,7 +226,7 @@ def search(client_name: str | None = None, registrant_name: str | None = None,
                         detail=(f"{why} -- read {pages_read} page(s) before stopping. "
                                 "This is a PARTIAL read; do not report an absence from it."))
 
-            body, blocked = http_fetch(url, source=SOURCE, query=query)
+            body, blocked = fetch_call(url, source=SOURCE, query=query)
             limiter.note_outcome(SOURCE, blocked)
             if blocked:
                 blocked.coverage = Coverage(queried=[SOURCE], errored={SOURCE: "blocked"},

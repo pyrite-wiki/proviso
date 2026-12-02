@@ -6,6 +6,8 @@ procurement domain and fell back to raw HTTP in its absence.
 import pathlib
 import tempfile
 
+import pytest
+
 from proviso.core.limits import Limiter
 from proviso.core.results import Hit, RateLimited, VerifiedAbsence
 from proviso.core.store import Store
@@ -77,10 +79,29 @@ def test_a_server_error_is_never_an_absence(monkeypatch):
     assert not isinstance(out, VerifiedAbsence)
 
 
-def test_timeouts_are_rate_limited_not_blocked(monkeypatch):
+def test_timeouts_return_access_blocker_not_rate_limited(monkeypatch):
+    """#33: timeouts classify as AccessBlocker(Blocker.TIMEOUT), never RateLimited or VerifiedAbsence."""
+    from proviso.core.results import AccessBlocker, Blocker, VerifiedAbsence
     monkeypatch.setattr(usa, "_post", lambda p, b, timeout=45.0: (None, ("timeout", "slow")))
     s, L = _kit()
-    assert isinstance(usa.counts("x", store=s, limiter=L), RateLimited)
+    for out in (usa.counts("x", store=s, limiter=L), usa.dollar_sum("x", store=s, limiter=L)):
+        assert isinstance(out, AccessBlocker)
+        assert not isinstance(out, RateLimited)
+        assert not isinstance(out, VerifiedAbsence)
+        assert out.mechanism is Blocker.TIMEOUT
+        assert out.is_wall is False
+        assert out.escalate_to_browser is False
+    # `detail` preserves Blocker.TIMEOUT too (fresh Store so prior failures don't enter backoff)
+    s2, L2 = _kit()
+    monkeypatch.setattr(
+        "proviso.core.http.fetch",
+        lambda url, **kw: (
+            None,
+            AccessBlocker(query=kw.get("query", ""), mechanism=Blocker.TIMEOUT, url=url, detail="timeout: read"),
+        ),
+    )
+    out_det = usa.detail("12345", store=s2, limiter=L2)
+    assert isinstance(out_det, AccessBlocker) and out_det.mechanism is Blocker.TIMEOUT
 
 
 def test_award_groups_are_never_mixed_on_a_listing():
@@ -456,3 +477,98 @@ def test_mixed_award_groups_refused_before_a_ledger_slot_is_spent(monkeypatch):
     assert "one group at a time" in out.detail
     assert not called, "a refused call still hit the network"
     assert s.count_calls("usaspending", 60.0) == 0, "a refused call spent a ledger slot"
+
+
+def test_dollar_sum_resumes_from_cached_pages_after_mid_run_rate_limit(monkeypatch):
+    """#34: mid-run RateLimited caches fetched pages 1..3 so follow-up resumes cleanly at page 4."""
+    pages_fetched: list[int] = []
+
+    def _fake_post(path, body, timeout=45.0):
+        pg = body["page"]
+        pages_fetched.append(pg)
+        return {
+            "results": [{"Award ID": f"A-{pg}", "Recipient Name": "ACME CORP", "Award Amount": 100.0 * pg}],
+            "page_metadata": {"hasNext": pg < 5},
+        }, None
+
+    monkeypatch.setattr(usa, "_post", _fake_post)
+    s, _ = _kit()
+
+    class _BudgetLimiter:
+        def __init__(self, allow_n: int):
+            self.rem = allow_n
+        def reserve(self, source):
+            if self.rem > 0:
+                self.rem -= 1
+                return True, None, ""
+            return False, 12.0, "usaspending: 3/3 calls in 60s window"
+        def note_outcome(self, source, err):
+            pass
+
+    out1 = usa.dollar_sum("ACME", max_pages=5, store=s, limiter=_BudgetLimiter(3), use_cache=True)
+    assert isinstance(out1, RateLimited)
+    assert pages_fetched == [1, 2, 3]
+    assert "resumes at page 4" in out1.detail
+
+    pages_fetched.clear()
+    out2 = usa.dollar_sum("ACME", max_pages=5, store=s, limiter=_BudgetLimiter(2), use_cache=True)
+    assert isinstance(out2, Hit)
+    assert pages_fetched == [4, 5]
+    assert out2.coverage.cache_hits == 3
+    assert out2.results[0].meta["dollar_total"] == 1500.0
+    assert out2.results[0].meta["awards_summed"] == 5
+
+
+def test_dollar_sum_raising_max_pages_and_no_cache(monkeypatch):
+    """#34: raising max_pages reuses earlier cached pages; use_cache=False bypasses cache."""
+    seen: list[int] = []
+
+    def _fake_post(path, body, timeout=45.0):
+        pg = body["page"]
+        seen.append(pg)
+        return {
+            "results": [{"Award ID": f"B-{pg}", "Recipient Name": "BETA LLC", "Award Amount": 50.0}],
+            "page_metadata": {"hasNext": pg < 4},
+        }, None
+
+    monkeypatch.setattr(usa, "_post", _fake_post)
+    s, L = _kit()
+
+    r1 = usa.dollar_sum("BETA", max_pages=2, store=s, limiter=L, use_cache=True)
+    assert isinstance(r1, Hit) and seen == [1, 2]
+
+    seen.clear()
+    r2 = usa.dollar_sum("BETA", max_pages=4, store=s, limiter=L, use_cache=True)
+    assert isinstance(r2, Hit) and seen == [3, 4]
+    assert r2.coverage.cache_hits == 2
+    assert r2.results[0].meta["dollar_total"] == 200.0
+
+    seen.clear()
+    r3 = usa.dollar_sum("BETA", max_pages=4, store=s, limiter=L, use_cache=False)
+    assert isinstance(r3, Hit) and seen == [1, 2, 3, 4]
+    assert r3.coverage.cache_hits == 0
+
+
+@pytest.mark.real_spacing
+def test_dollar_sum_paces_multi_page_spacing_without_wait_flag(monkeypatch):
+    """#34: dollar_sum automatically paces 0.5s min_interval_s between pages 2..N without --wait."""
+    import proviso.core.limits as limits_mod
+
+    slept: list[float] = []
+    orig_sleep = limits_mod.time.sleep
+    monkeypatch.setattr(limits_mod.time, "sleep", lambda d: (slept.append(d), orig_sleep(d)))
+
+    def _fake_post(path, body, timeout=45.0):
+        pg = body["page"]
+        return {
+            "results": [{"Award ID": f"P-{pg}", "Recipient Name": "PACE CORP", "Award Amount": 10.0}],
+            "page_metadata": {"hasNext": pg < 2},
+        }, None
+
+    monkeypatch.setattr(usa, "_post", _fake_post)
+    s, L = _kit()
+    out = usa.dollar_sum("PACE", max_pages=2, store=s, limiter=L, use_cache=False)
+    assert isinstance(out, Hit)
+    assert out.results[0].meta["dollar_total"] == 20.0
+    assert slept and all(0.0 < d <= Limiter.MAX_SPACING_WAIT_S for d in slept)
+    assert s.count_calls("usaspending", 60.0) == 2

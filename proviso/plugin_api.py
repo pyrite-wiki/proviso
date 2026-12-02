@@ -17,7 +17,7 @@ from .core.bulk import (
     mark_bulk_indexed,
     open_index_db,
 )
-from .core.http import fetch, post_json
+from .core.http import DEFAULT_TRANSPORT, HttpTransport, Transport, fetch, post_json, use_transport
 from .core.limits import Limiter, Policy
 from .core.registry import (
     PACK_DESCRIPTIONS,
@@ -50,6 +50,8 @@ __all__ = [
     "AccessBlocker",
     "Arg",
     "AwaitingHuman",
+    "DEFAULT_TRANSPORT",
+    "HttpTransport",
     "PACK_DESCRIPTIONS",
     "Blocker",
     "Coverage",
@@ -63,6 +65,7 @@ __all__ = [
     "SOURCE_PACKS",
     "SourceSpec",
     "Store",
+    "Transport",
     "Unanswerable",
     "VerifiedAbsence",
     "absence_meta",
@@ -86,5 +89,6 @@ __all__ = [
     "run_source",
     "spec_bounds",
     "spec_from_manifest",
+    "use_transport",
     "verified_absence",
 ]

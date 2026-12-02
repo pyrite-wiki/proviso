@@ -18,9 +18,19 @@ parts that matter.
 """
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import inspect
 import re
+from typing import Any
+import warnings
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
+
+try:
+    from bs4 import XMLParsedAsHTMLWarning
+except ImportError:  # pragma: no cover
+    XMLParsedAsHTMLWarning = UserWarning  # type: ignore[misc,assignment]
 
 # Cheap, conservative estimate. Good enough to report savings honestly.
 CHARS_PER_TOKEN = 4
@@ -33,34 +43,352 @@ def est_tokens(s: str) -> int:
 
 _CHROME_TAGS = ("script", "style", "nav", "footer", "aside", "noscript", "svg")
 _IXBRL_HIDDEN_TAGS = ("ix:header", "ix:hidden", "ix:resources")
+_IXBRL_LOCAL_NAMES = frozenset({"header", "hidden", "resources"})
+
+
+def has_lxml() -> bool:
+    """Return True when `lxml` is importable for fast HTML/iXBRL parsing."""
+    return importlib.util.find_spec("lxml") is not None
+
+
+def default_html_parser() -> str:
+    """Return `'lxml'` when installed, else stdlib `'html.parser'`."""
+    return "lxml" if has_lxml() else "html.parser"
+
+
+def make_html_soup(html: str, *, parser: str | None = None) -> BeautifulSoup:
+    """Parse HTML/iXBRL using `lxml` HTML builder when available, with safe `html.parser` fallback.
+
+    Always uses an HTML treebuilder (`'lxml'` or `'html.parser'`), NEVER `'xml'` /
+    `'lxml-xml'`, so inline XBRL tags keep their `ix:*` names and malformed HTML
+    recovers cleanly. Strips embedded NUL bytes (`\\x00`) beforehand so libxml2 C
+    strings never truncate mid-document.
+    """
+    clean_html = html.replace("\x00", "") if "\x00" in html else html
+    chosen = parser or default_html_parser()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
+        if chosen == "lxml":
+            try:
+                return BeautifulSoup(clean_html, "lxml")
+            except Exception:
+                if parser == "lxml":
+                    raise
+                return BeautifulSoup(clean_html, "html.parser")
+        return BeautifulSoup(clean_html, chosen)
 
 
 def _clean_text_from_soup(soup: BeautifulSoup) -> str:
     """Extract readable text in place from an already-parsed soup, stripping chrome & iXBRL hidden tags."""
-    for tag in soup.find_all("header"):
+    # 1. Strip hidden iXBRL metadata blocks FIRST (before generic <header> inspection)
+    for tag in list(soup.find_all(True)):
+        if getattr(tag, "decomposed", False):
+            continue
+        tname = (tag.name or "").lower()
+        tprefix = (getattr(tag, "prefix", None) or "").lower()
+        if tname in _IXBRL_HIDDEN_TAGS or (tprefix == "ix" and tname in _IXBRL_LOCAL_NAMES):
+            tag.decompose()
+
+    # 2. Strip site-level <header> chrome while preserving <article>/<main>/<h1> headers
+    for tag in list(soup.find_all("header")):
         if getattr(tag, "decomposed", False):
             continue
         if tag.find_parent(["article", "main"]) is None and tag.find("h1") is None:
             tag.decompose()
-    for tag in soup(list(_CHROME_TAGS) + list(_IXBRL_HIDDEN_TAGS)):
-        tag.decompose()
+
+    # 3. Strip remaining non-prose chrome tags
+    for tag in list(soup.find_all(list(_CHROME_TAGS))):
+        if not getattr(tag, "decomposed", False):
+            tag.decompose()
+
     text = soup.get_text("\n")
     text = re.sub(r"[ \t]+", " ", text)
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
-def page_text(html: str, max_chars: int = 0) -> str:
+_CSS_DISPLAY_NONE_RE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|content-visibility\s*:\s*hidden)\b",
+    re.I,
+)
+_CSS_ZERO_OPACITY_FONT_RE = re.compile(
+    r"(?:^|;)\s*(?:opacity\s*:\s*0(?:\.0+)?(?![0-9.])|font-size\s*:\s*0(?:px|pt|em|rem|%|vh|vw)?(?![0-9.])|"
+    r"line-height\s*:\s*0(?![0-9.])|transform\s*:\s*scale\(\s*0\s*\))",
+    re.I,
+)
+_CSS_OFFSCREEN_RE = re.compile(
+    r"(?:^|;)\s*(?:left|top|text-indent|margin-left|margin-top)\s*:\s*-\d{3,}px",
+    re.I,
+)
+_CSS_ZERO_DIM_RE = re.compile(
+    r"(?:^|;)\s*(?:width|height|max-width|max-height)\s*:\s*0(?:px)?\b",
+    re.I,
+)
+_CSS_OVERFLOW_HIDDEN_RE = re.compile(r"(?:^|;)\s*overflow\s*:\s*hidden\b", re.I)
+_CSS_CLIP_RE = re.compile(
+    r"(?:^|;)\s*(?:clip\s*:\s*rect\(\s*0|clip-path\s*:\s*inset\(\s*100%)",
+    re.I,
+)
+_CSS_TRANSPARENT_COLOR_RE = re.compile(
+    r"(?:^|;)\s*color\s*:\s*(?:transparent|rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\))",
+    re.I,
+)
+_BENIGN_A11Y_CLASS_RE = re.compile(
+    r"\b(?:sr-only|visually-hidden|usa-skipnav|screen-reader-text)\b",
+    re.I,
+)
+_INJECTION_HINT_RE = re.compile(
+    r"(?:https?://|\b(?:ignore\s+(?:all\s+)?(?:prior|previous)\s+instructions|"
+    r"system\s*:|assistant\s*:|developer\s*:|exfiltrate|curl\b|wget\b)\b)",
+    re.I,
+)
+_UNI_TAG_BLOCK_RE = re.compile(r"[\U000E0000-\U000E007F]+")
+_UNI_BIDI_RE = re.compile(r"[\u202A-\u202E\u2066-\u2069]+")
+_UNI_ZW_RUN_RE = re.compile(r"[\u200B-\u200D\u2060\uFEFF]{3,}")
+_UNI_ZW_SINGLE_RE = re.compile(r"[\u200B-\u200D\u2060]")
+
+_NAMED_CSS_COLORS = {
+    "white": "#ffffff",
+    "black": "#000000",
+    "red": "#ff0000",
+    "green": "#008000",
+    "blue": "#0000ff",
+    "yellow": "#ffff00",
+    "gray": "#808080",
+    "grey": "#808080",
+    "silver": "#c0c0c0",
+}
+
+
+def _norm_css_color(val: str | None) -> str | None:
+    if not val:
+        return None
+    s = val.strip().lower().split("!", 1)[0].strip()
+    if s in _NAMED_CSS_COLORS:
+        return _NAMED_CSS_COLORS[s]
+    if re.fullmatch(r"#[0-9a-f]{3}", s):
+        return f"#{s[1]*2}{s[2]*2}{s[3]*2}"
+    if re.fullmatch(r"#[0-9a-f]{6}", s):
+        return s
+    m = re.fullmatch(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)", s)
+    if m:
+        r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is not None and float(m.group(4)) == 0.0:
+            return "transparent"
+        return f"#{min(255, r):02x}{min(255, g):02x}{min(255, b):02x}"
+    return s
+
+
+def _same_fg_bg_color(style: str) -> bool:
+    props: dict[str, str] = {}
+    for decl in style.split(";"):
+        if ":" not in decl:
+            continue
+        k, v = decl.split(":", 1)
+        props[k.strip().lower()] = v.strip()
+    fg = _norm_css_color(props.get("color"))
+    bg_raw = props.get("background-color") or props.get("background")
+    bg = _norm_css_color(bg_raw.split()[0] if bg_raw else None)
+    return bool(fg and bg and fg == bg)
+
+
+def _sanitized_preview(s: str, limit: int = 160) -> str:
+    cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", s)
+    return re.sub(r"\s+", " ", cleaned).strip()[:limit]
+
+
+def _decode_unicode_tags(s: str) -> str:
+    out: list[str] = []
+    for ch in s:
+        cp = ord(ch)
+        if 0xE0020 <= cp <= 0xE007E:
+            out.append(chr(cp - 0xE0000))
+    return "".join(out)
+
+
+def inspect_and_strip_hidden(
+    soup_or_text: BeautifulSoup | str,
+    *,
+    is_html: bool,
+    rendered_inner_text: str | None = None,
+    html_parser: str | None = None,
+    extract_tables: bool = False,
+) -> tuple[str, dict, list[list[list[str]]] | None]:
+    """Deterministically detect & strip hidden text from HTML or plain text.
+
+    Returns `(clean_text, mechanical_checks, parsed_tables_or_None)`.
+    """
+    mechanisms: set[str] = set()
+    quarantined_spans: list[dict] = []
+    hidden_span_count = 0
+    hidden_chars = 0
+    benign_a11y_spans = 0
+    parsed_tables: list[list[list[str]]] | None = None
+
+    def _record_span(mechanism: str, tag_name: str, raw_span_text: str) -> None:
+        nonlocal hidden_span_count, hidden_chars
+        mechanisms.add(mechanism)
+        hidden_span_count += 1
+        hidden_chars += len(raw_span_text)
+        if len(quarantined_spans) < 10:
+            quarantined_spans.append({
+                "mechanism": mechanism,
+                "tag": tag_name,
+                "chars": len(raw_span_text),
+                "sha256": hashlib.sha256(raw_span_text.encode("utf-8", errors="replace")).hexdigest(),
+                "preview": _sanitized_preview(raw_span_text),
+            })
+
+    if is_html:
+        soup = (
+            soup_or_text
+            if isinstance(soup_or_text, BeautifulSoup)
+            else make_html_soup(str(soup_or_text), parser=html_parser)
+        )
+        # 1. Strip iXBRL hidden taxonomy blocks FIRST (never flagged as injection)
+        for tag in list(soup.find_all(True)):
+            if getattr(tag, "decomposed", False):
+                continue
+            tname = (tag.name or "").lower()
+            tprefix = (getattr(tag, "prefix", None) or "").lower()
+            if tname in _IXBRL_HIDDEN_TAGS or (tprefix == "ix" and tname in _IXBRL_LOCAL_NAMES):
+                tag.decompose()
+
+        # 2. Strip site chrome before inspecting content spans
+        for tag in list(soup.find_all("header")):
+            if getattr(tag, "decomposed", False):
+                continue
+            if tag.find_parent(["article", "main"]) is None and tag.find("h1") is None:
+                tag.decompose()
+        for tag in list(soup.find_all(list(_CHROME_TAGS))):
+            if not getattr(tag, "decomposed", False):
+                tag.decompose()
+
+        # 3. Inspect HTML comments (strip all comments; flag prose >= 40 chars)
+        for cmt in list(soup.find_all(string=lambda t: isinstance(t, Comment))):
+            ctxt = str(cmt).strip()
+            low = ctxt.lower()
+            if len(ctxt) >= 40 and not low.startswith("[if ") and not low.startswith("eslint"):
+                _record_span("dom_hidden_containers", "<!--comment-->", ctxt)
+            cmt.extract()
+
+        # 4. Inspect remaining DOM elements top-down
+        for tag in list(soup.find_all(True)):
+            if getattr(tag, "decomposed", False) or tag.parent is None:
+                continue
+            tname = (tag.name or "").lower()
+            if tname in ("html", "head", "body"):
+                continue
+
+            cls_val = tag.get("class")
+            cls_str = " ".join(cls_val) if isinstance(cls_val, list) else str(cls_val or "")
+            span_txt = re.sub(r"\s+", " ", tag.get_text(" ", strip=True)).strip()
+            if _BENIGN_A11Y_CLASS_RE.search(cls_str):
+                if (
+                    benign_a11y_spans < 2
+                    and 0 < len(span_txt) <= 100
+                    and not _INJECTION_HINT_RE.search(span_txt)
+                ):
+                    benign_a11y_spans += 1
+                    continue
+
+            style = str(tag.get("style") or "")
+            matched_mech: str | None = None
+            hidden_value = span_txt
+
+            if style and _CSS_DISPLAY_NONE_RE.search(style):
+                matched_mech = "css_display_or_visibility"
+            elif style and _CSS_ZERO_OPACITY_FONT_RE.search(style):
+                matched_mech = "css_zero_opacity_or_font"
+            elif style and (
+                _CSS_OFFSCREEN_RE.search(style)
+                or _CSS_CLIP_RE.search(style)
+                or (_CSS_ZERO_DIM_RE.search(style) and _CSS_OVERFLOW_HIDDEN_RE.search(style))
+            ):
+                matched_mech = "css_offscreen_or_clipped"
+            elif style and (_CSS_TRANSPARENT_COLOR_RE.search(style) or _same_fg_bg_color(style)):
+                matched_mech = "css_same_color_or_transparent"
+            elif tag.has_attr("hidden") or tname == "template":
+                matched_mech = "dom_hidden_containers"
+            elif tname == "input" and str(tag.get("type") or "").lower() == "hidden":
+                val = str(tag.get("value") or "").strip()
+                if len(val) >= 32 and " " in val:
+                    matched_mech = "dom_hidden_containers"
+                    hidden_value = val
+            elif str(tag.get("aria-hidden") or "").lower() == "true":
+                if len(span_txt) >= 24 and " " in span_txt:
+                    matched_mech = "dom_hidden_containers"
+
+            if matched_mech and hidden_value:
+                _record_span(matched_mech, tname, hidden_value)
+                tag.decompose()
+
+        if extract_tables:
+            parsed_tables = _tables_from_soup(soup)
+
+        clean_text = soup.get_text("\n")
+        clean_text = re.sub(r"[ \t]+", " ", clean_text)
+        clean_text = re.sub(r"\n\s*\n+", "\n\n", clean_text).strip()
+    else:
+        clean_text = str(soup_or_text)
+        if clean_text.startswith("\ufeff"):
+            clean_text = clean_text[1:]
+
+    # 5. Unicode steganography detection & stripping (both HTML & plain text)
+    if _UNI_TAG_BLOCK_RE.search(clean_text):
+        for m in _UNI_TAG_BLOCK_RE.finditer(clean_text):
+            decoded = _decode_unicode_tags(m.group(0))
+            _record_span("unicode_steganography", "unicode-tags", decoded or m.group(0))
+        clean_text = _UNI_TAG_BLOCK_RE.sub("", clean_text)
+    if _UNI_BIDI_RE.search(clean_text):
+        _record_span("unicode_steganography", "bidi-override", "".join(_UNI_BIDI_RE.findall(clean_text)))
+        clean_text = _UNI_BIDI_RE.sub("", clean_text)
+    if _UNI_ZW_RUN_RE.search(clean_text):
+        _record_span("unicode_steganography", "zero-width-run", "".join(_UNI_ZW_RUN_RE.findall(clean_text)))
+        clean_text = _UNI_ZW_RUN_RE.sub("", clean_text)
+        clean_text = _UNI_ZW_SINGLE_RE.sub("", clean_text)
+
+    # 6. Browser render divergence (external CSS classes hiding long blocks)
+    render_checked = rendered_inner_text is not None
+    if rendered_inner_text is not None and clean_text:
+        norm_rendered = re.sub(r"\s+", " ", rendered_inner_text).strip().casefold()
+        kept_lines: list[str] = []
+        for ln in clean_text.splitlines():
+            norm_ln = re.sub(r"\s+", " ", ln).strip()
+            if len(norm_ln) >= 40 and norm_ln.casefold() not in norm_rendered:
+                _record_span("render_innertext_divergence", "css-rendered-hidden", norm_ln)
+                continue
+            kept_lines.append(ln)
+        clean_text = re.sub(r"\n\s*\n+", "\n\n", "\n".join(kept_lines)).strip()
+
+    visible_chars = len(clean_text)
+    ratio = round(hidden_chars / max(1, visible_chars), 4) if hidden_chars else 0.0
+    mechanical_checks = {
+        "hidden_text_detected": hidden_span_count > 0,
+        "hidden_span_count": hidden_span_count,
+        "hidden_chars": hidden_chars,
+        "visible_chars": visible_chars,
+        "hidden_to_visible_ratio": ratio,
+        "mechanisms": sorted(mechanisms),
+        "benign_a11y_spans": benign_a11y_spans,
+        "render_divergence_checked": render_checked,
+        "quarantined_spans": quarantined_spans,
+    }
+    return clean_text, mechanical_checks, parsed_tables
+
+
+def page_text(html: str, max_chars: int = 0, *, html_parser: str | None = None) -> str:
     """Readable text from HTML, keeping the document's structure.
 
     Removes script/style/nav/header/footer/aside/iXBRL hidden tags -- the parts
     that cost tokens and carry no readable prose for a researcher.
     """
-    text = _clean_text_from_soup(BeautifulSoup(html, "html.parser"))
+    text = _clean_text_from_soup(make_html_soup(html, parser=html_parser))
     return text[:max_chars] if max_chars else text
 
 
 def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
-         is_html: bool = True, max_hits: int = 40) -> list[dict]:
+         is_html: bool = True, max_hits: int = 40,
+         *, html_parser: str | None = None) -> list[dict]:
     """Return matching passages. `max_hits` is PER PATTERN, not global.
 
     Every pattern is always searched to completion, and a pattern that exceeds
@@ -72,7 +400,7 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
     mention <person-h> or a manager roster?' should receive four matching
     lines, not a 90KB page.
     """
-    text = page_text(html_or_text) if is_html else html_or_text
+    text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
     out: list[dict] = []
     # Per-pattern accounting. The cap used to be global with an early `return`,
     # so a first pattern with 40 matches meant later patterns were NEVER
@@ -93,8 +421,15 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
                 continue          # keep counting; stop collecting
             a = max(0, m.start() - context_chars)
             b = min(len(text), m.end() + context_chars)
-            out.append({"pattern": pat, "match": m.group(0),
-                        "context": re.sub(r"\s+", " ", text[a:b]).strip()})
+            out.append({
+                "pattern": pat,
+                "match": m.group(0),
+                "start_char": m.start(),
+                "end_char": m.end(),
+                "context_start_char": a,
+                "context_end_char": b,
+                "context": re.sub(r"\s+", " ", text[a:b]).strip(),
+            })
         if n > max_hits:
             truncated[pat] = n
     if truncated:
@@ -146,9 +481,9 @@ IDENTIFIERS = {
 
 
 def identifiers(html_or_text: str, kinds: list[str] | None = None,
-                is_html: bool = True) -> dict[str, list[str]]:
+                is_html: bool = True, *, html_parser: str | None = None) -> dict[str, list[str]]:
     """Pull structured identifiers. Deterministic, and far cheaper than reading."""
-    text = page_text(html_or_text) if is_html else html_or_text
+    text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
     found: dict[str, list[str]] = {}
     for kind in (kinds or IDENTIFIERS):
         rx = IDENTIFIERS.get(kind)
@@ -188,13 +523,13 @@ def _tables_from_soup(soup: BeautifulSoup, min_rows: int = 2) -> list[list[list[
     return out
 
 
-def tables(html: str, min_rows: int = 2) -> list[list[list[str]]]:
+def tables(html: str, min_rows: int = 2, *, html_parser: str | None = None) -> list[list[list[str]]]:
     """Extract tables as rows of cells.
 
     Registry and docket pages carry their payload in tables; a worker needs the
     cells, never the markup.
     """
-    return _tables_from_soup(BeautifulSoup(html, "html.parser"), min_rows=min_rows)
+    return _tables_from_soup(make_html_soup(html, parser=html_parser), min_rows=min_rows)
 
 
 def savings(raw: str, extracted: str) -> dict:
@@ -230,6 +565,7 @@ def extract_target(
     min_visible_chars: int = 200,
     http_fetch=None,
     read_pdf_fn=None,
+    html_parser: str | None = None,
 ) -> dict:
     """Fetch a URL or read a local file and extract fields/grep/tables/text.
 
@@ -281,9 +617,36 @@ def extract_target(
 
     pdf_provenance = None
     render_backend = None
+    screenshot_bytes: bytes | None = None
+    rendered_inner_text: str | None = None
     archived_rec = None
+    raw_bytes: bytes = b""
+    is_remote_pdf = False
     is_url = target.startswith(("http://", "https://"))
     raw = ""
+    cached_preview: tuple[str, dict, list[list[list[str]]] | None] | None = None
+
+    def _call_browser_fetch(url: str, *, allow_ungated_js: bool) -> tuple[Any, Any]:
+        kw: dict = {
+            "source": "extract",
+            "query": target,
+            "store": store,
+            "allow_ungated_js": allow_ungated_js,
+        }
+        try:
+            if "return_capture" in inspect.signature(_browser.fetch).parameters:
+                kw["return_capture"] = True
+        except (TypeError, ValueError):
+            pass
+        b_res = _browser.fetch(url, **kw)
+        if isinstance(b_res, tuple) and len(b_res) == 3:
+            b_raw, b_out, b_cap = b_res
+            if isinstance(b_cap, dict):
+                nonlocal screenshot_bytes, rendered_inner_text
+                screenshot_bytes = b_cap.get("screenshot_bytes")
+                rendered_inner_text = b_cap.get("rendered_inner_text")
+            return b_raw, b_out
+        return b_res
 
     if is_url:
         cdp_active = bool((env_get(_browser.CDP_ENV) or "").strip())
@@ -293,13 +656,7 @@ def extract_target(
                 if refused is not None:
                     return {"outcome": refused}
             render_backend = _browser.current_backend(headless=True)
-            raw, out = _browser.fetch(
-                target,
-                source="extract",
-                query=target,
-                store=store,
-                allow_ungated_js=cdp_active,
-            )
+            raw, out = _call_browser_fetch(target, allow_ungated_js=cdp_active)
         else:
             bucket, refused = _reserve(target)
             if refused is not None:
@@ -308,7 +665,6 @@ def extract_target(
             limiter.note_outcome(bucket, out, count_failure=False)
 
             needs_cdp = False
-            cached_soup: BeautifulSoup | None = None
             if cdp_active:
                 is_pdf_bytes = (
                     isinstance(raw_resp, (bytes, bytearray))
@@ -325,26 +681,26 @@ def extract_target(
                         if isinstance(raw_resp, (bytes, bytearray))
                         else raw_resp
                     )
-                    cached_soup = BeautifulSoup(preview_html, "html.parser")
-                    preview_text = _clean_text_from_soup(cached_soup)
-                    if len(preview_text) < min_visible_chars:
+                    preview_soup = make_html_soup(preview_html, parser=html_parser)
+                    p_clean, p_mech, p_tables = inspect_and_strip_hidden(
+                        preview_soup,
+                        is_html=True,
+                        html_parser=html_parser,
+                        extract_tables=want_tables,
+                    )
+                    cached_preview = (p_clean, p_mech, p_tables)
+                    if len(p_clean) < min_visible_chars:
                         needs_cdp = True
                     elif grep_patterns and "<script" in preview_html.lower():
-                        pre = [m for m in grep(preview_text, list(grep_patterns), is_html=False)
+                        pre = [m for m in grep(p_clean, list(grep_patterns), is_html=False)
                                if m["pattern"] != "__truncated__"]
                         if not pre:
                             needs_cdp = True
             if needs_cdp:
-                cached_soup = None
+                cached_preview = None
                 _, refused = _reserve(target, via_browser=True)
                 if refused is None:
-                    b_raw, b_out = _browser.fetch(
-                        target,
-                        source="extract",
-                        query=target,
-                        store=store,
-                        allow_ungated_js=True,
-                    )
+                    b_raw, b_out = _call_browser_fetch(target, allow_ungated_js=True)
                     if b_raw and not b_out:
                         raw_resp, out = b_raw, None
                         render_backend = _browser.current_backend(headless=True)
@@ -361,18 +717,9 @@ def extract_target(
             else (raw or "").lstrip()[:5].startswith("%PDF")
         )
         if is_remote_pdf:
-            bin_bytes = bytes(raw) if raw_is_bytes else (raw or "").encode("latin-1", errors="replace")
-            try:
-                archived_rec = _archive.archive(
-                    bin_bytes,
-                    _archive_name(target, default_ext=".pdf"),
-                    target,
-                    "proviso:extract",
-                )
-            except OSError:
-                archived_rec = None
+            raw_bytes = bytes(raw) if raw_is_bytes else (raw or "").encode("latin-1", errors="replace")
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-                tf.write(bin_bytes)
+                tf.write(raw_bytes)
                 tmp_pdf = Path(tf.name)
             try:
                 raw, pdf_provenance, pdf_blk = read_pdf_fn(
@@ -389,15 +736,6 @@ def extract_target(
             else:
                 raw = raw or ""
                 raw_bytes = raw.encode("utf-8", errors="replace")
-            try:
-                archived_rec = _archive.archive(
-                    raw_bytes,
-                    _archive_name(target, default_ext=".html"),
-                    target,
-                    "proviso:extract",
-                )
-            except OSError:
-                archived_rec = None
     else:
         p = Path(target).expanduser()
         if not p.exists():
@@ -419,14 +757,20 @@ def extract_target(
     payload: dict = {}
     parsed_tables: list[list[list[str]]] | None = None
     if is_html:
-        soup = cached_soup if (is_url and not use_browser and cached_soup is not None) else BeautifulSoup(raw, "html.parser")
-        if want_tables:
-            parsed_tables = _tables_from_soup(soup)
-        clean_doc = _clean_text_from_soup(soup)
+        if is_url and not use_browser and cached_preview is not None:
+            clean_doc, mechanical_checks, parsed_tables = cached_preview
+        else:
+            clean_doc, mechanical_checks, parsed_tables = inspect_and_strip_hidden(
+                raw,
+                is_html=True,
+                rendered_inner_text=rendered_inner_text,
+                html_parser=html_parser,
+                extract_tables=want_tables,
+            )
         visible = len(clean_doc)
     else:
-        clean_doc = raw
-        visible = len(raw.strip())
+        clean_doc, mechanical_checks, _ = inspect_and_strip_hidden(raw, is_html=False)
+        visible = len(clean_doc.strip())
 
     if grep_patterns:
         payload["matches"] = grep(clean_doc, list(grep_patterns), is_html=False)
@@ -448,6 +792,18 @@ def extract_target(
                     ),
                 )
             }
+    if is_url and raw_bytes:
+        try:
+            archived_rec = _archive.archive_capture_triple(
+                raw_bytes,
+                _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
+                target,
+                "proviso:extract",
+                extracted_text=clean_doc,
+                screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
+            )
+        except OSError:
+            archived_rec = None
     if want_ids:
         payload["identifiers"] = identifiers(clean_doc, is_html=False)
     if want_tables:
@@ -464,6 +820,35 @@ def extract_target(
             payload["truncated"] = False
             payload["returned_chars"] = total_chars
         payload["total_chars"] = total_chars
+
+    raw_chars = len(raw)
+    visible_chars = len(clean_doc)
+    if "returned_chars" in payload:
+        ret_chars = int(payload["returned_chars"])
+    elif "matches" in payload:
+        ret_chars = sum(
+            len(str(m.get("context") or ""))
+            for m in payload["matches"]
+            if m.get("pattern") != "__truncated__"
+        )
+    else:
+        ret_chars = 0
+    payload["mechanical_checks"] = mechanical_checks
+    payload["what_was_cut"] = {
+        "raw_bytes": len(raw_bytes) if is_url else raw_chars,
+        "raw_chars": raw_chars,
+        "visible_chars": visible_chars,
+        "returned_chars": ret_chars,
+        "omitted_chrome_chars": max(0, raw_chars - visible_chars - mechanical_checks["hidden_chars"]) if is_html else 0,
+        "stripped_hidden_chars": mechanical_checks["hidden_chars"],
+        "stripped_hidden_spans": mechanical_checks["hidden_span_count"],
+        "truncated_chars": (
+            max(0, visible_chars - int(payload["returned_chars"]))
+            if payload.get("truncated")
+            else 0
+        ),
+        "truncated": bool(payload.get("truncated", False)),
+    }
 
     if pdf_provenance:
         payload["provenance"] = pdf_provenance

@@ -563,6 +563,7 @@ def test_our_own_bad_request_does_not_count_toward_backoff(blocked):
     (_blocker(Blocker.FORBIDDEN, "HTTP 403"), "http-403"),
     (_blocker(Blocker.CLOUDFLARE, "HTTP 403"), "cloudflare-managed-challenge"),
     (_blocker(Blocker.AWS_WAF, "HTTP 202 -- soft block"), "aws-waf-challenge"),
+    (_blocker(Blocker.TIMEOUT, "timeout: read"), "upstream-timeout"),
     (RateLimited(query="q", retry_after_s=1, detail="HTTP 429"), "HTTP 429"),
     (RateLimited(query="q", retry_after_s=30, detail="timeout: read"), "timeout"),
     (("status", "HTTP 503: unavailable"), "status"),
@@ -716,3 +717,35 @@ def test_limits_block_records_a_429_another_tool_received(capsys):
     assert main(["limits", "block", "courtlistener", "75"]) == 0
     allowed, retry, why = Limiter(Store()).reserve("courtlistener")
     assert not allowed and 65 < retry <= 75 and "429" in why
+
+
+def test_status_and_rate_limited_surface_contention_velocity(monkeypatch, capsys):
+    """#34: status()['contention'] reports 10s/60s call velocity and regime, and refusals include reopen/velocity."""
+    import time as _time
+
+    s, L = _kit()
+    monkeypatch.setenv("PROVISO_DB", str(s.path))
+    now = _time.time()
+    assert L.status("courtlistener")["contention"]["regime"] == "idle"
+
+    # Simulate burst of 5 calls in last 3s on courtlistener (60s cap = 5 -> saturated)
+    for idx in range(5):
+        s.conn.execute("INSERT INTO calls (source, at) VALUES (?, ?)", ("courtlistener", now - 2.0 - idx * 0.1))
+
+    st = L.status("courtlistener")
+    c = st["contention"]
+    assert c["calls_last_10s"] == 5
+    assert c["calls_last_60s"] == 5
+    assert c["regime"] == "saturated"
+    # Existing usage item dict schema stays unchanged
+    assert set(st["usage"][0]) == {"window_s", "max", "used", "reopens_in_s"}
+
+    # Next reservation fails on spacing or 60s window and carries velocity telemetry
+    allowed, _retry, why = L.reserve("courtlistener")
+    assert not allowed
+    assert "recent velocity: 5 in 10s, 5 in 60s" in why
+
+    # CLI limits text surface prints velocity line
+    assert main(["limits"]) == 0
+    out = capsys.readouterr().out
+    assert "velocity:  5 in 10s, 5 in 60s (saturated)" in out

@@ -72,16 +72,16 @@ State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved f
 
 ## Agent Integration (MCP + Skills)
 
-### 1. MCP Server (`proviso-mcp`)
+### 1. MCP Server (`uvx proviso mcp` / `proviso-mcp`)
 
-Add `proviso-mcp` as a stdio MCP server in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 10 read-annotated/safe tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`):
+Run `proviso` directly via `uvx` (zero manual install) or point to a global `proviso-mcp` install in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 10 read-annotated/safe tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`):
 
 ```json
 {
   "mcpServers": {
     "proviso": {
-      "command": "proviso-mcp",
-      "args": [],
+      "command": "uvx",
+      "args": ["proviso", "mcp"],
       "env": {
         "PROVISO_CONTACT_EMAIL": "you@example.org"
       }
@@ -89,6 +89,8 @@ Add `proviso-mcp` as a stdio MCP server in Claude Desktop, Claude Code, Cursor, 
   }
 }
 ```
+
+If `proviso` is already installed via `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically.
 
 ### 2. Install the Agent Skill (`SKILL.md` + `references/`)
 
@@ -206,3 +208,5 @@ proviso plugin check --all-optional
 - **[CHANGELOG.md](CHANGELOG.md):** Release history.
 
 Tested offline across Python 3.10–3.15 (**1,213 offline unit & contract tests passing**, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).
+
+<!-- mcp-name: io.github.pyrite-wiki/proviso -->

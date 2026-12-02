@@ -235,3 +235,29 @@ def test_open_store_lifecycle_and_try_put_record(tmp_path, monkeypatch):
         assert caller.conn is not None
     finally:
         caller.close()
+
+
+def test_doctor_distinguishes_embedded_pdf_text_from_scanned_ocr(tmp_path, monkeypatch, capsys):
+    """`proviso doctor` reports embedded pypdf readiness separately from missing OCR binaries."""
+    db_path = tmp_path / "ro_store.db"
+    arch_dir = tmp_path / "ro_archive"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+    monkeypatch.setenv("PROVISO_ARCHIVE", str(arch_dir))
+    monkeypatch.setenv("PROVISO_PLUGINS_DIR", str(tmp_path / "missing_plugins"))
+    monkeypatch.setattr(core_doctor.shutil, "which", lambda cmd: None)
+
+    rep = core_doctor.collect_diagnostics()
+    assert rep["status"] == "ok"
+    assert rep["pdf"]["embedded_text_ready"] is True
+    assert rep["pdf"]["embedded_text_backend"] == "pypdf"
+    assert rep["pdf"]["pypdf_installed"] is True
+    assert rep["pdf"]["pdftotext_installed"] is False
+    assert rep["pdf"]["scanned_ocr_ready"] is False
+    assert rep["pdf"]["ocr_missing_binaries"] == ["pdftoppm", "tesseract"]
+    assert not db_path.exists()
+
+    rc = main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "embedded_text=ok (pypdf)" in out
+    assert "scanned_ocr=missing (pdftoppm, tesseract)" in out

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .env import env_get
+from .env import RequestCancelled, cancel_event_var, env_get
 from .store import Store
 
 
@@ -387,6 +387,25 @@ def effective_policy(source: str) -> tuple[Policy, str | None]:
     return replace(base, windows=list(windows)), origin
 
 
+def max_configured_window_s() -> float:
+    """Return the largest rate-limit window (seconds) across built-ins and overrides."""
+    max_w = 0.0
+    for pol in (*POLICIES.values(), DEFAULT_POLICY, HOST_POLICY):
+        for w_s, _ in pol.windows:
+            if w_s > max_w:
+                max_w = float(w_s)
+        if pol.session_max is not None and pol.session_window_s > max_w:
+            max_w = float(pol.session_window_s)
+    try:
+        for windows, _origin in load_overrides().values():
+            for w_s, _ in windows:
+                if w_s > max_w:
+                    max_w = float(w_s)
+    except LimitsConfigError:
+        pass
+    return max_w
+
+
 _HTTP_STATUS = re.compile(r"^HTTP (\d{3})\b")
 
 #: Mechanisms that describe THIS REQUEST, not the health of the source.
@@ -555,7 +574,7 @@ class Limiter:
         return kind in ("busy", "spacing", "blocked", "backoff")
 
     def reserve(self, source: str, *, wait_s: float | None = None,
-                honor_backoff: bool = True) -> tuple[bool, float | None, str]:
+                honor_backoff: bool = True, wait_spacing: bool = False) -> tuple[bool, float | None, str]:
         """Atomically claim one call. (allowed, retry_after_s, reason).
 
         This is the gate every fetch must pass. By default it never sleeps and
@@ -578,22 +597,36 @@ class Limiter:
         p = self.policy(source)
         budget = max(self.wait_max_s, wait_s or 0.0)
         deadline = time.monotonic() + budget
-        spacing_retry_left = self.wait_for_spacing
+        spacing_retries_left = 3 if (self.wait_for_spacing or wait_spacing) else 0
+        cancel_ev = cancel_event_var.get()
 
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise RequestCancelled("Request cancelled while waiting for rate limit")
             allowed, retry, why, kind = self._attempt(source, p, honor_backoff)
             if allowed:
                 return True, None, ""
             left = deadline - time.monotonic()
             if retry is not None and retry <= left and self._worth_waiting(kind):
                 jitter = random.uniform(0.0, min(2.0, 0.1 + 0.25 * retry))
-                time.sleep(min(left, retry + jitter))
+                delay = min(left, retry + jitter)
+                if cancel_ev is not None:
+                    if cancel_ev.wait(delay):
+                        raise RequestCancelled("Request cancelled while waiting for rate-limit window")
+                else:
+                    time.sleep(delay)
                 continue
-            # `--wait` alone: retry once after a SHORT spacing wait.
-            if (spacing_retry_left and kind == "spacing" and retry is not None
+            # Spacing retry with anti-herd jitter, bounded by MAX_SPACING_WAIT_S
+            if (spacing_retries_left > 0 and kind == "spacing" and retry is not None
                     and retry <= self.MAX_SPACING_WAIT_S):
-                spacing_retry_left = False
-                time.sleep(retry)
+                spacing_retries_left -= 1
+                jitter = random.uniform(0.0, min(0.2, 0.25 * retry))
+                delay = min(self.MAX_SPACING_WAIT_S, retry + jitter)
+                if cancel_ev is not None:
+                    if cancel_ev.wait(delay):
+                        raise RequestCancelled("Request cancelled while waiting for spacing")
+                else:
+                    time.sleep(delay)
                 continue
             return False, retry, why
 
@@ -632,9 +665,12 @@ class Limiter:
                 u = max(full, key=lambda u: u["reopens_in_s"] or 0)
                 refused = (f"{u['used']}/{u['max']} in the {int(u['window_s'])}s window, "
                            f"reopens in {int(u['reopens_in_s'] or 0) + 1}s")
+        cap_60 = next((mc for ws, mc in p.windows if ws == 60), None)
+        contention = self.store.recent_call_telemetry(source, now=now, capacity_60s=cap_60)
         return {
             "source": source,
             "usage": usage,
+            "contention": contention,
             "session": session,
             "min_interval_s": p.min_interval_s,
             "blocked_until": until or None,

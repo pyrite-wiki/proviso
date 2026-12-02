@@ -191,3 +191,73 @@ def test_backoff_is_capped():
     for _ in range(40):
         L.note_failure("news_rss", "down")
     assert L.backoff_remaining("news_rss")[0] <= L.policy("news_rss").backoff_max_s
+
+
+def test_reserve_call_ex_uses_single_calls_scan_and_zero_inserts_on_refusal(tmp_path):
+    """#18: multi-window reserve_call_ex issues 1 SELECT on calls and 0 INSERTs when refused."""
+    import time as _time
+
+    s = Store(tmp_path / "trace.db")
+    s._auto_prune_every = 0
+    now = _time.time()
+    for i in range(5):
+        s.conn.execute("INSERT INTO calls (source, at) VALUES (?, ?)", ("courtlistener", now - 30 + i))
+
+    sqls: list[str] = []
+    s.conn.set_trace_callback(sqls.append)
+    try:
+        ok, retry, why, kind = s.reserve_call_ex(
+            "courtlistener",
+            [(60, 5), (3600, 50), (86400, 125)],
+            min_interval_s=1.0,
+            session_max=10,
+            session_window_s=1800.0,
+        )
+    finally:
+        s.conn.set_trace_callback(None)
+
+    assert not ok and kind in ("spacing", "window:60")
+    selects_on_calls = [q for q in sqls if q.lstrip().upper().startswith("SELECT") and "FROM CALLS" in q.upper()]
+    inserts_on_calls = [q for q in sqls if "INSERT INTO CALLS" in q.upper()]
+    assert len(selects_on_calls) == 1
+    assert len(inserts_on_calls) == 0
+
+
+def test_opportunistic_pruning_respects_recent_active_blocks_records_and_long_windows(tmp_path, monkeypatch):
+    """#18: opportunistic pruning runs every N reservations and honors max_configured_window_s()."""
+    import time as _time
+
+    s = Store(tmp_path / "autoprune.db")
+    now = _time.time()
+    # Seed stale 10d call, recent 1h call, expired block, active block, expired cache, and record
+    s.conn.execute("INSERT INTO calls (source, at) VALUES (?, ?)", ("sec", now - 10 * 86400))
+    s.conn.execute("INSERT INTO calls (source, at) VALUES (?, ?)", ("sec", now - 3600))
+    s.conn.execute("INSERT INTO blocks (source, until, set_at, reason) VALUES (?, ?, ?, ?)", ("old_src", now - 10, now - 20, "429"))
+    s.conn.execute("INSERT INTO blocks (source, until, set_at, reason) VALUES (?, ?, ?, ?)", ("busy_src", now + 300, now, "429"))
+    s.put("expired_key", "sec", [{"a": 1}], ttl_s=-10)
+    s.try_put_record("sec:1", "sec", "q", {"keep": True})
+
+    # Trigger opportunistic prune cleanly on 5th reservation (id=2+5 -> force id%5==0 by setting _auto_prune_every=7 or checking count)
+    next_id = (s.conn.execute("SELECT MAX(id) FROM calls").fetchone()[0] or 0) + 1
+    s._auto_prune_every = next_id + 4
+    for _ in range(5):
+        ok, _, _, _ = s.reserve_call_ex("gdelt", [(60, 100)], min_interval_s=0.0)
+        assert ok
+
+    rem_calls = s.conn.execute("SELECT source, at FROM calls WHERE source = 'sec'").fetchall()
+    assert len(rem_calls) == 1 and rem_calls[0][1] > now - 7200
+    assert s.blocked_until("old_src")[0] == 0.0
+    assert s.blocked_until("busy_src")[0] > now
+    assert s.conn.execute("SELECT COUNT(*) FROM cache WHERE key = 'expired_key'").fetchone()[0] == 0
+    assert s.get_record("sec:1") is not None
+
+    # Long custom window (14d) prevents pruning 10d-old call rows
+    s2 = Store(tmp_path / "longwin.db")
+    monkeypatch.setenv("PROVISO_LIMITS", "courtlistener = 1000/14d")
+    s2.conn.execute("INSERT INTO calls (source, at) VALUES (?, ?)", ("courtlistener", now - 10 * 86400))
+    next_id2 = (s2.conn.execute("SELECT MAX(id) FROM calls").fetchone()[0] or 0) + 1
+    s2._auto_prune_every = next_id2
+    assert s2.reserve_call_ex("gdelt", [(60, 100)], min_interval_s=0.0)[0] is True
+    assert s2.conn.execute("SELECT COUNT(*) FROM calls WHERE source = 'courtlistener'").fetchone()[0] == 1
+    s.close()
+    s2.close()

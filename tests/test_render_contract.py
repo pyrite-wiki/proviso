@@ -151,4 +151,16 @@ def test_404_still_exits_blocked_not_absent():
 
 def test_is_wall_separates_the_two_classes():
     assert _blocked(Blocker.NOT_FOUND).is_wall is False
+    assert _blocked(Blocker.TIMEOUT).is_wall is False
     assert _blocked(Blocker.TURNSTILE).is_wall is True
+
+
+def test_timeout_renders_distinct_from_wall_and_404(capsys):
+    rc = _emit(_blocked(Blocker.TIMEOUT), as_json=False)
+    out = capsys.readouterr().out
+    assert rc == EXIT_ACCESS_BLOCKER
+    assert "upstream request timed out" in out
+    assert "Narrow heavy queries" in out
+    assert "Access was blocked" not in out
+    assert "does not exist" not in out
+    assert "ESCALATABLE" not in out

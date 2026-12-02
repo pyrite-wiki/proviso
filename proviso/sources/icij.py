@@ -320,7 +320,7 @@ def index_icij_data(conn: sqlite3.Connection, nodes: list[dict], rels: list[dict
 
 def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
                    force_refresh: bool = False, query: str = "icij",
-                   progress_cb=None):
+                   progress_cb=None, transport=None):
     """Ensure local ICIJ Offshore Leaks SQLite tables are populated. Returns `(ok, err)`."""
     count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
     if count_row and count_row[0] > 0 and not force_refresh:
@@ -339,17 +339,29 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                 retry_after_s=int(retry) if retry else None,
                 detail=why,
             )
-        if fetch is _DEFAULT_HTTP_FETCH:
+        if transport is not None or fetch is _DEFAULT_HTTP_FETCH:
             zip_dest = cache_dir / "full-oldb.LATEST.zip"
-            dl_path, err = download_bulk_file(
-                ICIJ_BULK_URL,
-                zip_dest,
-                source=SOURCE,
-                query=query,
-                force=force_refresh,
-                max_bytes=500 * 1024 * 1024,
-                progress_cb=progress_cb,
-            )
+            if transport is not None:
+                dl_path, err = download_bulk_file(
+                    ICIJ_BULK_URL,
+                    zip_dest,
+                    source=SOURCE,
+                    query=query,
+                    force=force_refresh,
+                    max_bytes=500 * 1024 * 1024,
+                    progress_cb=progress_cb,
+                    transport=transport,
+                )
+            else:
+                dl_path, err = download_bulk_file(
+                    ICIJ_BULK_URL,
+                    zip_dest,
+                    source=SOURCE,
+                    query=query,
+                    force=force_refresh,
+                    max_bytes=500 * 1024 * 1024,
+                    progress_cb=progress_cb,
+                )
             limiter.note_outcome(SOURCE, err)
             if err:
                 return False, err
@@ -402,7 +414,8 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
 def search(query: str, *, node_type: str = "all", jurisdiction: str | None = None,
            dataset: str | None = None, refresh: bool = False, limit: int = 25,
            store: Store | None = None, limiter: Limiter | None = None,
-           cache_dir: Path | None = None, use_cache: bool = True):
+           cache_dir: Path | None = None, use_cache: bool = True,
+           transport=None):
     """Search ICIJ Offshore Leaks entities, officers, and intermediaries."""
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
@@ -444,7 +457,7 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
         results: list[Result] = []
         try:
             _ok, err = ensure_indexed(
-                conn, root, limiter, force_refresh=refresh, query=q_clean
+                conn, root, limiter, force_refresh=refresh, query=q_clean, transport=transport
             )
             if err is not None:
                 return err

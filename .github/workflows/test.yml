@@ -17,7 +17,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e '.[test]'
+      - run: |
+          if [ "${{ matrix.python-version }}" = "3.10" ]; then
+            pip install -e '.[test]'
+          else
+            pip install -e '.[test,fast]'
+          fi
       # The suite is offline by design (every network path is stubbed) AND
       # binary-free: no poppler/tesseract installed here on purpose. Tests must
       # assert the INVARIANT rather than one environment's blocker wording --
@@ -39,3 +44,6 @@ jobs:
           pip install --force-reinstall --no-deps dist/*.whl
           python -m proviso.cli --version
           python -m proviso.cli --json doctor > /dev/null
+          proviso mcp --list-tools > /dev/null
+          rm -rf /tmp/skill-smoke && proviso skill install --dir /tmp/skill-smoke
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | (cd /tmp && proviso-mcp) | grep -q '"protocolVersion"'

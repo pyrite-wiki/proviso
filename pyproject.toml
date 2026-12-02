@@ -35,7 +35,7 @@ classifiers = [
   "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
   "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.27", "beautifulsoup4>=4.12"]
+dependencies = ["httpx>=0.27", "beautifulsoup4>=4.12", "pypdf>=4.2"]
 
 [project.urls]
 Homepage = "https://github.com/pyrite-wiki/proviso"
@@ -45,10 +45,12 @@ Security = "https://github.com/pyrite-wiki/proviso/security/advisories/new"
 Changelog = "https://github.com/pyrite-wiki/proviso/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# PDF text extraction and OCR shell out to system binaries, not Python
-# packages: `brew install poppler tesseract` / `apt-get install poppler-utils tesseract-ocr`.
+# Embedded PDF text works out of the box via `pdftotext` (when installed) or
+# pure-Python `pypdf`; OCR on scanned PDFs shells out to optional system binaries:
+# `brew install poppler tesseract` / `apt-get install poppler-utils tesseract-ocr`.
 test = ["pytest>=8.0"]
-dev = ["pytest>=8.0"]
+dev = ["pytest>=8.0", "lxml>=5.0"]
+fast = ["lxml>=5.0"]
 browser = ["playwright>=1.40"]
 
 [project.scripts]

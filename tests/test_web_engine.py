@@ -274,7 +274,7 @@ def test_web_serper_and_tavily_post_json_transport_errors_and_news_mode(tmp_path
 
     monkeypatch.setattr(httpx, "post", _timeout)
     _, out_to = web._post_json("https://example.test", {}, source="web", query="q")
-    assert isinstance(out_to, RateLimited)
+    assert isinstance(out_to, AccessBlocker) and out_to.mechanism is Blocker.TIMEOUT
 
     def _conn_err(*a, **k):
         raise httpx.ConnectError("dns failed")

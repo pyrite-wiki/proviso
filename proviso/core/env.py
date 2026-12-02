@@ -15,8 +15,11 @@ JSON output uses the new names only; no alias is emitted there.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import sys
+import threading
 
 #: The release that removes every alias in this module.
 REMOVAL_RELEASE = "0.3.0"
@@ -72,17 +75,41 @@ def deprecated_name_warning(old: str, new: str, *, ignored: bool = False, kind: 
             f"The old {what}name will be removed in {REMOVAL_RELEASE}.")
 
 
+env_override_var: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "proviso_env_overrides", default=None
+)
+
+
+@contextlib.contextmanager
+def env_overrides(values: dict[str, str]):
+    """Thread/context-local environment variable overrides (replaces mutating os.environ)."""
+    cur = dict(env_override_var.get() or {})
+    cur.update({k: str(v) for k, v in values.items()})
+    tok = env_override_var.set(cur)
+    try:
+        yield cur
+    finally:
+        env_override_var.reset(tok)
+
+
 def env_get(name: str, default: str | None = None) -> str | None:
     """`os.environ.get(name)`, falling back to the deprecated EVIDENCE_* alias.
 
     Empty counts as unset for both names, as it did for the call sites this
     replaces. Returns the raw value; callers keep their own `.strip()`.
     """
-    value = os.environ.get(name)
+    overrides = env_override_var.get()
+    if overrides and name in overrides:
+        value: str | None = overrides[name]
+    else:
+        value = os.environ.get(name)
     old = ENV_ALIASES.get(name)
     if old is None:
         return value if value else default
-    old_value = os.environ.get(old)
+    if overrides and old in overrides:
+        old_value: str | None = overrides[old]
+    else:
+        old_value = os.environ.get(old)
     if value:
         if old_value:
             warn_once(old, deprecated_name_warning(old, name, ignored=True, kind="variable"))
@@ -144,3 +171,19 @@ def fold_alias(new_value, old_value, new: str, old: str, kind: str):
         warn_once(f"{kind}:{old}", deprecated_name_warning(old, new, kind=kind))
         return old_value
     return new_value
+
+
+class RequestCancelled(BaseException):
+    """Raised when an in-flight MCP/agent request is cancelled cooperatively."""
+
+
+cancel_event_var: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "proviso_cancel_event", default=None
+)
+
+
+def check_cancelled() -> None:
+    """Raise RequestCancelled if the current context's cancel event is set."""
+    ev = cancel_event_var.get()
+    if ev is not None and ev.is_set():
+        raise RequestCancelled("Request cancelled")

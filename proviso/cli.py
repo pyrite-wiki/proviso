@@ -10,9 +10,10 @@ import json
 import os
 import sys
 from dataclasses import replace
+from typing import Any
 
 from . import __version__, version_banner
-from .core.results import AccessBlocker, AwaitingHuman, Hit, RateLimited, VerifiedAbsence
+from .core.results import AccessBlocker, AwaitingHuman, Blocker, Hit, RateLimited, VerifiedAbsence
 from .core.store import Store
 from .core.limits import Limiter
 
@@ -119,7 +120,10 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
             print(f"mechanism: {outcome.mechanism.value}")
             print(f"url:       {outcome.url}")
             print(f"detail:    {outcome.detail}")
-            if outcome.is_wall:
+            if outcome.mechanism is Blocker.TIMEOUT:
+                print("\nNOT a negative finding, and NOT a rate limit or block -- the upstream request timed out.")
+                print("Narrow heavy queries (e.g. add --year, --from/--to, --state, or --agency) or retry.")
+            elif outcome.is_wall:
                 print("\nNOT a negative finding. Access was blocked.")
                 if outcome.escalate_to_browser:
                     print("ESCALATABLE: a real browser session could plausibly pass this gate.")
@@ -139,6 +143,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 print("hint:      local politeness spacing between calls -- pass --wait or --wait-max 5 to wait automatically.")
             elif (outcome.detail or "").startswith("HTTP 429"):
                 print("origin:    upstream HTTP 429 response (recorded as a shared block in `proviso limits`).")
+            elif "recent velocity:" in det_low:
+                print("hint:      shared local budget window saturated -- pass --wait-max N or inspect `proviso limits`.")
             print("\nTOOLING-LIMITED NEGATIVE -- explicitly NOT content-exhausted. Retry.")
         elif isinstance(outcome, AwaitingHuman):
             print(f"gate:  {outcome.gate_type.value}")
@@ -174,301 +180,170 @@ def _read_pdf(path, target: str, allow_ocr: bool, max_pages: int, label: str = "
     return read_with_outcome(path, target, allow_ocr=allow_ocr, max_pages=max_pages, label=label)
 
 
-def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
-                         dynamic_plugins: dict[str, object]) -> int | None:
-    """Dispatch built-in and dynamic source/plugin subcommands; returns exit code or None."""
-    from pathlib import Path as _Path
+_ADMIN_CMDS = frozenset({
+    "investigate",
+    "mcp",
+    "plugin",
+    "skill",
+    "browser",
+    "gate",
+    "extract",
+    "record",
+    "limits",
+    "hosts",
+    "sources",
+    "feedback",
+    "config",
+    "doctor",
+    "archive",
+    "store",
+    "bulk",
+})
 
-    if a.cmd in dynamic_plugins:
-        from .core.investigate import _invoke_plugin_run
-        sp = dynamic_plugins[a.cmd]
-        extra_opts: dict[str, object] = {}
-        if getattr(a, "where", None) is not None:
-            extra_opts["where"] = a.where
-        for arg in getattr(sp, "args", ()) or ():
-            dname = arg.dest_name()
-            if hasattr(a, dname):
-                extra_opts[dname] = getattr(a, dname)
-        return _emit(
-            _invoke_plugin_run(
-                sp.run,
-                a.query,
-                limit=a.limit or 20,
-                store=store,
-                limiter=limiter,
-                use_cache=use_cache,
-                extra=extra_opts,
-            ),
-            a.json,
-            a.limit,
-        )
 
-    def _run_simple() -> int | None:
-        cmd = a.cmd
-        if cmd == "news":
-            from .engines.news_rss import search
-            return _emit(search(a.query, store, limiter, use_cache), a.json, a.limit)
-        if cmd == "propublica":
-            from .sources import propublica_disclosures
-            return _emit(propublica_disclosures.search(a.query, store, limiter, use_cache), a.json, a.limit)
-        if cmd == "web":
-            from .engines.web import search as web_search
-            return _emit(web_search(a.query, a.categories, a.page, a.base, store, limiter, use_cache,
-                                    provider=a.provider, limit=a.limit,
-                                    freshness=a.freshness, goggles=a.goggle), a.json, a.limit)
-        if cmd == "crossref":
-            from .sources import crossref as cr_src
-            return _emit(cr_src.search(a.query, a.rows, store, limiter, use_cache), a.json)
-        if cmd == "fedreg":
-            from .sources import federal_register as fr_src
-            return _emit(fr_src.search(a.query, a.doc_type, a.agency, a.date_from,
-                                       a.date_to, a.per_page, a.page, store, limiter, use_cache), a.json)
-        if cmd == "wayback":
-            from .sources import wayback as wb_src
-            return _emit(wb_src.search(a.url, match_type=a.match_type, date_from=a.date_from,
-                                       date_to=a.date_to, status_code=a.status_code,
-                                       collapse_digest=a.collapse_digest, limit=a.limit or 25,
-                                       store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "socrata":
-            from .sources import socrata as soc_src
-            return _emit(soc_src.query(a.domain, a.dataset, a.query, where=a.where, select=a.select,
-                                       order=a.order, limit=a.limit or 20, store=store,
-                                       limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "arcgis":
-            from .sources import arcgis as arc_src
-            return _emit(arc_src.query(a.layer_url, a.query, field=a.field, where=a.where,
-                                       out_fields=a.out_fields, limit=a.limit or 20, store=store,
-                                       limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "kev":
-            from .sources import kev as kev_src
-            return _emit(kev_src.search(a.query, vendor=a.vendor, product=a.product, cve_id=a.cve_id,
-                                        ransomware_only=a.ransomware_only, nvd=a.nvd,
-                                        limit=a.limit or 25, store=store, limiter=limiter,
-                                        use_cache=use_cache), a.json, a.limit)
-        if cmd == "crtsh":
-            from .sources import crtsh as crt_src
-            return _emit(crt_src.search(a.domain, active_only=a.active_only, limit=a.limit or 50,
-                                        store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "openfda":
-            from .sources import openfda as fda_src
-            return _emit(fda_src.search(a.query, endpoint=a.endpoint, firm=a.firm, limit=a.limit or 25,
-                                        store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "cfpb":
-            from .sources import cfpb as cfpb_src
-            return _emit(cfpb_src.search(a.query, company=a.company, product=a.product, state=a.state,
-                                         limit=a.limit or 25, store=store, limiter=limiter,
-                                         use_cache=use_cache), a.json, a.limit)
-        if cmd == "icij":
-            from .sources import icij as icij_src
-            cdir = _Path(a.cache_dir).expanduser() if a.cache_dir else None
-            return _emit(icij_src.search(a.query, node_type=a.node_type, jurisdiction=a.jurisdiction,
-                                         dataset=a.dataset, refresh=a.refresh, limit=a.limit or 25,
-                                         store=store, limiter=limiter, cache_dir=cdir,
-                                         use_cache=use_cache), a.json, a.limit)
-        if cmd == "brokers":
-            from .sources import brokers as brok_src
-            cdir = _Path(a.cache_dir).expanduser() if a.cache_dir else None
-            return _emit(brok_src.search(a.query, state=a.state, exact_only=a.exact,
-                                         refresh=a.refresh, limit=a.limit or 25, store=store,
-                                         limiter=limiter, cache_dir=cdir, use_cache=use_cache),
-                         a.json, a.limit)
-        if cmd == "gdelt":
-            from .sources import gdelt as gd_src
-            return _emit(gd_src.search(a.query, domain=a.domain, country=a.country, language=a.language,
-                                       timespan=a.timespan, limit=a.limit or 25, store=store,
-                                       limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if cmd == "sanctions":
-            from .sources import sanctions as sn_src
-            lists = ("ofac", "eu") if a.list_choice == "all" else (a.list_choice,)
-            cdir = _Path(a.cache_dir).expanduser() if a.cache_dir else None
-            return _emit(sn_src.search(a.query, lists=lists, exact_only=a.exact, threshold=a.threshold,
-                                       refresh=a.refresh, store=store, limiter=limiter,
-                                       cache_dir=cdir, use_cache=use_cache), a.json, a.limit)
-        return None
+def _print_oscn_counties() -> int:
+    from .sources import oscn
 
-    simple_rc = _run_simple()
-    if simple_rc is not None:
-        return simple_rc
+    print("Counties (77):")
+    for i, c_ in enumerate(sorted(oscn.COUNTIES)):
+        print(f"  {c_:16}", end="\n" if i % 4 == 3 else "")
+    print("\n\nAppellate:", ", ".join(sorted(oscn.APPELLATE)))
+    return 0
 
-    if a.cmd == "oscn":
-        from .sources import oscn
-        if a.list_counties:
-            print("Counties (77):")
-            for i, c_ in enumerate(sorted(oscn.COUNTIES)):
-                print(f"  {c_:16}", end="\n" if i % 4 == 3 else "")
-            print("\n\nAppellate:", ", ".join(sorted(oscn.APPELLATE)))
-            return 0
-        if a.case:
-            return _emit(oscn.case(a.county, a.case, store, limiter), a.json)
-        if not a.county:
+
+def _cli_preflight(a: Any) -> int | None:
+    """Enforce CLI-only required argument combinations with ``EXIT_USAGE``."""
+    cmd = a.cmd
+    if cmd == "oscn":
+        if getattr(a, "list_counties", False):
+            return _print_oscn_counties()
+        if not getattr(a, "case", None) and not getattr(a, "county", None):
             print("--county is required (or use --list-counties)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(oscn.search(a.county, a.lname or "", a.fname or "", a.year, store, limiter, use_cache), a.json)
-
-    if a.cmd == "courtlistener":
-        from .sources import courtlistener
-        if a.docket:
-            return _emit(courtlistener.docket(a.docket, since=a.since, grep_pattern=a.docket_grep,
-                                              store=store, limiter=limiter, use_cache=use_cache),
-                         a.json or a.format == "json", a.limit)
-        if not a.query:
+    elif cmd == "courtlistener":
+        if not getattr(a, "docket", None) and not getattr(a, "query", None):
             print("courtlistener needs a query (or --docket <court>:<number>)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(courtlistener.search(a.query, a.type, a.court, store, limiter, use_cache, cursor=a.cursor, exact=a.exact),
-                     a.json or a.format == "json", a.limit)
-
-    if a.cmd == "usaspending":
-        from .sources import usaspending as usa
-        from .core.results import Hit as _Hit_t
-        if not a.query and not a.detail and not a.idv and not a.transactions:
+    elif cmd == "usaspending":
+        if not any([a.query, a.detail, a.idv, a.transactions]):
             print("usaspending needs a recipient name (or --detail / --idv / --transactions)", file=sys.stderr)
             return EXIT_USAGE
-        if a.detail:
-            out = usa.detail(a.detail, store, limiter)
-            if a.query and isinstance(out, _Hit_t):
-                got = (out.results[0].meta.get("recipient") or "")
-                if a.query.strip().lower() not in got.lower():
-                    print(f"proviso: NOTE -- you passed query {a.query!r}, but "
-                          f"--detail is keyed on the award id and returned "
-                          f"{got!r}. The query was NOT used to select this record.",
-                          file=sys.stderr)
-            return _emit(out, a.json)
-        if a.idv:
-            return _emit(usa.idv_orders(a.idv, limit=a.limit, page=a.page, store=store,
-                                        limiter=limiter, use_cache=use_cache), a.json)
-        if a.transactions:
-            return _emit(usa.transactions(a.transactions, limit=a.limit, page=a.page, store=store,
-                                          limiter=limiter, use_cache=use_cache), a.json)
-        if a.do_sum:
-            types = (None if a.group == "contracts" and usa._piid_instrument(a.query) in usa._IDV_INSTRUMENTS
-                     else usa.AWARD_GROUPS[a.group])
-            return _emit(usa.dollar_sum(a.query, by_recipient=not a.keywords, award_types=types,
-                                        date_from=a.date_from, date_to=a.date_to, agency=a.agency,
-                                        max_pages=a.max_pages, store=store, limiter=limiter), a.json)
-        if a.count:
-            types = usa.ALL_AWARD_TYPES if a.all_types else usa.CONTRACT_TYPES
-            return _emit(usa.counts(a.query, by_recipient=not a.keywords, award_types=types,
-                                    date_from=a.date_from, date_to=a.date_to, agency=a.agency,
-                                    store=store, limiter=limiter, use_cache=use_cache), a.json)
-        types = (None if a.group == "contracts" and usa._piid_instrument(a.query) in usa._IDV_INSTRUMENTS
-                 else usa.AWARD_GROUPS[a.group])
-        return _emit(usa.search(a.query, by_recipient=not a.keywords, award_types=types,
-                                date_from=a.date_from, date_to=a.date_to, agency=a.agency,
-                                limit=a.limit, page=a.page, store=store,
-                                limiter=limiter, use_cache=use_cache), a.json)
-
-    if a.cmd == "fec":
+    elif cmd == "fec":
         from .sources import fec as fec_src
+
         if not a.cycles:
             print("fec needs --cycles, e.g. --cycles 2006-2014", file=sys.stderr)
             return EXIT_USAGE
         try:
-            c_from, c_to = fec_src.parse_cycle_range(a.cycles)
+            fec_src.parse_cycle_range(a.cycles)
         except ValueError as e:
             print(f"fec: {e}", file=sys.stderr)
             return EXIT_USAGE
-        cache_dir = _Path(a.cache_dir).expanduser() if a.cache_dir else None
-        if a.committee:
-            return _emit(fec_src.lookup_committee(a.committee, c_from, c_to, store=store,
-                                                  limiter=limiter, cache_dir=cache_dir,
-                                                  use_cache=use_cache), a.json, a.limit)
-        if not a.from_committee or not a.to_committee:
+        if not a.committee and (not a.from_committee or not a.to_committee):
             print("fec needs --from-committee and --to-committee (or --committee to look up an ID)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(fec_src.between(a.from_committee, a.to_committee, c_from, c_to,
-                                     store=store, limiter=limiter, cache_dir=cache_dir,
-                                     use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "lda":
-        from .sources import lda as lda_src
+    elif cmd == "lda":
         if not a.client and not a.registrant:
             print("lda needs --client and/or --registrant", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(lda_src.search(client_name=a.client, registrant_name=a.registrant,
-                                    years=a.year, bill=a.bill, store=store,
-                                    limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "samgov":
-        from .sources import samgov as sg_src
-        if a.attachments:
-            return _emit(sg_src.attachments(a.attachments, download=a.download, store=store,
-                                            limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        if a.opp_id:
-            return _emit(sg_src.detail(a.opp_id, store=store, limiter=limiter, use_cache=use_cache), a.json)
-        if not a.query:
+    elif cmd == "samgov":
+        if not a.attachments and not a.detail and not a.query:
             print("samgov needs a query (or --detail <opp-id> / --attachments <opp-id>)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(sg_src.search(a.query, active_only=a.active_only, notice_type=a.notice_type,
-                                   limit=a.limit, page=a.page, store=store,
-                                   limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "nonprofit":
-        from .sources import nonprofit as np_src
-        if a.ein:
-            return _emit(np_src.by_ein(a.ein, year=a.year, store=store, limiter=limiter, use_cache=use_cache),
-                         a.json, a.limit)
-        if not a.query:
+    elif cmd == "nonprofit":
+        if not a.ein and not a.query:
             print("nonprofit needs an organization name (or --ein <EIN>)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(np_src.search(a.query, state=a.state, page=a.page, store=store,
-                                   limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "sec":
-        from .core.env import warn_once
-        from .core.http import using_placeholder_sec_ua
-        from .sources import sec as sec_src
-        if using_placeholder_sec_ua():
-            warn_once(
-                "sec:placeholder-contact-email",
-                "SEC EDGAR requests are using the shared placeholder User-Agent (bob@example.com), "
-                "which SEC Fair Access may 403-throttle. Set your own once via: "
-                "`proviso config set contact-email you@domain.com` (or export PROVISO_CONTACT_EMAIL).",
-            )
-        if a.company:
-            return _emit(sec_src.submissions(a.company, forms=a.forms, limit=a.limit, store=store,
-                                             limiter=limiter, use_cache=use_cache), a.json, a.limit)
-        q = a.fulltext or a.query
-        if not q:
+    elif cmd == "sec":
+        if not a.company and not a.fulltext and not a.query:
             print("sec needs a query, --fulltext <query>, or --company <name|ticker|CIK>", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(sec_src.fulltext(q, forms=a.forms, date_from=a.date_from, date_to=a.date_to,
-                                      entity=a.entity, exact=a.exact, page=a.page, limit=a.limit,
-                                      store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "fara":
-        from .sources import fara as fara_src
+    elif cmd == "fara":
         if not any([a.query, a.principal, a.registrant, a.country, a.reg_number]):
-            print("fara needs a query or at least one filter (--principal, --registrant, --country, --reg-number)",
-                  file=sys.stderr)
+            print(
+                "fara needs a query or at least one filter (--principal, --registrant, --country, --reg-number)",
+                file=sys.stderr,
+            )
             return EXIT_USAGE
-        cache_dir = _Path(a.cache_dir).expanduser() if a.cache_dir else None
-        return _emit(fara_src.search(a.query, principal=a.principal, registrant=a.registrant,
-                                     country=a.country, reg_number=a.reg_number,
-                                     active_only=a.active_only, refresh=a.refresh,
-                                     limit=a.limit or 25, store=store, limiter=limiter,
-                                     cache_dir=cache_dir, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "openalex":
-        from .sources import openalex as oa_src
+    elif cmd == "openalex":
         if not any([a.query, a.author, a.institution, a.funder, a.doi, a.year, a.retracted_only]):
-            print("openalex needs a query or at least one filter (--author, --institution, --funder, --doi, --year, --retracted-only)",
-                  file=sys.stderr)
+            print(
+                "openalex needs a query or at least one filter (--author, --institution, --funder, --doi, --year, --retracted-only)",
+                file=sys.stderr,
+            )
             return EXIT_USAGE
-        return _emit(oa_src.search(a.query, author=a.author, institution=a.institution,
-                                   funder=a.funder, doi=a.doi, year=a.year,
-                                   retracted_only=a.retracted_only, limit=a.limit or 25,
-                                   store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
-    if a.cmd == "epa":
-        from .sources import epa as epa_src
+    elif cmd == "epa":
         if not any([a.query, a.state, a.zip_code]):
             print("epa needs a facility name query or --state / --zip", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(epa_src.search(a.query, state=a.state, zip_code=a.zip_code,
-                                    violators_only=a.violators_only, limit=a.limit or 25,
-                                    store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
-
     return None
+
+
+def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
+                         dynamic_plugins: dict[str, object]) -> int | None:
+    """Dispatch built-in and dynamic source/plugin subcommands; returns exit code or None."""
+    if a.cmd in _ADMIN_CMDS:
+        return None
+
+    preflight_rc = _cli_preflight(a)
+    if preflight_rc is not None:
+        return preflight_rc
+
+    from .core.investigate import invoke_source_spec
+    from .core.registry import get_spec
+
+    sp = dynamic_plugins.get(a.cmd) or get_spec(a.cmd)
+    if sp is None or getattr(sp, "run", None) is None:
+        return None
+
+    qa = getattr(sp, "query_arg", None)
+    qname = qa.name if qa is not None else "query"
+    query_val = getattr(a, qname, None) or ""
+
+    extra_opts: dict[str, object] = {}
+    if getattr(sp, "origin", "builtin") != "builtin" and getattr(a, "where", None) is not None:
+        extra_opts["where"] = a.where
+    for arg in getattr(sp, "args", ()) or ():
+        if getattr(arg, "option_only", False):
+            continue
+        dname = arg.dest_name()
+        if getattr(arg, "cli_only", False) and dname != "cache_dir":
+            continue
+        if hasattr(a, dname):
+            extra_opts[dname] = getattr(a, dname)
+
+    limit_dest = getattr(sp, "limit_dest", "limit") or "limit"
+    limit_default = getattr(sp, "limit_default", 25)
+    if hasattr(a, limit_dest) and getattr(a, limit_dest) is not None:
+        limit_val = int(getattr(a, limit_dest))
+    else:
+        limit_val = int(limit_default) if limit_default is not None else 25
+
+    outcome = invoke_source_spec(
+        sp,
+        query_val,
+        limit=limit_val,
+        store=store,
+        limiter=limiter,
+        use_cache=use_cache,
+        extra=extra_opts,
+    )
+
+    if a.cmd == "usaspending" and getattr(a, "detail", None) and query_val:
+        from .core.results import Hit as _Hit_t
+        if isinstance(outcome, _Hit_t) and outcome.results:
+            got = (outcome.results[0].meta.get("recipient") or "")
+            if query_val.strip().lower() not in got.lower():
+                print(
+                    f"proviso: NOTE -- you passed query {query_val!r}, but "
+                    f"--detail is keyed on the award id and returned "
+                    f"{got!r}. The query was NOT used to select this record.",
+                    file=sys.stderr,
+                )
+
+    use_json = bool(a.json or (a.cmd == "courtlistener" and getattr(a, "format", None) == "json"))
+    emit_limit = limit_val if getattr(sp, "trim_emit_limit", True) else None
+    return _emit(outcome, use_json, emit_limit)
 
 
 def _collect_value_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
@@ -481,6 +356,75 @@ def _collect_value_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
         elif action.option_strings and action.nargs != 0:
             flags.update(action.option_strings)
     return frozenset(flags)
+
+
+def _register_source_subparser(sub: Any, sp: Any) -> None:
+    """Register one `SourceSpec` CLI subparser from its declarative metadata."""
+    if getattr(sp, "origin", "builtin") == "builtin":
+        help_text = getattr(sp, "cli_help", None) or sp.summary
+    else:
+        help_text = f"[plugin:{sp.pack}] {sp.summary}"
+
+    dp = sub.add_parser(sp.name, help=help_text)
+    qa = getattr(sp, "query_arg", None)
+    qname = qa.name if qa is not None else "query"
+    qmode = qa.mode if qa is not None else "optional_empty"
+    qhelp = qa.help if qa is not None else ""
+
+    if qmode == "required":
+        kw_pos: dict[str, Any] = {}
+        if qhelp:
+            kw_pos["help"] = qhelp
+        dp.add_argument(qname, **kw_pos)
+    elif qmode == "optional_none":
+        dp.add_argument(qname, nargs="?", default=None, help=qhelp or f"query for {sp.name}")
+    elif qmode == "optional_empty":
+        dp.add_argument(qname, nargs="?", default="", help=qhelp or f"query for {sp.name}")
+
+    seen_flags: set[str] = set()
+    if getattr(sp, "origin", "builtin") != "builtin" and sp.driver in ("socrata", "arcgis"):
+        has_where = any("--where" in (ag.flags or ()) for ag in (sp.args or ()))
+        if not has_where:
+            dp.add_argument("--where", help="optional SoQL / ArcGIS SQL WHERE filter")
+            seen_flags.add("--where")
+
+    for arg in (getattr(sp, "args", ()) or ()):
+        if getattr(arg, "option_only", False) or not (arg.flags or ()):
+            continue
+        if any(f in seen_flags for f in arg.flags):
+            continue
+        kw: dict[str, Any] = {"default": arg.default}
+        if arg.help:
+            kw["help"] = arg.help
+        if getattr(arg, "metavar", None) is not None:
+            kw["metavar"] = arg.metavar
+        if getattr(arg, "required", False):
+            kw["required"] = True
+        if arg.action is not None:
+            kw["action"] = arg.action
+            if arg.action == "append" and arg.type is not None:
+                kw["type"] = arg.type
+        else:
+            if arg.type is not None:
+                kw["type"] = arg.type
+            if arg.choices is not None:
+                kw["choices"] = list(arg.choices)
+        dp.add_argument(*arg.flags, dest=arg.dest_name(), **kw)
+        seen_flags.update(arg.flags)
+
+    limit_default = getattr(sp, "limit_default", 25)
+    if limit_default is not None:
+        limit_flags = getattr(sp, "limit_flags", ("--limit",)) or ("--limit",)
+        limit_dest = getattr(sp, "limit_dest", "limit") or "limit"
+        limit_help = getattr(sp, "limit_help", "max results shown (the header still reports the true total)")
+        if not any(f in seen_flags for f in limit_flags):
+            dp.add_argument(
+                *limit_flags,
+                dest=limit_dest,
+                type=int,
+                default=limit_default,
+                help=limit_help,
+            )
 
 
 def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
@@ -503,290 +447,6 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     def _limit(sp, default=25):
         sp.add_argument("--limit", type=int, default=default,
                         help="max results shown (the header still reports the true total)")
-
-    n = sub.add_parser("news", help="Google News RSS (free, keyless)")
-    n.add_argument("query"); _limit(n)
-
-    o = sub.add_parser("oscn", help="Oklahoma State Courts Network")
-    o.add_argument("--county",
-                   help="Oklahoma county lowercased, no spaces (caddo, oklahoma, "
-                        "tulsa, rogermills) or an appellate db (oksc/okca/okcr). "
-                        "--list-counties to see all 77.")
-    o.add_argument("--lname"); o.add_argument("--fname")
-    o.add_argument("--year", type=int); o.add_argument("--case")
-    o.add_argument("--list-counties", action="store_true", help="print valid db= values")
-
-    c = sub.add_parser("courtlistener", help="CourtListener (5/min, 50/hr, 125/day)")
-    c.add_argument("query", nargs="?", default=None,
-                   help='QUOTE phrases when counting: "Force Science '
-                        'Institute" -> 155 matches, unquoted -> 51,622')
-    c.add_argument("--type", default="r", choices=["r", "rd", "o", "p"])
-    c.add_argument("--court")
-    c.add_argument("--docket", metavar="COURT:NUMBER",
-                   help="docket-watch mode, e.g. dcd:1:26-cv-01352")
-    c.add_argument("--since", help="--docket only: entries filed on/after YYYY-MM-DD")
-    c.add_argument("--grep", dest="docket_grep",
-                   help="--docket only: filter docket entries by regex")
-    c.add_argument("--format", choices=["rich", "json"], default="rich",
-                   help="json is equivalent to the global --json")
-    c.add_argument("--exact", action="store_true",
-                   help="wrap query in phrase quotes for exact-phrase matching")
-    c.add_argument("--cursor",
-                   help="next page: pass meta.next_cursor from a prior result "
-                        "(v4 pages by cursor, not page number)")
-    _limit(c)
-
-    pp = sub.add_parser("propublica", help="ProPublica Trump-team financial disclosures")
-    pp.add_argument("query"); _limit(pp)
-
-    w = sub.add_parser("web", help="general web search (zero-daemon Mwmbl default; optional API/SearXNG)")
-    w.add_argument("query"); _limit(w)
-    w.add_argument("--provider", default="auto",
-                   choices=["auto", "mwmbl", "brave", "serper", "tavily", "searxng"],
-                   help="search backend (default: auto-detect keys/SEARXNG_URL, else keyless Mwmbl)")
-    w.add_argument("--categories", default="general",
-                   help="general, news, science, files, images…")
-    w.add_argument("--page", type=int, default=1)
-    w.add_argument("--base", help="optional SearXNG instance URL (implies --provider searxng)")
-    w.add_argument("--freshness", default=None,
-                   help="Brave only: pd, pw, pm, py, or YYYY-MM-DDtoYYYY-MM-DD")
-    w.add_argument("--goggle", action="append", default=None,
-                   help="Brave only, repeatable up to 3: a goggle URL, inline rules, or a local .goggle file")
-
-    us = sub.add_parser("usaspending", help="federal awards (no key; real counts)")
-    us.add_argument("query", nargs="?", default=None,
-                    help="recipient name (omit when using --detail, --idv, or --transactions)")
-    us.add_argument("--detail", metavar="RECORD_ID",
-                    help="full FPDS detail for one award (PSC, NAICS, competition) -- "
-                         "pass meta.record_id or the bare numeric id")
-    us.add_argument("--idv", metavar="PIID",
-                    help="child delivery/task orders issued under an IDV/IDIQ")
-    us.add_argument("--transactions", "--modifications", metavar="AWARD_ID",
-                    dest="transactions",
-                    help="per-award modification and transaction history")
-    us.add_argument("--agency",
-                    help="filter by awarding agency (e.g. ICE, CBP, DHS, DOD, or full name)")
-    us.add_argument("--sum", action="store_true", dest="do_sum",
-                    help="total Award Amount across pages; says whether it is complete "
-                         "or a floor")
-    us.add_argument("--max-pages", type=int, default=10,
-                    help="page cap for --sum (100 awards per page)")
-    us.add_argument("--count", action="store_true",
-                    help="return the REAL total by award type instead of a page of awards")
-    us.add_argument("--keywords", action="store_true",
-                    help="full-text keyword search (FUZZY) instead of recipient-name match "
-                         "(also the mode to use for award IDs and PIIDs)")
-    us.add_argument("--all-types", action="store_true",
-                    help="COUNT only: include every award group in the total")
-    us.add_argument("--group",
-                    choices=["contracts", "idvs", "grants", "loans",
-                             "direct_payments", "other_assistance"],
-                    default="contracts",
-                    help="which award group to LIST (the API rejects a mixed list)")
-    us.add_argument("--from", dest="date_from", help="award start on/after YYYY-MM-DD")
-    us.add_argument("--to", dest="date_to", help="award start on/before YYYY-MM-DD")
-    us.add_argument("--page", type=int, default=1)
-    us.add_argument("--limit", type=int, default=25)
-
-    cr = sub.add_parser("crossref", help="scholarly records; DOI lookup is exact")
-    cr.add_argument("query", help="a DOI (exact) or title words (FUZZY discovery)")
-    cr.add_argument("--limit", "--rows", type=int, default=10, dest="rows",
-                    help="max results (alias: --rows)")
-
-    fr = sub.add_parser("fedreg", help="Federal Register rules/notices (real counts)")
-    fr.add_argument("query")
-    fr.add_argument("--type", dest="doc_type",
-                    choices=["rule", "proposed", "notice", "presidential"],
-                    help="filter by document type")
-    fr.add_argument("--agency", help="agency slug, e.g. homeland-security-department")
-    fr.add_argument("--from", dest="date_from", help="published on/after YYYY-MM-DD")
-    fr.add_argument("--to", dest="date_to", help="published on/before YYYY-MM-DD")
-    fr.add_argument("--page", type=int, default=1)
-    fr.add_argument("--limit", "--per-page", type=int, default=20, dest="per_page",
-                    help="max results per page (alias: --per-page)")
-
-    fc = sub.add_parser("fec", help="FEC campaign finance (bulk-first, local index)")
-    fc.add_argument("--from-committee", dest="from_committee", help="giving committee ID, e.g. C00370643")
-    fc.add_argument("--to-committee", dest="to_committee", help="receiving committee ID")
-    fc.add_argument("--committee", help="look up committee ID(s) by name (warns on multiple matches)")
-    fc.add_argument("--cycles", help="FEC cycle or range, e.g. '2008' or '2006-2014' (required)")
-    fc.add_argument("--cache-dir", help="local bulk-file cache (default ~/.proviso/fec_bulk)")
-    _limit(fc)
-
-    ld = sub.add_parser("lda", help="Senate LDA lobbying filings (LD-2; no key)")
-    ld.add_argument("--client", help="client name (case-insensitive substring match)")
-    ld.add_argument("--registrant", help="registrant/lobbying firm name (substring match)")
-    ld.add_argument("--year", action="append", type=int,
-                    help="filing year; repeat for multiple years (e.g. --year 2008 --year 2009)")
-    ld.add_argument("--bill", help='bill number to find named in a filing, e.g. '
-                                   '"H.R. 2994" or "S. 2160" (spacing/periods normalized)')
-    _limit(ld)
-
-    sg = sub.add_parser("samgov", help="SAM.gov contract opportunities and public attachments")
-    sg.add_argument("query", nargs="?", default=None,
-                    help="keywords or quoted solicitation number")
-    sg.add_argument("--detail", "--opp-id", dest="opp_id",
-                    help="full notice narrative for one SAM.gov opportunity ID")
-    sg.add_argument("--attachments", metavar="OPP_ID",
-                    help="list public attachments for an opportunity ID")
-    sg.add_argument("--download", action="store_true",
-                    help="with --attachments: download and archive public files")
-    sg.add_argument("--active-only", action="store_true",
-                    help="only active opportunities")
-    sg.add_argument("--type", dest="notice_type",
-                    help="filter by notice type code")
-    sg.add_argument("--page", type=int, default=1)
-    _limit(sg)
-
-    np_p = sub.add_parser("nonprofit", help="ProPublica Nonprofit Explorer IRS Form 990 search")
-    np_p.add_argument("query", nargs="?", default=None,
-                      help="organization name or EIN")
-    np_p.add_argument("--ein", help="lookup organization and Form 990 filing history by EIN")
-    np_p.add_argument("--year", type=int, help="tax year filter for --ein")
-    np_p.add_argument("--state", help="two-letter state filter, e.g. VA")
-    np_p.add_argument("--page", type=int, default=1)
-    _limit(np_p)
-
-    sc = sub.add_parser("sec", help="SEC EDGAR full-text search (EFTS) and company submissions")
-    sc.add_argument("query", nargs="?", default=None,
-                    help="full-text search query -- quote phrases as '\"exact phrase\"' so the shell "
-                         "preserves quotes (unquoted matches words separately; or use --company)")
-    sc.add_argument("--fulltext",
-                    help="search full text of SEC filings (2001+; quote phrases as '\"exact phrase\"' for exact match)")
-    sc.add_argument("--company", "--cik", dest="company",
-                    help="list company submissions by name, ticker, or 10-digit CIK")
-    sc.add_argument("--forms", help="comma-separated form types, e.g. 10-K,10-Q,8-K")
-    sc.add_argument("--entity", help="filter --fulltext to a CIK or entity name")
-    sc.add_argument("--from", dest="date_from", help="filing date on/after YYYY-MM-DD")
-    sc.add_argument("--to", dest="date_to", help="filing date on/before YYYY-MM-DD")
-    sc.add_argument("--exact", action="store_true",
-                    help="wrap full-text query in phrase quotes for exact-phrase EFTS matching")
-    sc.add_argument("--page", type=int, default=1)
-    _limit(sc)
-
-    sn = sub.add_parser("sanctions", help="OFAC SDN and EU Consolidated sanctions screening")
-    sn.add_argument("query", help="entity or individual name to screen")
-    sn.add_argument("--list", dest="list_choice", choices=["all", "ofac", "eu"], default="all")
-    sn.add_argument("--exact", action="store_true",
-                    help="exact normalized name/alias match only (disable fuzzy scoring)")
-    sn.add_argument("--threshold", type=float, default=0.85,
-                    help="similarity threshold for possible_match (default 0.85)")
-    sn.add_argument("--refresh", action="store_true",
-                    help="force re-download of bulk sanctions CSVs")
-    sn.add_argument("--cache-dir", help="local bulk index cache directory")
-    _limit(sn)
-
-    fa = sub.add_parser("fara", help="DOJ Foreign Agents Registration Act (FARA) foreign principals and registrants")
-    fa.add_argument("query", nargs="?", default="", help="search across foreign principal, registrant, country, or reg number")
-    fa.add_argument("--principal", help="foreign principal name (substring match)")
-    fa.add_argument("--registrant", help="U.S. registrant / lobbying firm name (substring match)")
-    fa.add_argument("--country", help="foreign country / location represented")
-    fa.add_argument("--reg-number", dest="reg_number", help="exact FARA registration number")
-    fa.add_argument("--active-only", action="store_true", help="only currently active foreign-principal registrations")
-    fa.add_argument("--refresh", action="store_true", help="force re-download of bulk FARA dataset")
-    fa.add_argument("--cache-dir", help="local FARA bulk SQLite cache directory")
-    _limit(fa)
-
-    wb = sub.add_parser("wayback", help="Internet Archive Wayback Machine CDX historical URL capture index")
-    wb.add_argument("url", help="target URL or domain to look up in the Wayback Machine")
-    wb.add_argument("--match-type", dest="match_type", choices=["exact", "prefix", "host", "domain"],
-                    default="exact", help="CDX URL matching mode (default: exact)")
-    wb.add_argument("--from", dest="date_from", help="captures on/after YYYY-MM-DD or YYYYMMDD")
-    wb.add_argument("--to", dest="date_to", help="captures on/before YYYY-MM-DD or YYYYMMDD")
-    wb.add_argument("--status-code", dest="status_code", help="filter by HTTP status at capture time, e.g. 200")
-    wb.add_argument("--collapse-digest", action="store_true",
-                    help="deduplicate consecutive captures with identical SHA-1 content digest")
-    _limit(wb)
-
-    oa = sub.add_parser("openalex", help="OpenAlex scholarly works, authors, institutions, grants, and retractions")
-    oa.add_argument("query", nargs="?", default="", help="title/abstract/fulltext keywords")
-    oa.add_argument("--author", help="author name, ORCID (0000-...), or OpenAlex author ID")
-    oa.add_argument("--institution", help="institution name, ROR URL, or OpenAlex institution ID")
-    oa.add_argument("--funder", help="funding agency or grant funder name")
-    oa.add_argument("--doi", help="exact DOI lookup")
-    oa.add_argument("--year", help="publication year or range (e.g. 2024 or 2020-2025)")
-    oa.add_argument("--retracted-only", action="store_true",
-                    help="only return works flagged as retracted (Retraction Watch / OpenAlex)")
-    _limit(oa)
-
-    soc = sub.add_parser("socrata", help="Generic Socrata / Tyler SODA v2 open-data portal driver (state/city checkbooks)")
-    soc.add_argument("query", nargs="?", default="", help="full-text search ($q) across the Socrata dataset")
-    soc.add_argument("--domain", required=True, help="Socrata portal hostname, e.g. data.cityofnewyork.us")
-    soc.add_argument("--dataset", required=True, help="Socrata 4x4 dataset identifier, e.g. abcd-1234")
-    soc.add_argument("--where", help="exact SoQL $where filter expression")
-    soc.add_argument("--select", help="SoQL $select projection")
-    soc.add_argument("--order", help="SoQL $order clause")
-    _limit(soc)
-
-    arc = sub.add_parser("arcgis", help="Generic Esri ArcGIS REST FeatureServer / MapServer driver (county parcels, GIS)")
-    arc.add_argument("query", nargs="?", default="", help="value to match against --field (or SQL WHERE clause)")
-    arc.add_argument("--layer-url", dest="layer_url", required=True,
-                     help="ArcGIS REST layer URL (.../FeatureServer/0 or .../MapServer/0)")
-    arc.add_argument("--field", help="attribute column name for substring search")
-    arc.add_argument("--where", help="explicit ArcGIS SQL WHERE clause")
-    arc.add_argument("--out-fields", dest="out_fields", default="*", help="comma-separated output fields (default: *)")
-    _limit(arc)
-
-    kv = sub.add_parser("kev", help="CISA Known Exploited Vulnerabilities (KEV) & NIST NVD CVE 2.0")
-    kv.add_argument("query", nargs="?", default="", help="CVE ID, vendor, product, or keyword")
-    kv.add_argument("--vendor", help="filter CISA KEV by vendorProject")
-    kv.add_argument("--product", help="filter CISA KEV by product")
-    kv.add_argument("--cve", dest="cve_id", help="exact CVE ID (e.g. CVE-2024-21887)")
-    kv.add_argument("--ransomware-only", action="store_true", help="only KEVs with known ransomware campaign use")
-    kv.add_argument("--nvd", action="store_true", help="query NIST NVD CVE 2.0 API instead of CISA KEV catalog")
-    _limit(kv)
-
-    ct = sub.add_parser("crtsh", help="crt.sh Certificate Transparency log search (subdomains & shared SANs)")
-    ct.add_argument("domain", help="domain or wildcard (e.g. example.gov or %%.example.gov)")
-    ct.add_argument("--active-only", action="store_true", help="exclude expired certificates")
-    _limit(ct)
-
-    ep = sub.add_parser("epa", help="EPA ECHO regulated facilities, non-compliance quarters & penalties")
-    ep.add_argument("query", nargs="?", default="", help="facility name")
-    ep.add_argument("--state", help="two-letter state filter")
-    ep.add_argument("--zip", dest="zip_code", help="5-digit ZIP code filter")
-    ep.add_argument("--violators-only", action="store_true", help="only facilities currently in non-compliance")
-    _limit(ep)
-
-    of = sub.add_parser("openfda", help="OpenFDA device recalls, 510(k) clearances, enforcement & FAERS")
-    of.add_argument("query", nargs="?", default="", help="device, drug, or Lucene query")
-    of.add_argument("--endpoint", choices=["recall", "510k", "enforcement", "drug_event"], default="recall",
-                    help="OpenFDA endpoint (default: recall)")
-    of.add_argument("--firm", help="exact recalling_firm / applicant filter")
-    _limit(of)
-
-    cf = sub.add_parser("cfpb", help="CFPB Consumer Complaint Database search and narratives")
-    cf.add_argument("query", nargs="?", default="", help="full-text search across complaint narratives")
-    cf.add_argument("--company", help="exact company name filter")
-    cf.add_argument("--product", help="product category filter")
-    cf.add_argument("--state", help="two-letter state filter")
-    _limit(cf)
-
-    ic = sub.add_parser("icij", help="ICIJ Offshore Leaks bulk SQLite database")
-    ic.add_argument("query", help="entity, officer, or intermediary name")
-    ic.add_argument("--type", dest="node_type", choices=["all", "entity", "officer", "intermediary"],
-                    default="all", help="node type filter (default: all)")
-    ic.add_argument("--jurisdiction", help="jurisdiction substring filter (e.g. British Virgin Islands)")
-    ic.add_argument("--dataset", help="source leak dataset filter (e.g. Panama Papers)")
-    ic.add_argument("--refresh", action="store_true", help="force re-download of bulk ICIJ archive")
-    ic.add_argument("--cache-dir", help="local bulk index cache directory")
-    _limit(ic)
-
-    br = sub.add_parser("brokers", help="State statutory data-broker registries (CA, VT, TX, OR)")
-    br.add_argument("query", help="company name, DBA, or domain")
-    br.add_argument("--state", default="all", help="state code (CA, VT, TX, OR, or all)")
-    br.add_argument("--exact", action="store_true", help="exact normalized name/DBA match only")
-    br.add_argument("--refresh", action="store_true", help="force re-download of state broker CSV feeds")
-    br.add_argument("--cache-dir", help="local bulk index cache directory")
-    _limit(br)
-
-    gd = sub.add_parser("gdelt", help="GDELT DOC 2.0 global news article discovery API")
-    gd.add_argument("query", help="search phrase or keywords")
-    gd.add_argument("--domain", help="restrict to domain (domain:...)")
-    gd.add_argument("--country", help="source country filter (sourcecountry:...)")
-    gd.add_argument("--language", help="source language filter (sourcelang:...)")
-    gd.add_argument("--timespan", help="window such as 7d, 24h, 3m")
-    _limit(gd)
 
     inv = sub.add_parser("investigate", help="cross-source sweep with automatic CIK/EIN/UEI/domain pivots")
     inv.add_argument("query", help="target entity, contractor, or organization name")
@@ -964,33 +624,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                       help="optional duration to prune stored upstream records (e.g. 90d)")
     stpr.add_argument("--vacuum", action="store_true", help="checkpoint WAL and VACUUM SQLite store after pruning")
 
-    # Dynamic top-level subcommands registered AFTER built-ins so reserved names can never collide
+    # Source subcommands (built-in + plugin) registered AFTER admin commands so reserved names never collide
     from .core.registry import all_specs as _reg_all_specs
     _dynamic_plugins: dict[str, object] = {}
     for _sp in _reg_all_specs():
         if _sp.run is not None and _sp.name not in sub.choices:
-            _dp = sub.add_parser(_sp.name, help=f"[plugin:{_sp.pack}] {_sp.summary}")
-            _dp.add_argument("query", nargs="?", default="", help=f"query for {_sp.name}")
-            seen_flags: set[str] = set()
-            if _sp.driver in ("socrata", "arcgis"):
-                seen_flags.add("--where")
-                _has_where = any("--where" in (ag.flags or ()) for ag in (_sp.args or ()))
-                if not _has_where:
-                    _dp.add_argument("--where", help="optional SoQL / ArcGIS SQL WHERE filter")
-            for _arg in (_sp.args or ()):
-                _kw: dict[str, object] = {"help": _arg.help, "default": _arg.default}
-                if _arg.action is not None:
-                    _kw["action"] = _arg.action
-                else:
-                    if _arg.type is not None:
-                        _kw["type"] = _arg.type
-                    if _arg.choices is not None:
-                        _kw["choices"] = _arg.choices
-                if not any(f in seen_flags for f in (_arg.flags or ())):
-                    _dp.add_argument(*_arg.flags, dest=_arg.dest_name(), **_kw)
-                    seen_flags.update(_arg.flags or ())
-            _limit(_dp)
-            _dynamic_plugins[_sp.name] = _sp
+            _register_source_subparser(sub, _sp)
+            if getattr(_sp, "origin", "builtin") != "builtin":
+                _dynamic_plugins[_sp.name] = _sp
 
     return p, _dynamic_plugins
 
@@ -1316,7 +957,16 @@ def main(argv=None) -> int:
             res = mcp_server.call_mcp_tool(a.call, call_args)
             print(json.dumps(res, indent=2, default=str))
             return EXIT_USAGE if res.get("isError") else 0
+        if a.wait_max > 0:
+            with Store() as mcp_store:
+                mcp_lim = Limiter(mcp_store)
+                mcp_lim.wait_for_spacing = True
+                mcp_lim.wait_max_s = a.wait_max
+                return mcp_server.serve_stdio(store=mcp_store, limiter=mcp_lim)
         return mcp_server.serve_stdio()
+
+    if a.cmd == "oscn" and getattr(a, "list_counties", False):
+        return _print_oscn_counties()
 
     store = Store()
     try:
@@ -1713,12 +1363,19 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"source:   OCR ({_pdf_provenance['pages_ocred']} pages) "
                           f"-- NOT verbatim, NOT human-verified")
                 else:
-                    print(f"source:   PDF text layer ({_pdf_provenance.get('chars', 0):,} chars, exact)")
+                    _via = f", {_pdf_provenance['backend']}" if _pdf_provenance.get("backend") else ""
+                    print(f"source:   PDF text layer ({_pdf_provenance.get('chars', 0):,} chars, exact{_via})")
             _delta = (f"{stats['reduction_pct']}% reduction" if not stats.get("expanded")
                       else f"EXPANDED by {stats['extracted_tokens_est'] - stats['raw_tokens_est']:,} tok "
                            f"-- the source was already small")
             print(f"raw ~{stats['raw_tokens_est']:,} tok -> extracted ~{stats['extracted_tokens_est']:,} tok "
                   f"({_delta})\n")
+            _mech = payload.get("mechanical_checks") or {}
+            if _mech.get("hidden_text_detected"):
+                print(
+                    f"  !! WARNING: stripped {_mech.get('hidden_span_count', 0)} hidden-text span(s) "
+                    f"({_mech.get('hidden_chars', 0)} chars; {', '.join(_mech.get('mechanisms') or [])})"
+                )
             if "matches" in payload and not [m for m in payload["matches"]
                                              if m["pattern"] != "__truncated__"]:
                 pats = ", ".join(repr(x) for x in (a.grep or []))
@@ -1826,6 +1483,9 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             for r in rows:
                 print(f"\n{r['source']}")
                 print(f"  usage:     {', '.join(r['windows'])}")
+                c = r.get("contention") or {}
+                if c.get("calls_last_60s", 0) > 0:
+                    print(f"  velocity:  {c['calls_last_10s']} in 10s, {c['calls_last_60s']} in 60s ({c['regime']})")
                 if r["session"]:
                     ss = r["session"]
                     print(f"  session:   {ss['used']}/{ss['max']} per {int(ss['window_s'])}s")

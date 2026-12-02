@@ -261,13 +261,41 @@ SOURCE_PACKS: dict[str, str] = {
 }
 
 
-def build_builtin_specs(spec_cls: Any) -> list[Any]:
+def build_builtin_specs(
+    spec_cls: Any,
+    arg_cls: Any = None,
+    query_arg_cls: Any = None,
+    probe_cls: Any = None,
+) -> list[Any]:
     """Instantiate the built-in ``SourceSpec`` list using ``spec_cls``."""
+    from . import builtin_runners as _r
+
+    def _A(*flags: str, **kw: Any) -> Any:
+        return arg_cls(flags=flags, **kw) if arg_cls is not None else None
+
+    def _Q(name: str = "query", mode: str = "optional_empty", help: str = "") -> Any:
+        return query_arg_cls(name=name, mode=mode, help=help) if query_arg_cls is not None else None
+
+    def _P(label: str, query: str = "probe", *, options: dict[str, Any] | None = None, env: dict[str, str] | None = None) -> Any:
+        if probe_cls is None:
+            return None
+        return probe_cls(label=label, query=query, options=options or {}, env=env or {})
+
+    def _spec(**kw: Any) -> Any:
+        if arg_cls is None:
+            kw.pop("args", None)
+        if query_arg_cls is None:
+            kw.pop("query_arg", None)
+        if probe_cls is None:
+            kw.pop("conformance_probes", None)
+        return spec_cls(**kw)
+
     return [
-        spec_cls(
+        _spec(
             name="news",
             policy_name="news_rss",
             summary="Google News RSS feed search (keyless discovery; redirect URLs)",
+            cli_help="Google News RSS (free, keyless)",
             corpus="Google News RSS index of recent news articles.",
             not_searched=(
                 "paywalled archives not indexed by Google News",
@@ -280,11 +308,17 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=True,
             counts=False,
             tier=1,
+            query_arg=_Q("query", "required"),
+            limit_default=25,
+            trim_emit_limit=True,
+            run=_r._run_news,
+            conformance_probes=(_P("news_rss.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="web",
             policy_name="web",
             summary="General web search (zero-daemon Mwmbl default; optional API key or SearXNG)",
+            cli_help="general web search (zero-daemon Mwmbl default; optional API/SearXNG)",
             corpus="General web search (keyless Mwmbl REST API by default; optional Brave, Serper, Tavily, or SearXNG override).",
             not_searched=(
                 "paywalled or login-walled sites",
@@ -298,11 +332,55 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=False,
             tier=4,
             driver="engine",
+            query_arg=_Q("query", "required"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--provider",
+                    default="auto",
+                    choices=("auto", "mwmbl", "brave", "serper", "tavily", "searxng"),
+                    help="search backend (default: auto-detect keys/SEARXNG_URL, else keyless Mwmbl)",
+                    option_help="auto | mwmbl | brave | serper | tavily | searxng (default: auto)",
+                ),
+                _A(
+                    "--categories",
+                    default="general",
+                    help="general, news, science, files, images…",
+                    option_help="general | news | science | files | images (default: general)",
+                ),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+                _A(
+                    "--base",
+                    help="optional SearXNG instance URL (implies --provider searxng)",
+                    option_help="optional SearXNG instance URL (implies provider=searxng)",
+                ),
+                _A(
+                    "--freshness",
+                    default=None,
+                    help="Brave only: pd, pw, pm, py, or YYYY-MM-DDtoYYYY-MM-DD",
+                    option_help="Brave only: pd | pw | pm | py | YYYY-MM-DDtoYYYY-MM-DD",
+                ),
+                _A(
+                    "--goggle",
+                    dest="goggles",
+                    aliases=("goggle",),
+                    action="append",
+                    default=None,
+                    help="Brave only, repeatable up to 3: a goggle URL, inline rules, or a local .goggle file",
+                    option_help="list[str] (Brave only, up to 3 URLs, inline rules, or .goggle paths)",
+                ),
+            ),
+            run=_r._run_web,
+            conformance_probes=(
+                _P("web.search", "probe", options={"provider": "brave"}, env={"BRAVE_API_KEY": "conformance-test-key"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="oscn",
             policy_name="oscn",
             summary="Oklahoma State Courts Network (OSCN) dockets and party search",
+            cli_help="Oklahoma State Courts Network",
             corpus="OSCN dockets for the requested Oklahoma county/court and year filter.",
             not_searched=(
                 "non-OSCN Oklahoma municipal courts",
@@ -315,11 +393,32 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=True,
             counts=True,
             tier=5,
+            query_arg=_Q("query", "none"),
+            limit_default=None,
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    "--county",
+                    aliases=("court",),
+                    help="Oklahoma county lowercased, no spaces (caddo, oklahoma, tulsa, rogermills) or an appellate db (oksc/okca/okcr). --list-counties to see all 77.",
+                    option_help="Oklahoma county name (e.g. oklahoma, tulsa, caddo; default: oklahoma)",
+                ),
+                _A("--lname", option_help="party last name (falls back to query when omitted)"),
+                _A("--fname", option_help="party first name"),
+                _A("--year", type=int, option_help="4-digit filing year"),
+                _A("--case", option_help="exact case number lookup (e.g. CJ-2024-123)"),
+                _A("--list-counties", action="store_true", cli_only=True, help="print valid db= values"),
+            ),
+            run=_r._run_oscn,
+            conformance_probes=(
+                _P("oscn.search", "", options={"county": "caddo", "lname": "Probe"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="courtlistener",
             policy_name="courtlistener",
             summary="Free Law Project CourtListener opinions, RECAP dockets, and docket-watch",
+            cli_help="CourtListener (5/min, 50/hr, 125/day)",
             corpus="CourtListener RECAP archive of crowd-sourced PACER dockets/filings and published case-law opinions.",
             not_searched=(
                 "PACER dockets or filings that no RECAP user has ever purchased/uploaded",
@@ -334,11 +433,71 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             requires_key="COURTLISTENER_TOKEN (optional; ~/.config/courtlistener/token)",
             tier=2,
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help='QUOTE phrases when counting: "Force Science Institute" -> 155 matches, unquoted -> 51,622',
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--type",
+                    dest="type",
+                    aliases=("kind",),
+                    default="r",
+                    choices=("r", "rd", "o", "p"),
+                    option_help="r (RECAP dockets) | rd (RECAP documents) | o (opinions) | p (judges/people)",
+                ),
+                _A("--court", option_help="CourtListener court id filter (e.g. dcd, ca9)"),
+                _A(
+                    "--docket",
+                    metavar="COURT:NUMBER",
+                    help="docket-watch mode, e.g. dcd:1:26-cv-01352",
+                    option_help="COURT:NUMBER docket-watch mode (e.g. dcd:1:26-cv-01352)",
+                ),
+                _A(
+                    "--since",
+                    help="--docket only: entries filed on/after YYYY-MM-DD",
+                    option_help="YYYY-MM-DD lower bound for docket-watch entries",
+                ),
+                _A(
+                    "--grep",
+                    dest="docket_grep",
+                    aliases=("grep",),
+                    help="--docket only: filter docket entries by regex",
+                    option_help="regex filter for docket-watch entries",
+                ),
+                _A(
+                    "--format",
+                    choices=("rich", "json"),
+                    default="rich",
+                    cli_only=True,
+                    help="json is equivalent to the global --json",
+                ),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="wrap query in phrase quotes for exact-phrase matching",
+                    option_help="bool — wrap query in phrase quotes for exact-phrase matching",
+                ),
+                _A(
+                    "--cursor",
+                    help="next page: pass meta.next_cursor from a prior result (v4 pages by cursor, not page number)",
+                    option_help="pagination cursor from prior meta.next_cursor",
+                ),
+            ),
+            run=_r._run_courtlistener,
+            conformance_probes=(
+                _P("courtlistener.search", "probe"),
+                _P("courtlistener.docket", "", options={"docket": "dcd:1:26-cv-01352"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="propublica",
             policy_name="propublica_disclosures",
             summary="ProPublica Trump-administration appointee financial disclosures (OGE Form 278e)",
+            cli_help="ProPublica Trump-team financial disclosures",
             corpus="ProPublica's Trump-team executive-branch appointee financial disclosures index.",
             not_searched=(
                 "career civil-service disclosures not in ProPublica's appointee dataset",
@@ -351,11 +510,17 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=True,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "required"),
+            limit_default=25,
+            trim_emit_limit=True,
+            run=_r._run_propublica,
+            conformance_probes=(_P("propublica_disclosures.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="usaspending",
             policy_name="usaspending",
             summary="USAspending.gov federal prime contracts, IDV task orders, grants, and modifications",
+            cli_help="federal awards (no key; real counts)",
             corpus="USAspending.gov prime award and transaction endpoints (FPDS-NG & FABS mirror, FY2008-present).",
             not_searched=(
                 "subawards and pass-through subcontracts (prime awards only by default)",
@@ -371,11 +536,103 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="recipient name (omit when using --detail, --idv, or --transactions)",
+            ),
+            limit_default=25,
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    "--detail",
+                    metavar="RECORD_ID",
+                    help="full FPDS detail for one award (PSC, NAICS, competition) -- pass meta.record_id or the bare numeric id",
+                    option_help="numeric internal award ID for full FPDS detail",
+                ),
+                _A(
+                    "--idv",
+                    metavar="PIID",
+                    help="child delivery/task orders issued under an IDV/IDIQ",
+                    option_help="parent PIID for child delivery/task orders",
+                ),
+                _A(
+                    "--transactions",
+                    "--modifications",
+                    dest="transactions",
+                    aliases=("modifications",),
+                    metavar="AWARD_ID",
+                    help="per-award modification and transaction history",
+                    option_help="award ID or PIID for modification history",
+                ),
+                _A(
+                    "--agency",
+                    help="filter by awarding agency (e.g. ICE, CBP, DHS, DOD, or full name)",
+                    option_help="awarding agency code or name (e.g. ICE, CBP, DHS, DOD)",
+                ),
+                _A(
+                    "--sum",
+                    dest="do_sum",
+                    aliases=("sum",),
+                    action="store_true",
+                    help="total Award Amount across pages; says whether it is complete or a floor",
+                    option_help="bool — compute Award Amount sum across pages",
+                ),
+                _A(
+                    "--max-pages",
+                    type=int,
+                    default=10,
+                    help="page cap for --sum (100 awards per page)",
+                    option_help="int page cap for sum=True (default: 10)",
+                ),
+                _A(
+                    "--count",
+                    action="store_true",
+                    help="return the REAL total by award type instead of a page of awards",
+                    option_help="bool — return real counts by award type",
+                ),
+                _A(
+                    "--keywords",
+                    action="store_true",
+                    help="full-text keyword search (FUZZY) instead of recipient-name match (also the mode to use for award IDs and PIIDs)",
+                    option_help="bool — full-text keyword search instead of recipient-name match",
+                ),
+                _A(
+                    dest="by_recipient",
+                    option_only=True,
+                    type=bool,
+                    default=True,
+                    option_help="bool — recipient-name match (default: True; inverse of keywords)",
+                ),
+                _A(
+                    "--all-types",
+                    action="store_true",
+                    help="COUNT only: include every award group in the total",
+                    option_help="bool — with count=True, include IDVs/grants/loans in total",
+                ),
+                _A(
+                    "--group",
+                    choices=("contracts", "idvs", "grants", "loans", "direct_payments", "other_assistance"),
+                    default="contracts",
+                    help="which award group to LIST (the API rejects a mixed list)",
+                ),
+                _A("--from", dest="date_from", aliases=("from",), help="award start on/after YYYY-MM-DD"),
+                _A("--to", dest="date_to", aliases=("to",), help="award start on/before YYYY-MM-DD"),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+            ),
+            run=_r._run_usaspending,
+            conformance_probes=(
+                _P("usaspending.search", "Probe LLC"),
+                _P("usaspending.counts", "Probe LLC", options={"count": True}),
+                _P("usaspending.idv_orders", "", options={"idv": "70CDCR20D00000011"}),
+                _P("usaspending.transactions", "", options={"transactions": "CONT_AWD_0001"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="crossref",
             policy_name="crossref",
             summary="Crossref scholarly DOI resolver and bibliographic metadata search",
+            cli_help="scholarly records; DOI lookup is exact",
             corpus="Crossref works index (~150M scholarly records with registered DOIs).",
             not_searched=(
                 "works without a Crossref DOI (working papers, some books, agency reports)",
@@ -387,11 +644,29 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=False,
             tier=1,
+            query_arg=_Q("query", "required", help="a DOI (exact) or title words (FUZZY discovery)"),
+            limit_flags=("--limit", "--rows"),
+            limit_dest="rows",
+            limit_default=10,
+            limit_help="max results (alias: --rows)",
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    dest="rows",
+                    option_only=True,
+                    type=int,
+                    default=10,
+                    option_help="max results (integer, overrides limit)",
+                ),
+            ),
+            run=_r._run_crossref,
+            conformance_probes=(_P("crossref.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="fedreg",
             policy_name="federal_register",
             summary="U.S. Federal Register rules, proposed rules, notices, and presidential documents",
+            cli_help="Federal Register rules/notices (real counts)",
             corpus="Federal Register (federalregister.gov API v1, 1994-present).",
             not_searched=(
                 "agency guidance documents or memos not published in the Federal Register",
@@ -404,11 +679,41 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "required"),
+            limit_flags=("--limit", "--per-page"),
+            limit_dest="per_page",
+            limit_default=20,
+            limit_help="max results per page (alias: --per-page)",
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    "--type",
+                    dest="doc_type",
+                    aliases=("type",),
+                    choices=("rule", "proposed", "prorule", "notice", "presidential", "presdocu"),
+                    help="filter by document type",
+                    option_help="rule | proposed | notice | presidential (also accepts prorule | presdocu)",
+                ),
+                _A("--agency", help="agency slug, e.g. homeland-security-department"),
+                _A("--from", dest="date_from", aliases=("from",), help="published on/after YYYY-MM-DD"),
+                _A("--to", dest="date_to", aliases=("to",), help="published on/before YYYY-MM-DD"),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+                _A(
+                    dest="per_page",
+                    option_only=True,
+                    type=int,
+                    default=20,
+                    option_help="int results per page (overrides limit)",
+                ),
+            ),
+            run=_r._run_fedreg,
+            conformance_probes=(_P("federal_register.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="lda",
             policy_name="lda",
             summary="U.S. Senate Lobbying Disclosure Act (LDA) LD-1 registrations and LD-2 activity reports",
+            cli_help="Senate LDA lobbying filings (LD-2; no key)",
             corpus="U.S. Senate LDA filings database (lda.senate.gov API v1, 1999-present, LD-1 and LD-2 filings).",
             not_searched=(
                 "LD-203 semi-annual political contribution reports (`/api/v1/contributions/`)",
@@ -424,11 +729,40 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             requires_key=None,
             tier=1,
+            query_arg=_Q("query", "none"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--client",
+                    help="client name (case-insensitive substring match)",
+                    option_help="client name filter (defaults to query when neither client nor registrant is given)",
+                ),
+                _A(
+                    "--registrant",
+                    help="registrant/lobbying firm name (substring match)",
+                    option_help="lobbying firm / registrant name filter",
+                ),
+                _A(
+                    "--year",
+                    action="append",
+                    type=int,
+                    help="filing year; repeat for multiple years (e.g. --year 2008 --year 2009)",
+                    option_help="int filing year filter (or list[int] years)",
+                ),
+                _A(
+                    "--bill",
+                    help='bill number to find named in a filing, e.g. "H.R. 2994" or "S. 2160" (spacing/periods normalized)',
+                ),
+            ),
+            run=_r._run_lda,
+            conformance_probes=(_P("lda.search", "", options={"client": "Probe LLC"}),),
         ),
-        spec_cls(
+        _spec(
             name="fec",
             policy_name="fec",
             summary="Federal Election Commission (FEC) campaign finance (bulk SQLite index of pas2/oth/cm zips)",
+            cli_help="FEC campaign finance (bulk-first, local index)",
             corpus="FEC campaign-finance bulk files (`pas2` committee->candidate, `oth` committee->committee, `cm` committee master, indexed locally in SQLite).",
             not_searched=(
                 "individual (non-committee) itemized contributions -- the bulk `indiv` file",
@@ -446,11 +780,57 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             requires_key=None,
             tier=3,
             driver="bulk",
+            query_arg=_Q("query", "none"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--from-committee",
+                    dest="from_committee",
+                    help="giving committee ID, e.g. C00370643",
+                    option_help="source FEC committee ID (C00...) for committee->candidate/committee flow",
+                ),
+                _A(
+                    "--to-committee",
+                    dest="to_committee",
+                    help="receiving committee ID",
+                    option_help="target FEC committee ID for two-committee flow",
+                ),
+                _A(
+                    "--committee",
+                    help="look up committee ID(s) by name (warns on multiple matches)",
+                    option_help="committee name substring lookup across cm.txt",
+                ),
+                _A(
+                    "--cycles",
+                    help="FEC cycle or range, e.g. '2008' or '2006-2014' (required)",
+                    option_help="2-year cycles as string ('2024', '2022-2024') or list[int] ([2024, 2026])",
+                ),
+                _A(
+                    "--cache-dir",
+                    cli_only=True,
+                    help="local bulk-file cache (default ~/.proviso/fec_bulk)",
+                ),
+            ),
+            run=_r._run_fec,
+            conformance_probes=(
+                _P(
+                    "fec.between",
+                    "",
+                    options={
+                        "from_committee": "C00000001",
+                        "to_committee": "C00000002",
+                        "cycles": "2008",
+                        "cache_dir": "{tmp_dir}/fec",
+                    },
+                ),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="samgov",
             policy_name="samgov",
             summary="SAM.gov federal contract opportunities, solicitation notices, and public attachments",
+            cli_help="SAM.gov contract opportunities and public attachments",
             corpus="SAM.gov contract opportunities index (sgs/v1/search?index=opp and opps/v2/opportunities).",
             not_searched=(
                 "awarded contracts and task orders (use `usaspending`)",
@@ -463,11 +843,52 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_none", help="keywords or quoted solicitation number"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--detail",
+                    "--opp-id",
+                    dest="detail",
+                    aliases=("opp_id",),
+                    help="full notice narrative for one SAM.gov opportunity ID",
+                    option_help="SAM.gov opportunity ID for full notice body",
+                ),
+                _A(
+                    "--attachments",
+                    metavar="OPP_ID",
+                    help="list public attachments for an opportunity ID",
+                    option_help="SAM.gov opportunity ID for attachment listing",
+                ),
+                _A(
+                    "--download",
+                    action="store_true",
+                    help="with --attachments: download and archive public files",
+                ),
+                _A(
+                    "--active-only",
+                    action="store_true",
+                    help="only active opportunities",
+                    option_help="bool — restrict to active opportunities",
+                ),
+                _A(
+                    "--type",
+                    dest="notice_type",
+                    aliases=("type",),
+                    help="filter by notice type code",
+                    option_help="notice type filter code",
+                ),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+            ),
+            run=_r._run_samgov,
+            conformance_probes=(_P("samgov.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="nonprofit",
             policy_name="nonprofit",
             summary="ProPublica Nonprofit Explorer IRS Form 990 index, financials, and filing PDFs",
+            cli_help="ProPublica Nonprofit Explorer IRS Form 990 search",
             corpus="ProPublica Nonprofit Explorer API v2 (IRS Form 990, 990-EZ, and 990-PF filings and EO BMF index).",
             not_searched=(
                 "Schedule B donor names and addresses (redacted by the IRS from public Form 990 disclosures)",
@@ -482,11 +903,27 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_none", help="organization name or EIN"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--ein",
+                    help="lookup organization and Form 990 filing history by EIN",
+                    option_help="9-digit EIN for exact IRS Form 990 lookup",
+                ),
+                _A("--year", type=int, help="tax year filter for --ein", option_help="int tax year filter for ein lookup"),
+                _A("--state", help="two-letter state filter, e.g. VA", option_help="2-letter U.S. state filter"),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+            ),
+            run=_r._run_nonprofit,
+            conformance_probes=(_P("nonprofit.search", "Probe Foundation"),),
         ),
-        spec_cls(
+        _spec(
             name="sec",
             policy_name="sec",
             summary="SEC EDGAR full-text filing search (EFTS) and company submission history by CIK/ticker",
+            cli_help="SEC EDGAR full-text search (EFTS) and company submissions",
             corpus="U.S. SEC EDGAR filings index (2001-present full text via EFTS; company submissions via data.sec.gov).",
             not_searched=(
                 "privately held companies without SEC reporting obligations (unless named in a public filer's exhibit or 8-K)",
@@ -500,11 +937,53 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="full-text search query -- quote phrases as '\"exact phrase\"' so the shell preserves quotes (unquoted matches words separately; or use --company)",
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--fulltext",
+                    help="search full text of SEC filings (2001+; quote phrases as '\"exact phrase\"' for exact match)",
+                    option_help="full-text search query fallback when query is empty",
+                ),
+                _A(
+                    "--company",
+                    "--cik",
+                    dest="company",
+                    aliases=("cik",),
+                    help="list company submissions by name, ticker, or 10-digit CIK",
+                    option_help="ticker, company name, or 10-digit CIK for submissions",
+                ),
+                _A("--forms", help="comma-separated form types, e.g. 10-K,10-Q,8-K"),
+                _A(
+                    "--entity",
+                    help="filter --fulltext to a CIK or entity name",
+                    option_help="CIK or entity name filter for fulltext search",
+                ),
+                _A("--from", dest="date_from", aliases=("from",), help="filing date on/after YYYY-MM-DD"),
+                _A("--to", dest="date_to", aliases=("to",), help="filing date on/before YYYY-MM-DD"),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="wrap full-text query in phrase quotes for exact-phrase EFTS matching",
+                ),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+            ),
+            run=_r._run_sec,
+            conformance_probes=(
+                _P("sec.fulltext", '"Probe Corp"'),
+                _P("sec.submissions", "", options={"company": "0001070985"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="sanctions",
             policy_name="sanctions",
             summary="U.S. Treasury OFAC SDN and EU Consolidated Financial Sanctions bulk index",
+            cli_help="OFAC SDN and EU Consolidated sanctions screening",
             corpus="U.S. Treasury OFAC Specially Designated Nationals (SDN) list and EU Financial Sanctions Consolidated list (indexed locally in SQLite).",
             not_searched=(
                 "OFAC Consolidated Non-SDN lists (SSI, CAPTA, NS-MBS) unless included in SDN",
@@ -518,11 +997,44 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             tier=3,
             driver="bulk",
+            query_arg=_Q("query", "required", help="entity or individual name to screen"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--list",
+                    dest="list_choice",
+                    aliases=("list",),
+                    choices=("all", "ofac", "eu"),
+                    default="all",
+                    option_help="all | ofac | eu",
+                ),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="exact normalized name/alias match only (disable fuzzy scoring)",
+                    option_help="bool — exact normalized name/alias match only",
+                ),
+                _A(
+                    "--threshold",
+                    type=float,
+                    default=0.85,
+                    help="similarity threshold for possible_match (default 0.85)",
+                    option_help="float similarity threshold for possible_match (default: 0.85)",
+                ),
+                _A("--refresh", action="store_true", help="force re-download of bulk sanctions CSVs"),
+                _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
+            ),
+            run=_r._run_sanctions,
+            conformance_probes=(
+                _P("sanctions.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/sanctions"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="fara",
             policy_name="fara",
             summary="U.S. DOJ Foreign Agents Registration Act (FARA) registrants and foreign principals",
+            cli_help="DOJ Foreign Agents Registration Act (FARA) foreign principals and registrants",
             corpus="U.S. Department of Justice FARA eFile bulk/API registry of active and terminated foreign principals and registrants (efile.fara.gov).",
             not_searched=(
                 "Domestic lobbying registrations under the Lobbying Disclosure Act (use `proviso lda`)",
@@ -536,11 +1048,33 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             tier=3,
             driver="bulk",
+            query_arg=_Q("query", "optional_empty", help="search across foreign principal, registrant, country, or reg number"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--principal", help="foreign principal name (substring match)", option_help="foreign principal name filter"),
+                _A("--registrant", help="U.S. registrant / lobbying firm name (substring match)", option_help="registrant name filter"),
+                _A("--country", help="foreign country / location represented", option_help="country filter"),
+                _A("--reg-number", dest="reg_number", help="exact FARA registration number", option_help="FARA registration number"),
+                _A(
+                    "--active-only",
+                    action="store_true",
+                    help="only currently active foreign-principal registrations",
+                    option_help="bool — exclude terminated principals",
+                ),
+                _A("--refresh", action="store_true", help="force re-download of bulk FARA dataset", option_help="bool — force bulk re-download"),
+                _A("--cache-dir", cli_only=True, help="local FARA bulk SQLite cache directory"),
+            ),
+            run=_r._run_fara,
+            conformance_probes=(
+                _P("fara.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/fara"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="wayback",
             policy_name="wayback",
             summary="Internet Archive Wayback Machine CDX historical URL capture index and SHA-1 digests",
+            cli_help="Internet Archive Wayback Machine CDX historical URL capture index",
             corpus="Internet Archive Wayback Machine CDX index (`web.archive.org/cdx/search/cdx`).",
             not_searched=(
                 "Live web pages that were never crawled by the Internet Archive or were excluded via robots.txt / takedown request",
@@ -553,11 +1087,35 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=True,
             counts=False,
             tier=1,
+            query_arg=_Q("url", "required", help="target URL or domain to look up in the Wayback Machine"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--match-type",
+                    dest="match_type",
+                    choices=("exact", "prefix", "host", "domain"),
+                    default="exact",
+                    help="CDX URL matching mode (default: exact)",
+                ),
+                _A("--from", dest="date_from", aliases=("from",), help="captures on/after YYYY-MM-DD or YYYYMMDD", option_help="YYYY-MM-DD or YYYYMMDD start capture date"),
+                _A("--to", dest="date_to", aliases=("to",), help="captures on/before YYYY-MM-DD or YYYYMMDD", option_help="YYYY-MM-DD or YYYYMMDD end capture date"),
+                _A("--status-code", dest="status_code", help="filter by HTTP status at capture time, e.g. 200"),
+                _A(
+                    "--collapse-digest",
+                    action="store_true",
+                    help="deduplicate consecutive captures with identical SHA-1 content digest",
+                    option_help="bool — deduplicate consecutive identical SHA-1 digests",
+                ),
+            ),
+            run=_r._run_wayback,
+            conformance_probes=(_P("wayback.search", "https://example.gov/contract"),),
         ),
-        spec_cls(
+        _spec(
             name="openalex",
             policy_name="openalex",
             summary="OpenAlex scholarly works, author ORCIDs, institution RORs, funding grants, and retraction flags",
+            cli_help="OpenAlex scholarly works, authors, institutions, grants, and retractions",
             corpus="OpenAlex scholarly index (~250M works, authors, institutions, funders, and Retraction Watch flags via `api.openalex.org`).",
             not_searched=(
                 "Proprietary court expert reports or agency consulting memos never published as scholarly works or preprints",
@@ -570,11 +1128,30 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_empty", help="title/abstract/fulltext keywords"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--author", help="author name, ORCID (0000-...), or OpenAlex author ID"),
+                _A("--institution", help="institution name, ROR URL, or OpenAlex institution ID"),
+                _A("--funder", help="funding agency or grant funder name"),
+                _A("--doi", help="exact DOI lookup"),
+                _A("--year", help="publication year or range (e.g. 2024 or 2020-2025)"),
+                _A(
+                    "--retracted-only",
+                    action="store_true",
+                    help="only return works flagged as retracted (Retraction Watch / OpenAlex)",
+                    option_help="bool — only return works flagged as retracted",
+                ),
+            ),
+            run=_r._run_openalex,
+            conformance_probes=(_P("openalex.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="socrata",
             policy_name="socrata",
             summary="Generic Socrata / Tyler Data & Insights SODA v2 open-data portal driver (state/city checkbooks, contracts, registries)",
+            cli_help="Generic Socrata / Tyler SODA v2 open-data portal driver (state/city checkbooks)",
             corpus="The specified Socrata open-data dataset (`https://<domain>/resource/<dataset_id>.json`).",
             not_searched=(
                 "Other datasets on the same Socrata portal not matching `--dataset <4x4-id>`",
@@ -588,11 +1165,32 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             requires_key="SOCRATA_APP_TOKEN (optional; increases throttling limits on Socrata portals)",
             tier=1,
             driver="socrata",
+            query_arg=_Q("query", "optional_empty", help="full-text search ($q) across the Socrata dataset"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--domain", required=True, help="Socrata portal hostname, e.g. data.cityofnewyork.us"),
+                _A(
+                    "--dataset",
+                    aliases=("dataset_id",),
+                    required=True,
+                    help="Socrata 4x4 dataset identifier, e.g. abcd-1234",
+                    option_help="Socrata 4x4 dataset ID",
+                ),
+                _A("--where", help="exact SoQL $where filter expression"),
+                _A("--select", help="SoQL $select projection", option_help="SoQL $select column projection"),
+                _A("--order", help="SoQL $order clause", option_help="SoQL $order sort clause"),
+            ),
+            run=_r._run_socrata,
+            conformance_probes=(
+                _P("socrata.query", "probe", options={"domain": "data.cityofnewyork.us", "dataset": "abcd-1234"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="arcgis",
             policy_name="arcgis",
             summary="Generic Esri ArcGIS REST FeatureServer / MapServer driver (county property parcels, cadastral GIS, state registries)",
+            cli_help="Generic Esri ArcGIS REST FeatureServer / MapServer driver (county parcels, GIS)",
             corpus="The specified Esri ArcGIS REST FeatureServer/MapServer layer (`<layer_url>/query`).",
             not_searched=(
                 "Other layers in the same ArcGIS service or neighboring county GIS servers",
@@ -605,11 +1203,48 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             tier=1,
             driver="arcgis",
+            query_arg=_Q("query", "optional_empty", help="value to match against --field (or SQL WHERE clause)"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--layer-url",
+                    dest="layer_url",
+                    required=True,
+                    help="ArcGIS REST layer URL (.../FeatureServer/0 or .../MapServer/0)",
+                    option_help="ArcGIS REST FeatureServer/MapServer layer URL",
+                ),
+                _A(
+                    "--field",
+                    help="attribute column name for substring search",
+                    option_help="attribute column name for case-insensitive substring match",
+                ),
+                _A("--where", help="explicit ArcGIS SQL WHERE clause"),
+                _A(
+                    "--out-fields",
+                    dest="out_fields",
+                    default="*",
+                    help="comma-separated output fields (default: *)",
+                    option_help="comma-separated output attributes (default: *)",
+                ),
+            ),
+            run=_r._run_arcgis,
+            conformance_probes=(
+                _P(
+                    "arcgis.query",
+                    "probe",
+                    options={
+                        "layer_url": "https://gis.example.gov/arcgis/rest/services/Parcels/FeatureServer/0",
+                        "field": "OWNER",
+                    },
+                ),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="kev",
             policy_name="kev",
             summary="CISA Known Exploited Vulnerabilities (KEV) catalog & NIST NVD CVE 2.0",
+            cli_help="CISA Known Exploited Vulnerabilities (KEV) & NIST NVD CVE 2.0",
             corpus="CISA Known Exploited Vulnerabilities JSON catalog (federal BOD 22-01) and NIST NVD CVE 2.0 API.",
             not_searched=(
                 "Unpatched zero-days or proprietary vendor advisories without a published CVE identifier",
@@ -621,11 +1256,24 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_empty", help="CVE ID, vendor, product, or keyword"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--vendor", help="filter CISA KEV by vendorProject"),
+                _A("--product", help="filter CISA KEV by product"),
+                _A("--cve", dest="cve_id", aliases=("cve",), help="exact CVE ID (e.g. CVE-2024-21887)"),
+                _A("--ransomware-only", action="store_true", help="only KEVs with known ransomware campaign use"),
+                _A("--nvd", action="store_true", help="query NIST NVD CVE 2.0 API instead of CISA KEV catalog"),
+            ),
+            run=_r._run_kev,
+            conformance_probes=(_P("kev.search", "probe"),),
         ),
-        spec_cls(
+        _spec(
             name="crtsh",
             policy_name="crtsh",
             summary="crt.sh public Certificate Transparency (CT) X.509 certificate log search",
+            cli_help="crt.sh Certificate Transparency log search (subdomains & shared SANs)",
             corpus="crt.sh PostgreSQL index of public Certificate Transparency X.509 certificates.",
             not_searched=(
                 "Self-signed internal certificates or private enterprise CAs never logged to public CT logs",
@@ -637,11 +1285,18 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=True,
             counts=True,
             tier=1,
+            query_arg=_Q("domain", "required", help="domain or wildcard (e.g. example.gov or %%.example.gov)"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(_A("--active-only", action="store_true", help="exclude expired certificates"),),
+            run=_r._run_crtsh,
+            conformance_probes=(_P("crtsh.search", "probe.example.gov"),),
         ),
-        spec_cls(
+        _spec(
             name="epa",
             policy_name="epa",
             summary="EPA ECHO (Enforcement and Compliance History Online) regulated facilities & violations",
+            cli_help="EPA ECHO regulated facilities, non-compliance quarters & penalties",
             corpus="EPA ECHO regulated facilities database covering Clean Air, Clean Water, and RCRA hazardous waste sites.",
             not_searched=(
                 "Unregulated facilities or small generators exempt from EPA ECHO reporting",
@@ -653,11 +1308,22 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=False,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_empty", help="facility name"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--state", help="two-letter state filter", option_help="2-letter U.S. state filter"),
+                _A("--zip", dest="zip_code", aliases=("zip",), help="5-digit ZIP code filter"),
+                _A("--violators-only", action="store_true", help="only facilities currently in non-compliance"),
+            ),
+            run=_r._run_epa,
+            conformance_probes=(_P("epa.search", "Probe"),),
         ),
-        spec_cls(
+        _spec(
             name="openfda",
             policy_name="openfda",
             summary="OpenFDA medical-device recalls, 510(k) clearances, drug enforcement, and FAERS adverse events",
+            cli_help="OpenFDA device recalls, 510(k) clearances, enforcement & FAERS",
             corpus="U.S. FDA OpenFDA JSON API (`/device/recall`, `/device/510k`, `/drug/enforcement`, `/drug/event`).",
             not_searched=(
                 "Pending premarket approvals (PMA) or unreleased FDA Form 483 observations not indexed in OpenFDA",
@@ -669,11 +1335,27 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_empty", help="device, drug, or Lucene query"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--endpoint",
+                    choices=("recall", "510k", "enforcement", "drug_event"),
+                    default="recall",
+                    help="OpenFDA endpoint (default: recall)",
+                    option_help="recall | 510k | enforcement | drug_event",
+                ),
+                _A("--firm", help="exact recalling_firm / applicant filter"),
+            ),
+            run=_r._run_openfda,
+            conformance_probes=(_P("openfda.search", "Probe"),),
         ),
-        spec_cls(
+        _spec(
             name="cfpb",
             policy_name="cfpb",
             summary="CFPB Consumer Complaint Database search and narratives",
+            cli_help="CFPB Consumer Complaint Database search and narratives",
             corpus="Consumer Financial Protection Bureau public Consumer Complaint Database (2011-present).",
             not_searched=(
                 "Complaints sent exclusively to state Attorneys General or FTC Sentinel without forwarding to CFPB",
@@ -685,11 +1367,22 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=None,
             counts=True,
             tier=1,
+            query_arg=_Q("query", "optional_empty", help="full-text search across complaint narratives"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--company", help="exact company name filter"),
+                _A("--product", help="product category filter"),
+                _A("--state", help="two-letter state filter", option_help="2-letter U.S. state filter"),
+            ),
+            run=_r._run_cfpb,
+            conformance_probes=(_P("cfpb.search", "Probe"),),
         ),
-        spec_cls(
+        _spec(
             name="icij",
             policy_name="icij",
             summary="ICIJ Offshore Leaks bulk SQLite index (Panama/Paradise/Pandora Papers, relationships)",
+            cli_help="ICIJ Offshore Leaks bulk SQLite database",
             corpus="ICIJ Offshore Leaks Database bulk CSV/ZIP archive (entities, officers, intermediaries, 1-hop relationships).",
             not_searched=(
                 "Offshore entities in non-leaked corporate registries (BVI, Cayman, Delaware, Wyoming)",
@@ -703,11 +1396,34 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=False,
             tier=3,
             driver="bulk",
+            query_arg=_Q("query", "required", help="entity, officer, or intermediary name"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--type",
+                    dest="node_type",
+                    aliases=("type",),
+                    choices=("all", "entity", "officer", "intermediary"),
+                    default="all",
+                    help="node type filter (default: all)",
+                    option_help="all | entity | officer | intermediary",
+                ),
+                _A("--jurisdiction", help="jurisdiction substring filter (e.g. British Virgin Islands)", option_help="jurisdiction substring filter"),
+                _A("--dataset", help="source leak dataset filter (e.g. Panama Papers)", option_help="leak dataset filter (e.g. Panama Papers)"),
+                _A("--refresh", action="store_true", help="force re-download of bulk ICIJ archive", option_help="bool — force bulk re-download"),
+                _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
+            ),
+            run=_r._run_icij,
+            conformance_probes=(
+                _P("icij.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/icij"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="brokers",
             policy_name="brokers",
             summary="Four-state statutory data-broker registries (CA CPPA, VT SOS, TX SOS, OR DCBS)",
+            cli_help="State statutory data-broker registries (CA, VT, TX, OR)",
             corpus="California CPPA, Vermont SOS, Texas SOS, and Oregon DCBS statutory data-broker registration lists indexed locally.",
             not_searched=(
                 "Data brokers exempt under state revenue/record thresholds or operating solely with direct-relationship exemptions",
@@ -720,11 +1436,25 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             counts=True,
             tier=3,
             driver="bulk",
+            query_arg=_Q("query", "required", help="company name, DBA, or domain"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--state", default="all", help="state code (CA, VT, TX, OR, or all)", option_help="all | CA | VT | TX | OR"),
+                _A("--exact", action="store_true", help="exact normalized name/DBA match only", option_help="bool — exact normalized name/DBA match"),
+                _A("--refresh", action="store_true", help="force re-download of state broker CSV feeds"),
+                _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
+            ),
+            run=_r._run_brokers,
+            conformance_probes=(
+                _P("brokers.search", "Probe Data", options={"state": "CA", "cache_dir": "{tmp_dir}/brokers"}),
+            ),
         ),
-        spec_cls(
+        _spec(
             name="gdelt",
             policy_name="gdelt",
             summary="GDELT DOC 2.0 global news article discovery API (uncountable discovery tier)",
+            cli_help="GDELT DOC 2.0 global news article discovery API",
             corpus="GDELT Project DOC 2.0 ArtList index of global news and broadcast transcripts.",
             not_searched=(
                 "Paywalled print/wire archives not crawled by GDELT",
@@ -736,6 +1466,17 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
             exact_match_supported=False,
             counts=False,
             tier=1,
+            query_arg=_Q("query", "required", help="search phrase or keywords"),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--domain", help="restrict to domain (domain:...)", option_help="restrict articles to domain"),
+                _A("--country", help="source country filter (sourcecountry:...)", option_help="source country filter"),
+                _A("--language", help="source language filter (sourcelang:...)", option_help="source language filter"),
+                _A("--timespan", help="window such as 7d, 24h, 3m", option_help="time window (e.g. 7d, 24h, 3m)"),
+            ),
+            run=_r._run_gdelt,
+            conformance_probes=(_P("gdelt.search", "probe"),),
         ),
     ]
 
@@ -749,30 +1490,44 @@ def _run_docs(
     store=None,
     limiter=None,
     use_cache: bool = True,
+    transport=None,
 ):
     from ..sources import docs as docs_src
+    from .builtin_runners import _transport_ctx
     from .results import Hit
 
-    out = docs_src.search(
-        query,
-        site=str(site or "claude-code"),
-        fetch_top=int(fetch_top or 0),
-        store=store,
-        limiter=limiter,
-        use_cache=use_cache,
-    )
+    with _transport_ctx(transport):
+        out = docs_src.search(
+            query,
+            site=str(site or "claude-code"),
+            fetch_top=int(fetch_top or 0),
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )
     if isinstance(out, Hit) and limit is not None and len(out.results) > max(1, int(limit)):
         out.results = out.results[: max(1, int(limit))]
     return out
 
 
-def build_optional_python_specs(spec_cls: Any, arg_cls: Any) -> list[Any]:
+def build_optional_python_specs(
+    spec_cls: Any,
+    arg_cls: Any,
+    query_arg_cls: Any = None,
+    probe_cls: Any = None,
+) -> list[Any]:
     """Optional Python source-pack sources disabled until enabled via `plugin enable`."""
+    extra_kw: dict[str, Any] = {}
+    if query_arg_cls is not None:
+        extra_kw["query_arg"] = query_arg_cls("query", "optional_empty")
+    if probe_cls is not None:
+        extra_kw["conformance_probes"] = (probe_cls(label="docs.search", query="probe"),)
     return [
         spec_cls(
             name="docs",
             policy_name="docs",
             summary="Optional vendor documentation via llms.txt indexes (claude-code, claude-api)",
+            cli_help="Optional vendor documentation via llms.txt indexes (claude-code, claude-api)",
             corpus="Published llms.txt documentation indexes for the configured vendor site.",
             not_searched=(
                 "unindexed blog posts, changelog commits, or private enterprise documentation",
@@ -786,10 +1541,12 @@ def build_optional_python_specs(spec_cls: Any, arg_cls: Any) -> list[Any]:
             driver="llms_txt",
             origin="builtin-optional:vendor-docs/docs",
             pack="vendor-docs",
+            limit_default=20,
             args=(
                 arg_cls(flags=("--site",), default="claude-code", help="documentation site key"),
                 arg_cls(flags=("--fetch-top",), default=0, type=int, help="also fetch N page bodies"),
             ),
             run=_run_docs,
+            **extra_kw,
         ),
     ]

@@ -37,9 +37,13 @@ from .http import (
     _SsrfBlockedError,
     _check_redirect_ssrf,
     _private_hosts_allowed,
+    DEFAULT_TRANSPORT,
+    Transport,
+    active_transport,
     get_pooled_client,
     is_blocked_private_url,
     retry_after_seconds,
+    use_transport,
 )
 from .limits import Limiter
 from .results import (
@@ -183,11 +187,23 @@ def bulk_freshness_caveat(
 def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                        timeout: float = 180.0, force: bool = False,
                        max_bytes: int = 500 * 1024 * 1024,
-                       progress_cb: Callable[[str], None] | None = None):
+                       progress_cb: Callable[[str], None] | None = None,
+                       transport: Transport | None = None):
     """Stream `url` to `dest` atomically via a `.part` file with SSRF and size checks.
 
     Returns (path, None) on success or (None, Outcome) on failure/block/429.
     """
+    eff_transport = transport or active_transport()
+    if eff_transport is not None and eff_transport is not DEFAULT_TRANSPORT:
+        return eff_transport.download_file(
+            url,
+            dest,
+            source=source,
+            query=query,
+            timeout=timeout,
+            force=force,
+            max_bytes=max_bytes,
+        )
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not force and dest.exists() and dest.stat().st_size > 0:
         if progress_cb:
@@ -296,10 +312,13 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
             coverage=Coverage(queried=[source], errored={source: "private-url"}),
             mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
     except httpx.TimeoutException as e:
-        return None, RateLimited(
+        return None, AccessBlocker(
             query=query,
-            coverage=Coverage(queried=[source], rate_limited=[source]),
-            source=source, retry_after_s=60, detail=f"timeout: {e}")
+            coverage=Coverage(queried=[source], errored={source: "timeout"}),
+            mechanism=Blocker.TIMEOUT,
+            url=url,
+            detail=f"timeout: {e}",
+        )
     except httpx.HTTPError as e:
         return None, AccessBlocker(
             query=query,

@@ -14,6 +14,7 @@ import re
 from typing import Any
 from urllib.parse import quote_plus, urlencode
 
+from ..core.env import env_get
 from ..core.http import post_json
 from ..core.limits import Limiter
 from ..core.registry import get_spec, spec_bounds
@@ -277,7 +278,7 @@ def query(
 
         api_key_val = ""
         if api_key_env:
-            api_key_val = (os.environ.get(api_key_env) or "").strip()
+            api_key_val = (env_get(api_key_env) or "").strip()
             if not api_key_val and api_key_required:
                 return AccessBlocker(
                     query=q_clean,
