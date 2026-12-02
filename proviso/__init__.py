@@ -22,14 +22,22 @@ def build_commit() -> str | None:
             head = (git_dir / "HEAD").read_text(errors="replace").strip()
             if head.startswith("ref:"):
                 ref = head.split(":", 1)[1].strip()
-                ref_file = git_dir / ref
-                if ref_file.is_file():
-                    return ref_file.read_text(errors="replace").strip()[:7]
-                packed = git_dir / "packed-refs"
-                if packed.is_file():
-                    for line in packed.read_text(errors="replace").splitlines():
-                        if not line.startswith("#") and line.endswith(" " + ref):
-                            return line.split()[0][:7]
+                # A linked worktree keeps HEAD in .git/worktrees/<name>/ but its branch
+                # refs in the main repo's .git, named by the `commondir` file.
+                ref_dirs = [git_dir]
+                commondir = git_dir / "commondir"
+                if commondir.is_file():
+                    ref_dirs.append((git_dir / commondir.read_text(errors="replace").strip()).resolve())
+                for d in ref_dirs:
+                    ref_file = d / ref
+                    if ref_file.is_file():
+                        return ref_file.read_text(errors="replace").strip()[:7]
+                for d in ref_dirs:
+                    packed = d / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(errors="replace").splitlines():
+                            if not line.startswith("#") and line.endswith(" " + ref):
+                                return line.split()[0][:7]
             elif len(head) >= 7:
                 return head[:7]
     except OSError:
