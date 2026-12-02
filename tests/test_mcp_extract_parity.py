@@ -97,6 +97,8 @@ def test_mcp_extract_parity_cdp_script_grep_and_browser_flag(tmp_path, monkeypat
     ex_props = schemas["proviso_extract"]["properties"]
     assert "browser" in ex_props and ex_props["browser"]["type"] == "boolean"
     assert "no_ocr" in ex_props and ex_props["no_ocr"]["type"] == "boolean"
+    from proviso.core import extract as core_extract
+    assert ex_props["max_chars"]["default"] == core_extract.DEFAULT_EXTRACT_MAX_CHARS
 
     ssr_shell = (
         "<html><head><script src='/app.js'></script></head><body><nav>"

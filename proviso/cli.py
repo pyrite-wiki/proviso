@@ -861,7 +861,10 @@ def main(argv=None) -> int:
     ex.add_argument("--ids", action="store_true", help="extract government identifiers")
     ex.add_argument("--tables", action="store_true", help="extract tables as rows")
     ex.add_argument("--text", action="store_true", help="readable text, chrome stripped")
-    ex.add_argument("--max-chars", type=int, default=0)
+    ex.add_argument("--max-chars", type=int, default=None,
+                    help="max text characters (0 for unlimited; default: 12000 in terminal, unlimited with --json)")
+    ex.add_argument("--no-truncate", action="store_true",
+                    help="print full extracted text in terminal without display truncation (alias for --max-chars 0)")
     ex.add_argument("--browser", action="store_true", help="fetch via browser tier")
     ex.add_argument("--no-ocr", action="store_true",
                     help="do not OCR a scanned PDF; report it as unreadable instead")
@@ -989,6 +992,8 @@ def main(argv=None) -> int:
     ))
     if a.wait_max < 0:
         p.error("--wait-max must be 0 or more seconds")
+    if getattr(a, "cmd", None) == "extract" and a.max_chars is not None and a.max_chars < 0:
+        p.error("--max-chars must be 0 or more")
 
     if a.cmd == "feedback":
         # Before `Store()` below: logging friction must not open or create a store.
@@ -1465,6 +1470,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         from .core import extract as _x
         from .core.http import fetch as _fetch
 
+        unlimited = bool(a.no_truncate or a.max_chars == 0)
+        extract_max_chars = 0 if (unlimited or a.max_chars is None) else a.max_chars
+        display_cap: int | None = None if unlimited else (
+            a.max_chars if a.max_chars is not None else _x.DEFAULT_EXTRACT_MAX_CHARS
+        )
+
         res = _x.extract_target(
             a.target,
             store=store,
@@ -1473,7 +1484,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             want_ids=a.ids,
             want_tables=a.tables,
             want_text=a.text,
-            max_chars=a.max_chars,
+            max_chars=extract_max_chars,
             use_browser=a.browser,
             allow_ocr=not a.no_ocr,
             ocr_pages=a.ocr_pages,
@@ -1535,14 +1546,14 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 print(f"  table {i}: {len(t)} rows | {' | '.join(t[0][:5])}")
             if "text" in payload:
                 txt = payload["text"]
-                cap = a.max_chars or 4000
-                if len(txt) > cap:
-                    print(txt[:cap])
-                    print(f"\n[TRUNCATED for display: {len(txt):,} chars total, "
-                          f"{len(txt) - cap:,} not shown. Use --json for the full text, "
-                          f"or --max-chars N to raise this cap.]")
-                else:
-                    print(txt)
+                total_chars = int(payload.get("total_chars", len(txt)))
+                shown = txt[:display_cap] if (display_cap is not None and len(txt) > display_cap) else txt
+                print(shown)
+                if total_chars > len(shown):
+                    omitted = total_chars - len(shown)
+                    print(f"\n[TRUNCATED for display: {total_chars:,} chars total, "
+                          f"{omitted:,} not shown. Use --json or --max-chars 0 (--no-truncate) "
+                          f"for the full text, or --max-chars N to raise this cap.]")
         return 0
 
     if a.cmd == "record":

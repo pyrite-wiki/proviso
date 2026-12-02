@@ -24,6 +24,7 @@ from bs4 import BeautifulSoup
 
 # Cheap, conservative estimate. Good enough to report savings honestly.
 CHARS_PER_TOKEN = 4
+DEFAULT_EXTRACT_MAX_CHARS = 12_000  # ~3,000 tokens; shared by CLI display and MCP proviso_extract
 
 
 def est_tokens(s: str) -> int:

@@ -151,7 +151,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "ids": {"type": "boolean", "default": False},
                     "tables": {"type": "boolean", "default": False},
                     "text": {"type": "boolean", "default": False},
-                    "max_chars": {"type": "integer", "default": 12000, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
+                    "max_chars": {"type": "integer", "default": _extract.DEFAULT_EXTRACT_MAX_CHARS, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
                 },
@@ -397,7 +397,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
             return _text_result({"error": path_err}, is_error=True)
 
     raw_max_chars = args.get("max_chars")
-    max_chars = 12000 if raw_max_chars is None else max(0, int(raw_max_chars))
+    max_chars = _extract.DEFAULT_EXTRACT_MAX_CHARS if raw_max_chars is None else max(0, int(raw_max_chars))
 
     res = _extract.extract_target(
         target,
