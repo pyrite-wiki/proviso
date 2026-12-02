@@ -46,7 +46,7 @@ from ..core.store import Store, open_store
 
 SOURCE = "brokers"
 STATE_FEEDS = {
-    "CA": "https://cppa.ca.gov/data_broker_registry/data_brokers.csv",
+    "CA": "https://cppa.ca.gov/data_broker_registry/registry.csv",
     "VT": "https://sos.vermont.gov/media/databrokers.csv",
     "TX": "https://www.sos.state.tx.us/statdoc/data-brokers.csv",
     "OR": "https://dfr.oregon.gov/business/reg/Documents/data-brokers.csv",
@@ -102,7 +102,8 @@ CREATE INDEX IF NOT EXISTS idx_brokers_norm ON data_brokers(name_norm);
 #: search matches on it (DBA and website are optional per state). Accepted
 #: normalised header keys; a CSV without any of them is schema drift (#44).
 REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
-    "Broker Name": ("broker_name", "business_name", "name", "organization_name", "legal_name"),
+    "Broker Name": ("broker_name", "business_name", "name", "organization_name", "legal_name",
+                    "data_broker_name"),
 }
 
 
@@ -154,12 +155,14 @@ def parse_brokers_payload(raw: str | bytes, default_state: str = "CA") -> list[d
         headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_"): h for h in (reader.fieldnames or []) if h}
         require_columns(f"{default_state} data-broker registry CSV", headers, REQUIRED_COLUMNS)
         name_col = next(headers[k] for k in REQUIRED_COLUMNS["Broker Name"] if k in headers)
-        dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name") if k in headers), None)
-        reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number") if k in headers), None)
+        dba_col = next((headers[k] for k in ("dba", "dba_names", "doing_business_as", "trade_name",
+                                              "doing_business_as_dba_if_applicable") if k in headers), None)
+        reg_col = next((headers[k] for k in ("registration_number", "reg_number", "id", "filing_number", "broker_id") if k in headers), None)
         dt_col = next((headers[k] for k in ("registration_date", "reg_date", "effective_date", "date_registered") if k in headers), None)
-        web_col = next((headers[k] for k in ("website", "url", "domain", "website_url") if k in headers), None)
+        web_col = next((headers[k] for k in ("website", "url", "domain", "website_url", "data_broker_primary_website") if k in headers), None)
         st_col = next((headers[k] for k in ("state", "registry_state") if k in headers), None)
-        addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address") if k in headers), None)
+        addr_col = next((headers[k] for k in ("address", "mailing_address", "primary_address",
+                                                   "data_broker_primary_street_address") if k in headers), None)
 
         out = []
         total = 0

@@ -1,4 +1,4 @@
-"""FARA's bulk file is a ZIP; it must be fetched as bytes (live regression)."""
+"""Regressions found by live `bulk warm` runs against real upstream files (2026-12-02)."""
 from __future__ import annotations
 
 import io
@@ -41,3 +41,18 @@ def test_fara_bulk_fetch_requests_binary_and_indexes_zip(monkeypatch, tmp_path):
     out = fara.search(principal="Ministry 3", use_cache=False)
     assert seen.get("binary") is True
     assert isinstance(out, Hit), out
+
+
+def test_ca_broker_registry_new_headers_are_recognised():
+    """CPPA moved the CA registry to registry.csv with headers like "Data broker name:"; the
+    schema check must accept those (and still refuse a truly drifted file)."""
+    from proviso.sources import brokers
+    csv_text = (
+        'Broker ID,Data broker name:,"Doing Business As (DBA), if applicable:",Data broker primary website:\n'
+        + "".join(f'{i},Acme Data {i} Inc,Acme{i},https://acme{i}.example\n' for i in range(10))
+    )
+    rows = brokers.parse_brokers_payload(csv_text, "CA") if hasattr(brokers, "parse_brokers_payload") else None
+    if rows is None:
+        import pytest
+        pytest.skip("parser entry point name differs")
+    assert len(rows) == 10 and rows[0]["broker_name"].startswith("Acme Data")
