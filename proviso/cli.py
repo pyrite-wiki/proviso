@@ -57,6 +57,94 @@ def _asked_strings(outcome) -> list[str]:
     return seen
 
 
+_SCOPE_DROP_KEYS = frozenset({
+    "cursor",
+    "offset",
+    "page",
+    "limit",
+    "page_size",
+    "epss",
+    "mode",
+})
+
+
+def _default_kind_for_source(source: str) -> Any:
+    """Return the spec default for a source's `kind` param, or None if unknown."""
+    if not source:
+        return None
+    from .core.registry import get_spec
+
+    sp = get_spec(source)
+    if sp is None:
+        return None
+    for arg in getattr(sp, "args", ()) or ():
+        if arg.dest_name() == "kind" or "kind" in (arg.aliases or ()):
+            return arg.default
+    return None
+
+
+def _scope_string(outcome) -> str:
+    """Format non-empty filter params from an outcome's probes as `k=v, ...`."""
+    collected: dict[str, list[str]] = {}
+    for pr in getattr(outcome, "probes", None) or ():
+        src = getattr(pr, "source", "") or ""
+        for k, v in (getattr(pr, "params", None) or {}).items():
+            if k in _SCOPE_DROP_KEYS:
+                continue
+            if v is None or v is False or v == "" or v == [] or v == {}:
+                continue
+            if k == "kind":
+                default_kind = _default_kind_for_source(src)
+                if default_kind is not None and v == default_kind:
+                    continue
+            rendered = ",".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v)
+            vals = collected.setdefault(k, [])
+            if rendered not in vals:
+                vals.append(rendered)
+    if not collected:
+        return ""
+    return ", ".join(f"{k}={'|'.join(collected[k])}" for k in sorted(collected))
+
+
+def _next_page_number(outcome: Hit) -> int | None:
+    """Return N+1 when a Hit signals more_available and uses --page pagination."""
+    if not any((r.meta or {}).get("more_available") is True for r in outcome.results):
+        return None
+    page_num: int | None = None
+    for r in outcome.results:
+        p = (r.meta or {}).get("page")
+        if isinstance(p, int) and not isinstance(p, bool) and p >= 1:
+            page_num = p
+            break
+    if page_num is None:
+        for pr in outcome.probes or ():
+            p = (pr.params or {}).get("page")
+            if isinstance(p, int) and not isinstance(p, bool) and p >= 1:
+                page_num = p
+                break
+    src = ""
+    if outcome.probes:
+        src = outcome.probes[0].source or ""
+    if not src and outcome.results:
+        src = outcome.results[0].source or ""
+    if src:
+        from .core.registry import get_spec
+
+        sp = get_spec(src)
+        if sp is not None:
+            has_page_opt = any(
+                "--page" in (getattr(arg, "flags", ()) or ())
+                for arg in (getattr(sp, "args", ()) or ())
+            )
+            if not has_page_opt:
+                return None
+            if page_num is None:
+                page_num = 1
+    if page_num is None:
+        return None
+    return page_num + 1
+
+
 def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
     """Print, and return an exit code that encodes the OUTCOME TYPE."""
     trimmed_from: int | None = None
@@ -69,15 +157,24 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
         kind = type(outcome).__name__
         print(f"== {kind} ==")
         print(f"query:    {outcome.query}")
+        scope_str = _scope_string(outcome)
+        if scope_str:
+            print(f"scope:    {scope_str}")
         print(f"coverage: {outcome.coverage.summary()}")
         if isinstance(outcome, Hit):
             total = next((r.meta.get("total_matches") for r in outcome.results
                           if r.meta.get("total_matches") is not None), None)
             nxt = outcome.next_page()
-            end_hdr = "" if nxt is not None else "\n"
+            more_page = _next_page_number(outcome) if nxt is None else None
+            end_hdr = "" if (nxt is not None or more_page is not None) else "\n"
+            unquoted = outcome.has_unquoted_phrase_probe()
             if total is not None and total > len(outcome.results):
-                print(f"results:  {len(outcome.results)} of {total} total_matches"
-                      f"  (this page only -- cite {total}, not {len(outcome.results)}){end_hdr}")
+                if unquoted:
+                    print(f"results:  {len(outcome.results)} of ~{total} token matches"
+                          f"  (UNQUOTED: inflated count, not citable -- quote the phrase or pass --exact for a citable total){end_hdr}")
+                else:
+                    print(f"results:  {len(outcome.results)} of {total} total_matches"
+                          f"  (this page only -- cite {total}, not {len(outcome.results)}){end_hdr}")
             elif trimmed_from is not None:
                 print(f"results:  {len(outcome.results)} of {trimmed_from} fetched"
                       f"  (trimmed by --limit; corpus total not reported){end_hdr}")
@@ -90,6 +187,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 parts.append(f"--offset {nxt['offset']}")
                 hint = "more results on this page" if nxt["offset"] > 0 else "next page"
                 print(f"next:     {' '.join(parts)}   ({hint})\n")
+            elif more_page is not None:
+                print(f"more:     yes (pass --page {more_page})\n")
             for i, r in enumerate(outcome.results, 1):
                 mark = " *UNIQUE*" if r.unique_to_engine and len(r.engines) else ""
                 print(f"{i:3}. {r.title[:100]}{mark}")

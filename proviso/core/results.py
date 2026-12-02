@@ -157,12 +157,36 @@ class Hit(Outcome):
                 return {"cursor": cursor, "offset": offset if offset is not None else 0}
         return None
 
+    def has_unquoted_phrase_probe(self) -> bool:
+        """True when a probe ran fuzzy on a source where quoting/`--exact` would make it exact.
+
+        Only those totals are inflated token counts (#52). Sources that are fuzzy by
+        design but still report a real corpus count (e.g. usaspending recipient
+        search) are not flagged: their total is citable as scoped by ASKED.
+        """
+        try:
+            from .registry import get_spec
+        except Exception:  # pragma: no cover - registry import failure
+            return False
+        for p in self.probes:
+            if p.exact_match_supported is not False:
+                continue
+            spec = get_spec(p.source) if p.source else None
+            args = getattr(spec, "args", ()) or ()
+            if any(getattr(a, "dest_name", lambda: "")() == "exact" for a in args):
+                return True
+        return False
+
     def to_dict(self) -> dict:
         d = super().to_dict()
         total = next((r.meta.get("total_matches") for r in self.results
                       if r.meta.get("total_matches") is not None), None)
         if total is not None:
             d["total_matches"] = total
+            if self.has_unquoted_phrase_probe():
+                d["counts_citable"] = False
+            elif self.probes and all(p.exact_match_supported is True for p in self.probes):
+                d["counts_citable"] = True
         nxt = self.next_page()
         if nxt is not None:
             d["next"] = nxt

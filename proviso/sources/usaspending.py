@@ -270,7 +270,16 @@ def _filters(query: str, by_recipient: bool, award_types: list[str],
     return f
 
 
-def _parse_counts(data, query: str, by_recipient: bool) -> list[Result]:
+def _parse_counts(
+    data,
+    query: str,
+    by_recipient: bool,
+    *,
+    agency: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    award_types: list[str] | None = None,
+) -> list[Result]:
     """The count endpoint returns one summary row, not a list of awards."""
     if not isinstance(data, dict):
         raise ValueError(f"expected a JSON object, got {type(data).__name__}")
@@ -288,9 +297,27 @@ def _parse_counts(data, query: str, by_recipient: bool) -> list[Result]:
         return RecognizedEmpty("results: every award group counted 0")
 
     mode = "recipient-name" if by_recipient else "keyword (FUZZY)"
+    scope_bits: list[str] = []
+    if agency and agency.strip():
+        scope_bits.append(f"agency={agency.strip()}")
+    if date_from:
+        scope_bits.append(f"from={date_from}")
+    if date_to:
+        scope_bits.append(f"to={date_to}")
+    if not by_recipient:
+        scope_bits.append("mode=keyword")
+    if award_types is not None:
+        tset = set(award_types)
+        if tset != set(ALL_AWARD_TYPES) and tset != set(CONTRACT_TYPES):
+            matched_groups = [g for g, codes in AWARD_GROUPS.items() if tset == set(codes)]
+            if len(matched_groups) == 1:
+                scope_bits.append(f"group={matched_groups[0]}")
+            else:
+                scope_bits.append(f"types={','.join(award_types)}")
+    scope_suffix = f" ({', '.join(scope_bits)})" if scope_bits else ""
     return [Result(
         url=f"https://www.usaspending.gov/search?keywords={query}",
-        title=f"{total} federal awards matching {query!r}",
+        title=f"{total} federal awards matching {query!r}{scope_suffix}",
         snippet=" | ".join(f"{k}: {v}" for k, v in res.items() if v),
         source=SOURCE, engines=[SOURCE], index_origin=["n/a"],
         meta={"total_awards": total, "total_matches": total, "by_type": res, "search_mode": mode,
@@ -329,7 +356,10 @@ def counts(query: str, by_recipient: bool = True, award_types: list[str] | None 
     return run_source(
         query, source=SOURCE, url=url,
         searched=f"usaspending award counts ({mode}{ag_note})",
-        parse=lambda d: _parse_counts(d, query, by_recipient),
+        parse=lambda d: _parse_counts(
+            d, query, by_recipient,
+            agency=agency, date_from=date_from, date_to=date_to, award_types=types,
+        ),
         transport=_post_transport(
             {"filters": _filters(query, by_recipient, types, date_from, date_to, agency=agency)},
             transport=transport,
@@ -791,6 +821,7 @@ def _parse_awards(data, query: str, page: int, store) -> list[Result]:
                   "start": r.get("Start Date"), "end": r.get("End Date"),
                   "description": r.get("Description"),
                   "page": page, "has_next_page": bool(pm.get("hasNext")),
+                  "more_available": bool(pm.get("hasNext")),
                   "page_note": ("USAspending paginates without a total; call "
                                 "`usaspending --count` for the real figure.")},
         ))
@@ -923,7 +954,9 @@ def idv_orders(piid_or_id: str, limit: int = 25, page: int = 1,
                     meta={"record_id": rid, "parent_idv": raw, "piid": aid,
                           "recipient": rec_name, "obligated_amount": amt,
                           "agency": ag_name, "start": start, "end": end,
-                          "description": desc},
+                          "description": desc,
+                          "page": page, "has_next_page": bool(pm.get("hasNext")),
+                          "more_available": bool(pm.get("hasNext"))},
                 ))
             return out
 
@@ -1012,7 +1045,8 @@ def transactions(award_id_or_piid: str, limit: int = 25, page: int = 1,
                           "description": desc, "recipient": rec_name,
                           "agency": r.get("Awarding Agency"),
                           "sub_agency": r.get("Awarding Sub Agency"),
-                          "has_next_page": bool(pm.get("hasNext"))},
+                          "page": page, "has_next_page": bool(pm.get("hasNext")),
+                          "more_available": bool(pm.get("hasNext"))},
                 ))
             return out
 
