@@ -159,6 +159,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         },
     }
 
+    from .bulk import inspect_bulk_status
     bulk_dirs = {}
     for src, env_vars in _BULK_SOURCES:
         chosen = env_vars[0]
@@ -167,10 +168,13 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
                 chosen = ev
                 break
         root = bulk_root(src, chosen)
+        b_status = inspect_bulk_status(src, cache_dir=root)
         bulk_dirs[src] = {
             "path": str(root),
             "exists": root.exists(),
             "index_db_exists": (root / "index.db").exists(),
+            "bulk_ready": b_status["bulk_ready"],
+            "bulk_indexed_at": b_status["bulk_indexed_at"],
         }
 
     binaries = {

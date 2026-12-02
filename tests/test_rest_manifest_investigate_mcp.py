@@ -590,3 +590,81 @@ def test_exact_phrase_cli_mcp_and_investigate_entity_quoting(tmp_path, monkeypat
     finally:
         _conf._restore_fetches(saved)
 
+
+def test_investigate_skips_cold_bulk_unless_included_or_warmed(tmp_path, monkeypatch):
+    """#10: cold bulk sources are skipped safely without VerifiedAbsence unless warmed or --include-cold-bulk."""
+    from proviso.core import conformance as _conf
+    from proviso.sources import fara
+
+    seen: list[str] = []
+
+    def _fake_fetch(url, *, source, query="", **kw):
+        seen.append(source)
+        if source == "sec":
+            return json.dumps({"hits": {"total": {"value": 0}, "hits": []}}), None
+        if source == "fara":
+            return '"Foreign Principal","Country/Location Represented","Registration Number","Registrant Name"\n"Other","UK","1","R"\n', None
+        return "{}", None
+
+    saved = _conf.patch_fetch_targets(_fake_fetch)
+    try:
+        with Store(tmp_path / "cold_inv.db") as st:
+            lim = Limiter(st)
+            rep = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara", "sanctions", "icij"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+            )
+            assert seen == ["sec"]
+            assert rep["sources_queried"] == ["sec"]
+            assert rep["skipped_cold_bulk"] == ["fara", "sanctions", "icij"]
+            assert rep["summary"]["is_complete"] is False
+            for blk_src in ("fara", "sanctions", "icij"):
+                assert rep["summary"]["incomplete_sources"][blk_src]["type"] == "ColdBulkSkipped"
+                assert "proviso bulk warm" in rep["summary"]["incomplete_sources"][blk_src]["detail"]
+                assert "--include-cold-bulk" in rep["summary"]["incomplete_sources"][blk_src]["detail"]
+                assert blk_src not in rep["summary"]["verified_absence_sources"]
+
+            # MCP compact surface carries skipped_cold_bulk
+            mcp_res = mcp_server.call_mcp_tool(
+                "proviso_investigate",
+                {"query": "CoreCivic", "sources": ["sec", "fara"], "use_cache": False, "compact": True},
+                store=st,
+                limiter=lim,
+            )
+            assert mcp_res["isError"] is False
+            mcp_body = json.loads(mcp_res["content"][0]["text"])
+            assert mcp_body["skipped_cold_bulk"] == ["fara"]
+
+            # include_cold_bulk=True runs FARA directly
+            seen.clear()
+            rep_inc = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+                include_cold_bulk=True,
+            )
+            assert set(rep_inc["sources_queried"]) == {"sec", "fara"}
+            assert rep_inc["skipped_cold_bulk"] == []
+            assert "fara" in rep_inc["summary"]["verified_absence_sources"]
+
+            # Once FARA is warm (now indexed above!), default run_investigation queries it without include_cold_bulk
+            seen.clear()
+            rep_warm = investigate.run_investigation(
+                "CoreCivic",
+                sources=["sec", "fara", "icij"],
+                store=st,
+                limiter=lim,
+                use_cache=False,
+            )
+            assert set(rep_warm["sources_queried"]) == {"sec", "fara"}
+            assert rep_warm["skipped_cold_bulk"] == ["icij"]
+            assert "fara" not in seen  # answered purely from warmed SQLite!
+    finally:
+        _conf._restore_fetches(saved)
+
+

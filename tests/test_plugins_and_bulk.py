@@ -472,3 +472,121 @@ def test_spec_bounds_and_legacy_searxng_spec_alias():
 
     alias = registry.get_spec("searxng")
     assert alias is not None and alias.name == "web"
+
+
+def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monkeypatch, capsys):
+    """#10: inspect_bulk_status is strictly read-only and accurately checks all 5 bulk schemas."""
+    from proviso.cli import main
+    from proviso.core import bulk as core_bulk, doctor
+    from proviso.sources import brokers, fara, fec, icij, sanctions
+
+    db_path = tmp_path / "ro_test.db"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+
+    # Before any DB exists: SourceSpec, doctor, sources, and `bulk status` stay 100% read-only
+    fara_brief = registry.get_spec("fara").to_brief_dict()
+    assert fara_brief["bulk_ready"] is False
+    assert "bulk_indexed_at" not in fara_brief
+
+    assert main(["--json", "sources", "--brief"]) == 0
+    _ = capsys.readouterr()
+    assert main(["--json", "doctor"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["storage"]["bulk_dirs"]["fara"]["bulk_ready"] is False
+    assert main(["--json", "bulk", "status"]) == 0
+    bstat = json.loads(capsys.readouterr().out)
+    assert all(not bstat[k]["bulk_ready"] for k in core_bulk.ALL_BULK_SOURCES)
+    assert not db_path.exists()
+    home_proviso = tmp_path / "home" / ".proviso"
+    if home_proviso.exists():
+        assert not any(home_proviso.glob("*_bulk"))
+
+    # 1. brokers: requires all 4 states (CA, VT, TX, OR)
+    br_dir = tmp_path / "bulk_ro" / "brokers"
+    monkeypatch.setenv("PROVISO_BROKERS_DIR", str(br_dir))
+    br_conn = brokers.conn_for(br_dir)
+    brokers.index_brokers(br_conn, brokers.parse_brokers_payload("Broker Name,State,Registration Number\nB1,CA,1\n", default_state="CA"), state="CA")
+    assert core_bulk.inspect_bulk_status("brokers")["bulk_ready"] is False
+    for st_code in ("VT", "TX", "OR"):
+        core_bulk.mark_bulk_indexed(br_conn, st_code, 0)
+    br_conn.close()
+    br_ok = core_bulk.inspect_bulk_status("brokers")
+    assert br_ok["bulk_ready"] is True and br_ok["bulk_indexed_at"] is not None
+
+    # 2. sanctions: requires both ofac and eu with entity_count > 0
+    sc_dir = tmp_path / "bulk_ro" / "sanctions"
+    monkeypatch.setenv("PROVISO_SANCTIONS_DIR", str(sc_dir))
+    sc_conn = sanctions.conn_for(sc_dir)
+    o_ent, o_ali = sanctions.parse_ofac_csv('1,"ALPHA CORP","Entity","OFAC"\n')
+    sanctions.index_sanctions_data(sc_conn, "ofac", o_ent, o_ali)
+    assert core_bulk.inspect_bulk_status("sanctions")["bulk_ready"] is False
+    e_ent, e_ali = sanctions.parse_eu_csv("Entity_LogicalId;NameAlias_WholeName;Entity_SubjectType\n2;BETA CORP;enterprise\n")
+    sanctions.index_sanctions_data(sc_conn, "eu", e_ent, e_ali)
+    sc_conn.close()
+    assert core_bulk.inspect_bulk_status("sanctions")["bulk_ready"] is True
+
+    # 3. fec: requires at least one cycle with cm + pas2 + oth
+    fec_dir = tmp_path / "bulk_ro" / "fec"
+    monkeypatch.setenv("PROVISO_FEC_CACHE", str(fec_dir))
+    f_conn = fec.conn_for(fec_dir)
+    fec._index_rows(f_conn, "cm", 2024, [])
+    fec._mark_indexed(f_conn, "cm", 2024, 0)
+    fec._index_rows(f_conn, "pas2", 2024, [])
+    fec._mark_indexed(f_conn, "pas2", 2024, 0)
+    assert core_bulk.inspect_bulk_status("fec")["bulk_ready"] is False
+    fec._index_rows(f_conn, "oth", 2024, [])
+    fec._mark_indexed(f_conn, "oth", 2024, 0)
+    f_conn.close()
+    assert core_bulk.inspect_bulk_status("fec")["bulk_ready"] is True
+
+    # 4 & 5. fara + icij
+    fa_dir = tmp_path / "bulk_ro" / "fara"
+    monkeypatch.setenv("PROVISO_FARA_DIR", str(fa_dir))
+    fa_conn = fara.conn_for(fa_dir)
+    fara.index_fara_rows(fa_conn, fara.parse_fara_payload('"Foreign Principal","Country/Location Represented","Registration Number","Registrant Name"\n"A","US","1","R"\n'))
+    fa_conn.close()
+    assert registry.get_spec("fara").to_brief_dict()["bulk_ready"] is True
+
+    ic_dir = tmp_path / "bulk_ro" / "icij"
+    monkeypatch.setenv("PROVISO_ICIJ_DIR", str(ic_dir))
+    ic_conn = icij.conn_for(ic_dir)
+    nodes, rels = icij.parse_icij_payload(json.dumps({"nodes": [{"node_id": "1", "node_type": "entity", "name": "ORION"}], "relationships": []}))
+    icij.index_icij_data(ic_conn, nodes, rels)
+    ic_conn.close()
+    assert core_bulk.inspect_bulk_status("icij")["bulk_ready"] is True
+    assert not db_path.exists()
+
+
+def test_cli_bulk_warm_stderr_progress_and_default_targets(tmp_path, monkeypatch, capsys):
+    """#10: `proviso --json bulk warm` warms fara/sanctions/icij with stderr progress and pure stdout JSON."""
+    from proviso.cli import main
+    from proviso.core import bulk as core_bulk
+    from proviso.sources import fara, icij, sanctions
+
+    monkeypatch.setenv("PROVISO_BULK_DIR", str(tmp_path / "warm_bulk"))
+    fara_csv = '"Foreign Principal","Country/Location Represented","Registration Number","Registrant Name"\n"Alpha","UK","99","Reg"\n'
+    icij_json = json.dumps({"nodes": [{"node_id": "1", "node_type": "entity", "name": "ORION LTD"}], "relationships": []}).encode()
+    ofac_csv = '1,"ALPHA SANCTION","Entity","SDN"\n'
+    eu_csv = "Entity_LogicalId;NameAlias_WholeName;Entity_SubjectType\n10;BETA EU;enterprise\n"
+
+    monkeypatch.setattr(fara, "fetch", lambda url, **kw: (fara_csv, None))
+    monkeypatch.setattr(icij, "fetch", lambda url, **kw: (icij_json, None))
+
+    def _fake_dl(url, dest, *, source, query, timeout=180.0, force=False, max_bytes=0, progress_cb=None):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if progress_cb:
+            progress_cb(f"[{source}] downloading {dest.name}...")
+        dest.write_text(ofac_csv if "sdn" in url.lower() else eu_csv, encoding="utf-8")
+        return dest, None
+
+    monkeypatch.setattr(sanctions, "download_bulk_file", _fake_dl)
+
+    rc = main(["--json", "bulk", "warm"])
+    cap = capsys.readouterr()
+    assert rc == 0
+    rep = json.loads(cap.out)
+    assert rep["all_ok"] is True
+    assert rep["targets"] == ["fara", "sanctions", "icij"]
+    assert "fara" in cap.err and "sanctions" in cap.err and "icij" in cap.err
+    assert all(core_bulk.inspect_bulk_status(s)["bulk_ready"] for s in ("fara", "sanctions", "icij"))
+

@@ -433,7 +433,8 @@ def index_sanctions_data(conn: sqlite3.Connection, list_name: str,
 
 
 def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Path,
-                        limiter: Limiter, force_refresh: bool = False):
+                        limiter: Limiter, force_refresh: bool = False,
+                        progress_cb=None):
     """Ensure `list_name` ('ofac' or 'eu') is indexed in SQLite."""
     row = conn.execute(
         "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
@@ -459,7 +460,9 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
 
         url = URLS[list_name]
         dest = cache_dir / "raw" / f"{list_name}.csv"
-        path, err = download_bulk_file(url, dest, source=SOURCE, query=list_name, force=force_refresh)
+        path, err = download_bulk_file(
+            url, dest, source=SOURCE, query=list_name, force=force_refresh, progress_cb=progress_cb
+        )
         limiter.note_outcome(SOURCE, err)
         if err is not None:
             return False, 0.0, err
@@ -476,7 +479,11 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                 mechanism=Blocker.SERVER_ERROR, url=url,
                 detail=f"payload shape changed on {list_name} sanctions CSV ({e}) -- NOT an absence.")
 
+        if progress_cb:
+            progress_cb(f"[{SOURCE}] indexing {len(entities)} {list_name} entities...")
         index_sanctions_data(conn, list_name, entities, aliases)
+        if progress_cb:
+            progress_cb(f"[{SOURCE}] done ({list_name}: {len(entities)} entities)")
         now = time.time()
         return True, now, None
 

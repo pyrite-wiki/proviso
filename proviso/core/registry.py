@@ -106,7 +106,7 @@ class SourceSpec:
 
     def to_brief_dict(self) -> dict:
         """Compact discovery summary omitting verbose boundary prose."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "summary": self.summary,
             "pack": self.pack,
@@ -116,10 +116,17 @@ class SourceSpec:
             "exact_match_supported": self.exact_match_supported,
             "counts": self.counts,
         }
+        if self.driver == "bulk":
+            from .bulk import inspect_bulk_status
+            st = inspect_bulk_status(self.name)
+            out["bulk_ready"] = st["bulk_ready"]
+            if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
+                out["bulk_indexed_at"] = st["bulk_indexed_at"]
+        return out
 
     def to_dict(self) -> dict:
         pol = POLICIES.get(self.policy_name)
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "policy_name": self.policy_name,
             "summary": self.summary,
@@ -141,6 +148,13 @@ class SourceSpec:
                 "cacheable": pol.cacheable,
             } if pol else None,
         }
+        if self.driver == "bulk":
+            from .bulk import inspect_bulk_status
+            st = inspect_bulk_status(self.name)
+            out["bulk_ready"] = st["bulk_ready"]
+            if st["bulk_ready"] and st["bulk_indexed_at"] is not None:
+                out["bulk_indexed_at"] = st["bulk_indexed_at"]
+        return out
 
 
 REGISTRY: dict[str, SourceSpec] = {}

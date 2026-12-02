@@ -329,13 +329,13 @@ def _fec_freshness_caveat(conn: sqlite3.Connection, pairs: list[tuple[str, int]]
 
 
 def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: Path,
-                   limiter: Limiter):
+                   limiter: Limiter, *, force_refresh: bool = False, progress_cb=None):
     """Make sure (base, cycle) is in the local index, downloading it if not."""
-    if is_indexed(conn, base, cycle):
+    if not force_refresh and is_indexed(conn, base, cycle):
         return True, None
 
     with bulk_lock(cache_dir):
-        if is_indexed(conn, base, cycle):
+        if not force_refresh and is_indexed(conn, base, cycle):
             return True, None
 
         allowed, retry, why = limiter.reserve(SOURCE)
@@ -344,13 +344,21 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
 
+        if force_refresh:
+            (cache_dir / "raw" / f"{base}{cycle}.zip").unlink(missing_ok=True)
+        if progress_cb:
+            progress_cb(f"[{SOURCE}] fetching {base}{cycle}...")
         zpath, err = _download(base, cycle, cache_dir)
         limiter.note_outcome(SOURCE, err)
         if err is not None:
             return False, err
 
         try:
-            index_zip_stream(conn, base, cycle, zpath)
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] indexing {base}{cycle}...")
+            cnt = index_zip_stream(conn, base, cycle, zpath)
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] done ({base}{cycle}: {cnt} rows)")
         except zipfile.BadZipFile as e:
             return False, AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),

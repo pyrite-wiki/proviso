@@ -792,7 +792,18 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     inv.add_argument("query", help="target entity, contractor, or organization name")
     inv.add_argument("--sources", help="comma-separated sources to query (default: core investigative suite)")
     inv.add_argument("--domain", help="optional domain to include crtsh, wayback, and TLS subdomain pivots")
+    inv.add_argument("--include-cold-bulk", action="store_true",
+                     help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
     _limit(inv, default=5)
+
+    bk = sub.add_parser("bulk", help="inspect or pre-warm local SQLite bulk source indexes (fara, sanctions, icij, brokers, fec)")
+    bks = bk.add_subparsers(dest="bulk_cmd", required=True)
+    bks.add_parser("status", help="read-only readiness status of local bulk SQLite indexes")
+    bkw = bks.add_parser("warm", help="download and build local SQLite bulk index(es) before investigating")
+    bkw.add_argument("sources", nargs="*", help="bulk source names (default: investigate suite fara sanctions icij)")
+    bkw.add_argument("--all", action="store_true", help="warm all 5 bulk sources (fara, sanctions, icij, brokers, fec)")
+    bkw.add_argument("--refresh", action="store_true", help="force re-download and re-index even if already warm")
+    bkw.add_argument("--cycles", default="2024", help="comma-separated FEC election cycles when warming fec (default: 2024)")
 
     mp = sub.add_parser("mcp", help="MCP JSON-RPC 2.0 server over stdio")
     mp.add_argument("--list-tools", action="store_true", help="print MCP tool schemas as JSON and exit")
@@ -1092,6 +1103,90 @@ def main(argv=None) -> int:
                 print(f"Updated {p_cfg}: unset {a.key}")
             return 0
 
+    if a.cmd == "bulk" and a.bulk_cmd == "status":
+        # Before `Store()` below: `bulk status` is strictly read-only and never creates store.db or *_bulk.
+        from .core import bulk as _bulk
+        statuses = _bulk.inspect_all_bulk_statuses()
+        if a.json:
+            print(json.dumps(statuses, indent=2))
+        else:
+            print("== Local bulk source indexes ==\n")
+            for src_name in _bulk.ALL_BULK_SOURCES:
+                st = statuses[src_name]
+                state = "WARM" if st["bulk_ready"] else "COLD"
+                sz = f", {st['index_bytes']} bytes" if st["index_db_exists"] else ""
+                print(f"  {src_name:<12} {state:<5} ({st['cache_dir']}{sz})")
+        return 0
+
+    if a.cmd == "sources":
+        # Before `Store()` below: `sources` catalog inspection must never create store.db.
+        from .core.registry import all_specs, get_spec, known_packs
+        if getattr(a, "packs", False):
+            packs = known_packs()
+            counts = {b: len(all_specs(pack=b)) for b in packs}
+            if a.json:
+                print(json.dumps(
+                    [{"pack": b, "description": desc, "count": counts[b]} for b, desc in sorted(packs.items())],
+                    indent=2,
+                ))
+                return 0
+            print("== Source packs ==\n")
+            for b, desc in sorted(packs.items()):
+                print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
+            return 0
+        if a.source:
+            spec = get_spec(a.source)
+            if spec is None:
+                known = ", ".join(s.name for s in all_specs())
+                print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
+                return EXIT_USAGE
+            specs = [spec]
+        else:
+            if a.pack and a.pack.strip().lower() not in known_packs():
+                valid = ", ".join(sorted(known_packs()))
+                print(f"sources: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
+                return EXIT_USAGE
+            specs = all_specs(pack=a.pack)
+        if a.json:
+            if a.brief:
+                payload = specs[0].to_brief_dict() if a.source else [s.to_brief_dict() for s in specs]
+            else:
+                payload = specs[0].to_dict() if a.source else [s.to_dict() for s in specs]
+            print(json.dumps(payload, indent=2))
+            return 0
+        if a.brief:
+            from .core.bulk import inspect_bulk_status
+            print("== Registered sources (brief index) ==\n")
+            for s in specs:
+                auth = s.requires_key or "none"
+                bulk_tag = ""
+                if s.driver == "bulk":
+                    st = inspect_bulk_status(s.name)
+                    bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+                print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth}{bulk_tag} — {s.summary}")
+            return 0
+        from .core.bulk import inspect_bulk_status
+        print("== Registered sources & epistemic boundaries ==\n")
+        for s in specs:
+            exact = ("yes" if s.exact_match_supported is True
+                     else "no (FUZZY)" if s.exact_match_supported is False
+                     else "query-dependent")
+            cnt = "yes (countable)" if s.counts else "no (not countable)"
+            bulk_tag = ""
+            if s.driver == "bulk":
+                st = inspect_bulk_status(s.name)
+                bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+            print(f"{s.name:<15} [{s.policy_name}]{bulk_tag} — {s.summary}")
+            print(f"  corpus:       {s.corpus}")
+            print(f"  counts:       {cnt}   |   exact match: {exact}")
+            if s.requires_key:
+                print(f"  auth/key:     {s.requires_key}")
+            print(f"  NOT searched: {'; '.join(s.not_searched)}")
+            for c_ in s.caveats:
+                print(f"  caveat:       !! {c_}")
+            print()
+        return 0
+
     if a.cmd == "store" and a.store_cmd == "migrate":
         # Before `Store()` below: opening the default store would create the
         # very target this command refuses to overwrite.
@@ -1226,6 +1321,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         report = _inv.run_investigation(
             a.query, sources=sources, domain=a.domain,
             limit=a.limit or 5, store=store, limiter=limiter, use_cache=use_cache,
+            include_cold_bulk=bool(a.include_cold_bulk),
         )
         if a.json:
             print(json.dumps(report, indent=2, default=str))
@@ -1739,6 +1835,47 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"  note:      {r['note']}")
         return 0
 
+    if a.cmd == "bulk" and a.bulk_cmd == "warm":
+        from .core import bulk as _bulk
+        if a.all:
+            targets = list(_bulk.ALL_BULK_SOURCES)
+        elif a.sources:
+            targets = [s.strip().lower() for s in a.sources if s.strip()]
+        else:
+            targets = list(_bulk.INVESTIGATE_BULK_SOURCES)
+        bad = [t for t in targets if t not in _bulk.ALL_BULK_SOURCES]
+        if bad:
+            print(
+                f"bulk warm: unknown bulk source(s) {', '.join(bad)} "
+                f"(valid: {', '.join(_bulk.ALL_BULK_SOURCES)})",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            cycles_tuple = tuple(int(c.strip()) for c in str(a.cycles).split(",") if c.strip()) or (2024,)
+        except ValueError:
+            print(f"bulk warm: invalid --cycles {a.cycles!r}; expected comma-separated years (e.g. 2024)", file=sys.stderr)
+            return EXIT_USAGE
+        rep = _bulk.warm_bulk_sources(
+            targets,
+            store=store,
+            limiter=limiter,
+            refresh=bool(a.refresh),
+            cycles=cycles_tuple,
+            progress_cb=lambda m: print(f"proviso: {m}", file=sys.stderr),
+        )
+        if a.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            for sname in targets:
+                info = rep["sources"][sname]
+                state = "WARM" if info["ok"] else "FAILED"
+                print(f"  {sname:<12} {state}  ({info['cache_dir']})")
+                if not info["ok"] and info.get("outcome"):
+                    det = info["outcome"].get("detail") if isinstance(info["outcome"], dict) else info["outcome"]
+                    print(f"    {det}", file=sys.stderr)
+        return 0 if rep["all_ok"] else EXIT_ACCESS_BLOCKER
+
     if a.cmd == "store":
         if a.store_cmd == "prune":
             from .core import gates as _gates
@@ -1784,64 +1921,6 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                       "\n  never a paywall, an auth boundary, or personal data):"
                       "\n    ~/.proviso/allowed_hosts.json"
                       '\n    {"sos.example.gov": "State SOS -- public business registry"}')
-        return 0
-
-    if a.cmd == "sources":
-        from .core.registry import all_specs, get_spec, known_packs
-        if getattr(a, "packs", False):
-            packs = known_packs()
-            counts = {b: len(all_specs(pack=b)) for b in packs}
-            if a.json:
-                print(json.dumps(
-                    [{"pack": b, "description": desc, "count": counts[b]} for b, desc in sorted(packs.items())],
-                    indent=2,
-                ))
-                return 0
-            print("== Source packs ==\n")
-            for b, desc in sorted(packs.items()):
-                print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
-            return 0
-        if a.source:
-            spec = get_spec(a.source)
-            if spec is None:
-                known = ", ".join(s.name for s in all_specs())
-                print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
-                return EXIT_USAGE
-            specs = [spec]
-        else:
-            if a.pack and a.pack.strip().lower() not in known_packs():
-                valid = ", ".join(sorted(known_packs()))
-                print(f"sources: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
-                return EXIT_USAGE
-            specs = all_specs(pack=a.pack)
-        if a.json:
-            if a.brief:
-                payload = specs[0].to_brief_dict() if a.source else [s.to_brief_dict() for s in specs]
-            else:
-                payload = specs[0].to_dict() if a.source else [s.to_dict() for s in specs]
-            print(json.dumps(payload, indent=2))
-            return 0
-        if a.brief:
-            print("== Registered sources (brief index) ==\n")
-            for s in specs:
-                auth = s.requires_key or "none"
-                print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth} — {s.summary}")
-            return 0
-        print("== Registered sources & epistemic boundaries ==\n")
-        for s in specs:
-            exact = ("yes" if s.exact_match_supported is True
-                     else "no (FUZZY)" if s.exact_match_supported is False
-                     else "query-dependent")
-            cnt = "yes (countable)" if s.counts else "no (not countable)"
-            print(f"{s.name:<15} [{s.policy_name}] — {s.summary}")
-            print(f"  corpus:       {s.corpus}")
-            print(f"  counts:       {cnt}   |   exact match: {exact}")
-            if s.requires_key:
-                print(f"  auth/key:     {s.requires_key}")
-            print(f"  NOT searched: {'; '.join(s.not_searched)}")
-            for c_ in s.caveats:
-                print(f"  caveat:       !! {c_}")
-            print()
         return 0
 
     return EXIT_USAGE

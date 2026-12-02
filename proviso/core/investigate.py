@@ -765,6 +765,10 @@ def _run_batch(
 
 _PHRASE_CAPABLE_SOURCES: frozenset[str] = frozenset({"sec", "courtlistener"})
 _BOOL_QUERY_RE = re.compile(r"\b(?:AND|OR|NOT)\b")
+COLD_BULK_DETAIL = (
+    "local bulk index not yet warmed; run `proviso bulk warm` "
+    "or pass --include-cold-bulk"
+)
 
 
 def _needs_entity_phrase_exact(query: str) -> bool:
@@ -786,13 +790,31 @@ def run_investigation(
     limiter: Limiter | None = None,
     use_cache: bool = True,
     max_workers: int = 4,
+    include_cold_bulk: bool = False,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
+    from .bulk import inspect_bulk_status
+
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
 
         requested = list(sources) if sources else list(DEFAULT_SOURCES)
         use_exact_entity = _needs_entity_phrase_exact(query)
+
+        active_sources: list[str] = []
+        skipped_cold_bulk: list[str] = []
+        for src in requested:
+            sp = get_spec(src)
+            if (
+                not include_cold_bulk
+                and sp is not None
+                and sp.driver == "bulk"
+                and not inspect_bulk_status(src)["bulk_ready"]
+            ):
+                skipped_cold_bulk.append(src)
+            else:
+                active_sources.append(src)
+
         primary_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = [
             (
                 src,
@@ -800,7 +822,7 @@ def run_investigation(
                     src, query, limit=limit, store=s, limiter=l, use_cache=use_cache, extra=src_extra
                 ),
             )
-            for src in requested
+            for src in active_sources
         ]
         clean_domain = _normalize_domain(domain) if domain else ""
         if clean_domain:
@@ -859,16 +881,22 @@ def run_investigation(
     all_outcomes: dict[str, Outcome] = {**outcomes, **pivot_outcomes}
     hit_sources = [k for k, o in all_outcomes.items() if isinstance(o, Hit)]
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
-    incomplete_sources = {
+    incomplete_sources: dict[str, dict[str, str]] = {
         k: {"type": type(o).__name__, "detail": getattr(o, "detail", "")}
         for k, o in all_outcomes.items()
         if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman))
     }
+    for src in skipped_cold_bulk:
+        incomplete_sources[src] = {
+            "type": "ColdBulkSkipped",
+            "detail": COLD_BULK_DETAIL,
+        }
 
     return {
         "query": query,
         "domain": clean_domain or None,
         "sources_queried": list(outcomes.keys()),
+        "skipped_cold_bulk": skipped_cold_bulk,
         "pivots": pivots,
         "outcomes": {k: o.to_dict() for k, o in outcomes.items()},
         "pivot_outcomes": {k: o.to_dict() for k, o in pivot_outcomes.items()},
@@ -887,6 +915,8 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         f"== Investigate == {report['query']!r}",
         f"sources queried: {', '.join(report['sources_queried'])}",
     ]
+    if report.get("skipped_cold_bulk"):
+        lines.append(f"skipped cold bulk: {', '.join(report['skipped_cold_bulk'])}")
     summ = report["summary"]
     lines.append(
         f"hits: {len(summ['hit_sources'])}  |  verified absences: {len(summ['verified_absence_sources'])}  |  incomplete: {len(summ['incomplete_sources'])}"

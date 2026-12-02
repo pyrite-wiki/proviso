@@ -133,6 +133,11 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "domain": {"type": "string", "description": "Optional domain to run crtsh + wayback + TLS pivots."},
                     "limit": {"type": "integer", "default": 5},
                     "use_cache": {"type": "boolean", "default": True},
+                    "include_cold_bulk": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Download/query un-warmed local bulk sources (fara, sanctions, icij) instead of skipping them cleanly.",
+                    },
                     "compact": {"type": "boolean", "default": True, "description": "Return compact digest (top-3 hits + asked + caveats per source) instead of full raw tree."},
                     "wait_max_s": {"type": "number", "default": 5.0},
                 },
@@ -290,6 +295,7 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
         "query": report.get("query"),
         "domain": report.get("domain"),
         "sources_queried": report.get("sources_queried"),
+        "skipped_cold_bulk": report.get("skipped_cold_bulk") or [],
         "pivots": report.get("pivots"),
         "summary": report.get("summary"),
         "results_by_source": compact_outcomes,
@@ -383,6 +389,7 @@ def _tool_investigate(args: dict[str, Any], *, store: Store, limiter: Limiter) -
         store=store,
         limiter=limiter,
         use_cache=bool(args.get("use_cache", True)),
+        include_cold_bulk=bool(args.get("include_cold_bulk", False)),
     )
     if bool(args.get("compact", True)):
         return _text_result(_compact_investigation_report(report))
