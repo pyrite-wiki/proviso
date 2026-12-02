@@ -52,7 +52,10 @@ import zipfile
 from pathlib import Path
 
 from ..core.env import env_get
-from ..core.bulk import bulk_lock, bulk_root, check_bulk_cache, download_bulk_file, open_index_db
+from ..core.bulk import (SnapshotRegression, bulk_lock, bulk_max_age_s, bulk_root,
+                         check_bulk_cache, check_snapshot_regression, download_bulk_file,
+                         index_is_stale, open_index_db, raw_file_is_fresh, snapshot_id,
+                         snapshot_regression_outcome, stale_index_outcome)
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta,
@@ -61,6 +64,16 @@ from ..core.store import Store, cache_key, open_store
 
 SOURCE = "fec"
 BULK_BASE = "https://www.fec.gov/files/bulk-downloads"
+
+#: FEC regenerates its bulk files as filings are processed (weekly at least,
+#: including late amendments to closed cycles), so a local copy older than a
+#: week cannot certify that a transfer was never reported (#48). Override with
+#: PROVISO_FEC_MAX_AGE_S.
+MAX_AGE_S = 7 * 86400
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
 
 #: itpas2.txt -- committee transactions TO a candidate's committee. The giving
 #: committee's own report; the receiving candidate committee rarely re-reports
@@ -237,8 +250,15 @@ def index_zip_stream(
     zpath: Path,
     *,
     batch_size: int = 10000,
+    prev_rows: int = 0,
+    accept_shrink: bool = True,
 ) -> int:
-    """Stream an FEC bulk zip into SQLite in batches within one transaction."""
+    """Stream an FEC bulk zip into SQLite in batches within one transaction.
+
+    With `accept_shrink=False`, a row count more than `SNAPSHOT_SHRINK_LIMIT`
+    below `prev_rows` raises `SnapshotRegression` and rolls back, keeping the
+    previous rows.
+    """
     fname = TXT_NAME[base]
     total_lines = 0
     bad_lines = 0
@@ -286,6 +306,8 @@ def index_zip_stream(
             if batch:
                 _insert_batch(conn, base, batch)
                 inserted += len(batch)
+            check_snapshot_regression(f"FEC {base}{cycle}", prev_rows, inserted,
+                                      accept_shrink=accept_shrink)
             conn.execute(
                 "INSERT OR REPLACE INTO fec_indexed_files VALUES (?,?,?,?)",
                 (base, cycle, time.time(), inserted),
@@ -307,6 +329,32 @@ def is_indexed(conn: sqlite3.Connection, base: str, cycle: int) -> bool:
     return conn.execute(
         "SELECT 1 FROM fec_indexed_files WHERE file=? AND cycle=?", (base, cycle)
     ).fetchone() is not None
+
+
+def _indexed_row(conn: sqlite3.Connection, base: str, cycle: int) -> tuple[float, int] | None:
+    row = conn.execute(
+        "SELECT indexed_at, row_count FROM fec_indexed_files WHERE file=? AND cycle=?", (base, cycle)
+    ).fetchone()
+    if row is None:
+        return None
+    return float(row[0] or 0.0), int(row[1] or 0)
+
+
+def is_fresh(conn: sqlite3.Connection, base: str, cycle: int) -> bool:
+    row = _indexed_row(conn, base, cycle)
+    return row is not None and not index_is_stale(row[0], current_max_age_s())
+
+
+def _snapshot(conn: sqlite3.Connection, pairs: list[tuple[str, int]]) -> tuple[str, bool]:
+    """`(snapshot_id, all_fresh)` for `(base, cycle)` pairs, for cache keys (#48)."""
+    parts: dict[str, str] = {}
+    fresh = bool(pairs)
+    for base, cyc in pairs:
+        row = _indexed_row(conn, base, cyc)
+        if row is None or index_is_stale(row[0], current_max_age_s()):
+            fresh = False
+        parts[f"{base}{cyc}"] = f"{row[0]:.6f}" if row else "none"
+    return snapshot_id(parts), fresh
 
 
 def _fec_freshness_caveat(conn: sqlite3.Connection, pairs: list[tuple[str, int]]) -> str | None:
@@ -331,22 +379,37 @@ def _fec_freshness_caveat(conn: sqlite3.Connection, pairs: list[tuple[str, int]]
 def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: Path,
                    limiter: Limiter, *, force_refresh: bool = False, progress_cb=None,
                    transport=None):
-    """Make sure (base, cycle) is in the local index, downloading it if not."""
-    if not force_refresh and is_indexed(conn, base, cycle):
+    """Make sure (base, cycle) is in the local index and fresh, downloading it if not.
+
+    Past `MAX_AGE_S` the file is re-fetched; if that fails, `err` is a
+    non-absence naming the stale snapshot and the old rows stay searchable.
+    """
+    if not force_refresh and is_fresh(conn, base, cycle):
         return True, None
 
     with bulk_lock(cache_dir):
-        if not force_refresh and is_indexed(conn, base, cycle):
+        if not force_refresh and is_fresh(conn, base, cycle):
             return True, None
+        max_age = current_max_age_s()
+        prev = _indexed_row(conn, base, cycle)
+        prev_rows = prev[1] if prev else 0
+        label = f"{base}{cycle}"
+
+        def _fail(err):
+            if prev is not None and index_is_stale(prev[0], max_age):
+                err = stale_index_outcome(label, SOURCE, f"FEC {label}", prev[0], err, max_age_s=max_age)
+            return False, err
 
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
-            return False, RateLimited(
-                query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
+            return _fail(RateLimited(
+                query=label, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
+                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why))
 
-        if force_refresh:
-            (cache_dir / "raw" / f"{base}{cycle}.zip").unlink(missing_ok=True)
+        raw_zip = cache_dir / "raw" / f"{base}{cycle}.zip"
+        # Re-indexing must fetch a new file: the one on disk is the stale snapshot.
+        if force_refresh or prev is not None or not raw_file_is_fresh(raw_zip, max_age):
+            raw_zip.unlink(missing_ok=True)
         if progress_cb:
             progress_cb(f"[{SOURCE}] fetching {base}{cycle}...")
         zpath, err = (
@@ -356,24 +419,32 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
         )
         limiter.note_outcome(SOURCE, err)
         if err is not None:
-            return False, err
+            return _fail(err)
 
         try:
             if progress_cb:
                 progress_cb(f"[{SOURCE}] indexing {base}{cycle}...")
-            cnt = index_zip_stream(conn, base, cycle, zpath)
+            cnt = index_zip_stream(conn, base, cycle, zpath, prev_rows=prev_rows,
+                                   accept_shrink=force_refresh)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] done ({base}{cycle}: {cnt} rows)")
+        except SnapshotRegression as exc:
+            raw_zip.unlink(missing_ok=True)
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(snapshot_regression_outcome(label, SOURCE, _bulk_url(base, cycle), exc))
         except zipfile.BadZipFile as e:
-            return False, AccessBlocker(
+            raw_zip.unlink(missing_ok=True)
+            return _fail(AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=_bulk_url(base, cycle),
-                detail=f"downloaded file is not a valid zip ({e})")
+                detail=f"downloaded file is not a valid zip ({e})"))
         except ValueError as e:
-            return False, AccessBlocker(
+            raw_zip.unlink(missing_ok=True)
+            return _fail(AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=_bulk_url(base, cycle),
-                detail=str(e))
+                detail=str(e)))
         return True, None
 
 
@@ -444,33 +515,40 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
         cycles = _cycles_in_range(cycle_from, cycle_to)
         query = f"{from_committee} -> {to_committee}, cycles {cycle_from}-{cycle_to}"
 
-        key = cache_key(SOURCE, query, cycles=",".join(map(str, cycles)))
-        if (cached := check_bulk_cache(
-            query,
-            source=SOURCE,
-            searched=f"FEC transactions ({query})",
-            store=store,
-            use_cache=use_cache,
-            cache_params={"cycles": ",".join(map(str, cycles))},
-        )) is not None:
-            return cached
-
+        pairs = [(base, cyc) for base in ("pas2", "oth") for cyc in cycles]
         conn = conn_for(cache_dir)
         try:
+            # The snapshot id keys the cache, so a re-index invalidates cached
+            # absences; a stale or missing file skips the cache (#48).
+            snap, fresh = _snapshot(conn, pairs)
+            if fresh and (cached := check_bulk_cache(
+                query,
+                source=SOURCE,
+                searched=f"FEC transactions ({query})",
+                store=store,
+                use_cache=use_cache,
+                cache_params={"cycles": ",".join(map(str, cycles)), "snapshot": snap},
+            )) is not None:
+                return cached
+
             indexed: list[tuple[str, int]] = []
             failed: dict[tuple[str, int], object] = {}
-            for base in ("pas2", "oth"):
-                for cyc in cycles:
-                    ok, err = ensure_indexed(base, cyc, conn, cache_dir, limiter, transport=transport)
-                    if ok:
-                        indexed.append((base, cyc))
-                    else:
-                        failed[(base, cyc)] = err
+            stale: list[tuple[str, int]] = []
+            for base, cyc in pairs:
+                ok, err = ensure_indexed(base, cyc, conn, cache_dir, limiter, transport=transport)
+                if ok:
+                    indexed.append((base, cyc))
+                else:
+                    failed[(base, cyc)] = err
+                    if is_indexed(conn, base, cyc):
+                        stale.append((base, cyc))
 
-            if not indexed:
+            if not indexed and not stale:
                 return next(iter(failed.values()))
 
-            freshness_note = _fec_freshness_caveat(conn, indexed)
+            key = cache_key(SOURCE, query, cycles=",".join(map(str, cycles)),
+                            snapshot=_snapshot(conn, pairs)[0])
+            freshness_note = _fec_freshness_caveat(conn, indexed + stale)
             rows = _rows_between(conn, from_committee, to_committee, cycles)
         finally:
             conn.close()
@@ -517,6 +595,10 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
                         result_count=len(rows), exact_match_supported=True, at=time.time())]
 
         abs_caveats = [freshness_note] if freshness_note else []
+        if not rows and stale:
+            stale_err = failed[stale[0]]
+            stale_err.coverage = cov
+            return stale_err
         if not rows:
             if use_cache and cov.is_clean:
                 try:
@@ -532,6 +614,11 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
                 probes=probes, not_searched=not_searched, caveats=abs_caveats)
 
         results = [_row_result(r, totals, id(r) in basis_ids) for r in rows]
+        stale_set = set(stale)
+        for res in results:
+            pair = (res.meta.get("file"), res.meta.get("cycle"))
+            if pair in stale_set:
+                res.meta["stale_index_caveat"] = getattr(failed[pair], "detail", "") or "stale index"
         for res, raw_row in zip(results, rows):
             rid = res.meta.get("record_id")
             if rid:
@@ -565,35 +652,40 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
         cycles = _cycles_in_range(cycle_from, cycle_to)
         query = f"committee name {name!r}, cycles {cycle_from}-{cycle_to}"
         c_params = {"mode": "committee", "cycles": ",".join(map(str, cycles))}
-        key = cache_key(SOURCE, query, **c_params)
-        if (cached := check_bulk_cache(
-            query,
-            source=SOURCE,
-            searched=f"FEC committee lookup ({query})",
-            store=store,
-            use_cache=use_cache,
-            cache_params=c_params,
-        )) is not None:
-            return cached
-
+        pairs = [("cm", c) for c in cycles]
         conn = conn_for(cache_dir)
         try:
-            indexed, failed = [], {}
+            snap, fresh = _snapshot(conn, pairs)
+            if fresh and (cached := check_bulk_cache(
+                query,
+                source=SOURCE,
+                searched=f"FEC committee lookup ({query})",
+                store=store,
+                use_cache=use_cache,
+                cache_params={**c_params, "snapshot": snap},
+            )) is not None:
+                return cached
+
+            indexed, failed, stale = [], {}, []
             for cyc in cycles:
                 ok, err = ensure_indexed("cm", cyc, conn, cache_dir, limiter, transport=transport)
                 if ok:
                     indexed.append(cyc)
                 else:
                     failed[cyc] = err
-            if not indexed:
+                    if is_indexed(conn, "cm", cyc):
+                        stale.append(cyc)
+            if not indexed and not stale:
                 return next(iter(failed.values()))
 
-            freshness_note = _fec_freshness_caveat(conn, [("cm", c) for c in indexed])
+            key = cache_key(SOURCE, query, **c_params, snapshot=_snapshot(conn, pairs)[0])
+            searched_cycles = indexed + stale
+            freshness_note = _fec_freshness_caveat(conn, [("cm", c) for c in searched_cycles])
             rows = conn.execute(
                 "SELECT DISTINCT cmte_id, cmte_nm, cmte_st, cmte_tp, cmte_pty, cand_id "
                 "FROM fec_committees WHERE cycle IN ({}) AND UPPER(cmte_nm) LIKE ?".format(
-                    ",".join("?" * len(indexed))),
-                [*indexed, f"%{name.upper()}%"]).fetchall()
+                    ",".join("?" * len(searched_cycles))),
+                [*searched_cycles, f"%{name.upper()}%"]).fetchall()
         finally:
             conn.close()
 
@@ -613,6 +705,10 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
         caveats = ["name search is a case-insensitive SUBSTRING match"]
         if freshness_note:
             caveats.append(freshness_note)
+        if not rows and stale:
+            stale_err = failed[stale[0]]
+            stale_err.coverage = cov
+            return stale_err
         if not rows:
             if use_cache and cov.is_clean:
                 try:
@@ -651,6 +747,9 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
                       "multiple_committees_warning": warning,
                       "entity_caveat": warning},
             ))
+            if stale:
+                results[-1].meta["stale_index_caveat"] = (
+                    getattr(failed[stale[0]], "detail", "") or "stale index")
         if use_cache and cov.is_clean:
             try:
                 store.put(

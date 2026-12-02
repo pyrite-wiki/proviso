@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import time
 from pathlib import Path
 import sqlite3
 import zipfile
@@ -355,8 +356,10 @@ def test_bulk_part_cleanup_and_cached_hit_probes(tmp_path, monkeypatch):
                     "SUB_ID": "1",
                 }],
             )
-            fconn.execute("INSERT OR REPLACE INTO fec_indexed_files VALUES ('pas2', 2024, ?, 1)", (1000.0,))
-            fconn.execute("INSERT OR REPLACE INTO fec_indexed_files VALUES ('oth', 2024, ?, 0)", (1000.0,))
+            # A current index time: since #48 a snapshot past FEC's max age is
+            # refreshed first and never served from (or written to) the cache.
+            fconn.execute("INSERT OR REPLACE INTO fec_indexed_files VALUES ('pas2', 2024, ?, 1)", (time.time(),))
+            fconn.execute("INSERT OR REPLACE INTO fec_indexed_files VALUES ('oth', 2024, ?, 0)", (time.time(),))
             fconn.commit()
         finally:
             fconn.close()

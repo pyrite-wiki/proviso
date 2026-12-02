@@ -184,6 +184,160 @@ def bulk_freshness_caveat(
     return f"Local bulk index freshness: {'; '.join(parts)} (pass --refresh to re-download).", newest
 
 
+# --- snapshot freshness & regression guards (#48) ------------------------------
+#
+# A local bulk index is a snapshot of a publisher's list. Searching a stale one
+# and finding nothing proves only that the name was absent from an OLD list, so
+# a stale index may still yield a Hit (with a caveat) but never a
+# VerifiedAbsence. Each source declares its own max age as a module-level
+# constant, overridable through `PROVISO_<SRC>_MAX_AGE_S`.
+
+#: Refuse a re-index whose row count falls more than this fraction below the
+#: previous snapshot's, unless the operator passed `--refresh` explicitly. A
+#: truncated but well-formed download passes every per-row shape check.
+SNAPSHOT_SHRINK_LIMIT = 0.20
+
+
+def bulk_max_age_s(source: str, default: float) -> float:
+    """Max index age for `source`: `PROVISO_<SRC>_MAX_AGE_S` when set to a positive number."""
+    raw = (env_get(f"PROVISO_{source.upper()}_MAX_AGE_S") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = 0.0
+        if val > 0:
+            return val
+    return float(default)
+
+
+def index_is_stale(indexed_at: float | None, max_age_s: float) -> bool:
+    """True when the snapshot is older than `max_age_s` or its index time is unknown."""
+    if not indexed_at:
+        return True
+    return (time.time() - float(indexed_at)) >= max_age_s
+
+
+def raw_file_is_fresh(path: Path, max_age_s: float) -> bool:
+    """True when a previously downloaded raw file exists, is non-empty and younger than `max_age_s`."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return st.st_size > 0 and (time.time() - st.st_mtime) < max_age_s
+
+
+def fmt_indexed_at(ts: float | None) -> str:
+    """Render an index timestamp as ISO-8601 UTC plus its age."""
+    if not ts:
+        return "unknown"
+    age_s = max(0.0, time.time() - float(ts))
+    age_txt = f"{int(age_s // 86400)}d ago" if age_s >= 48 * 3600 else f"{int(age_s // 3600)}h ago"
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts))) + f" ({age_txt})"
+
+
+class SnapshotRegression(Exception):
+    """A new snapshot shrank too far below the previous one; the old index is kept."""
+
+    def __init__(self, dataset: str, prev_rows: int, new_rows: int):
+        self.dataset = dataset
+        self.prev_rows = int(prev_rows)
+        self.new_rows = int(new_rows)
+        drop = 100.0 * (1 - self.new_rows / self.prev_rows) if self.prev_rows else 0.0
+        super().__init__(
+            f"refused new {dataset} snapshot: {self.new_rows} rows is {drop:.0f}% below the "
+            f"previous {self.prev_rows} (limit {int(SNAPSHOT_SHRINK_LIMIT * 100)}%); the download "
+            "is probably truncated. Kept the previous index; pass --refresh to accept the smaller list."
+        )
+
+
+def check_snapshot_regression(dataset: str, prev_rows: int | None, new_rows: int, *,
+                              accept_shrink: bool) -> None:
+    """Raise `SnapshotRegression` if `new_rows` drops more than the limit below `prev_rows`."""
+    if accept_shrink or not prev_rows or prev_rows <= 0:
+        return
+    if new_rows < prev_rows * (1.0 - SNAPSHOT_SHRINK_LIMIT):
+        raise SnapshotRegression(dataset, prev_rows, new_rows)
+
+
+def snapshot_regression_outcome(query: str, source: str, url: str,
+                                exc: SnapshotRegression) -> AccessBlocker:
+    return AccessBlocker(
+        query=query,
+        coverage=Coverage(queried=[source], errored={source: "snapshot-regression"}),
+        mechanism=Blocker.SERVER_ERROR,
+        url=url,
+        detail=f"{exc} -- NOT an absence.",
+    )
+
+
+def stale_index_outcome(query: str, source: str, dataset: str, indexed_at: float | None,
+                        refresh_err: Any, *, max_age_s: float | None = None) -> AccessBlocker | RateLimited:
+    """Non-absence returned when an old index could not be refreshed.
+
+    A RateLimited refresh stays RateLimited (retry later); anything else is an
+    AccessBlocker carrying the refresh failure's mechanism.
+    """
+    why = getattr(refresh_err, "detail", "") or type(refresh_err).__name__
+    limit_txt = f", max age {int(max_age_s // 3600)}h" if max_age_s else ""
+    detail = (
+        f"stale index, last indexed {fmt_indexed_at(indexed_at)}{limit_txt}: {dataset} "
+        f"could not be refreshed ({why}). An empty result over an old snapshot is NOT an absence."
+    )
+    if isinstance(refresh_err, RateLimited):
+        return RateLimited(
+            query=query,
+            coverage=Coverage(queried=[source], rate_limited=[source]),
+            source=source,
+            retry_after_s=refresh_err.retry_after_s,
+            detail=detail,
+        )
+    mech = getattr(refresh_err, "mechanism", None) or Blocker.SERVER_ERROR
+    return AccessBlocker(
+        query=query,
+        coverage=Coverage(queried=[source], errored={source: "stale-index"}),
+        mechanism=mech,
+        url=getattr(refresh_err, "url", "") or "",
+        detail=detail,
+    )
+
+
+def degrade_hit(hit: Hit, source: str, degraded: AccessBlocker | RateLimited) -> Hit:
+    """Mark a Hit served from an index that could not be refreshed: dirty coverage plus a caveat."""
+    note = getattr(degraded, "detail", "") or "local index could not be refreshed"
+    if isinstance(degraded, RateLimited):
+        if source not in hit.coverage.rate_limited:
+            hit.coverage.rate_limited.append(source)
+    else:
+        hit.coverage.errored.setdefault(source, "stale-index")
+    for r in hit.results:
+        r.meta["stale_index_caveat"] = note
+    return hit
+
+
+def bulk_meta_snapshot(conn: sqlite3.Connection, dataset_keys: list[str] | tuple[str, ...]
+                       ) -> dict[str, tuple[float, int]]:
+    """`{dataset_key: (indexed_at, row_count)}` from `bulk_indexed_meta` for `dataset_keys`."""
+    if not dataset_keys:
+        return {}
+    ph = ",".join("?" * len(dataset_keys))
+    try:
+        rows = conn.execute(
+            f"SELECT dataset_key, indexed_at, row_count FROM bulk_indexed_meta WHERE dataset_key IN ({ph})",
+            list(dataset_keys),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(k): (float(ts or 0.0), int(rc or 0)) for k, ts, rc in rows}
+
+
+def snapshot_id(parts: dict[str, Any]) -> str:
+    """Stable cache-key component naming the snapshot(s) a result was computed on."""
+    if not parts:
+        return "none"
+    return ";".join(f"{k}@{parts[k]}" for k in sorted(parts))
+
+
 def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                        timeout: float = 180.0, force: bool = False,
                        max_bytes: int = 500 * 1024 * 1024,
@@ -192,6 +346,10 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
     """Stream `url` to `dest` atomically via a `.part` file with SSRF and size checks.
 
     Returns (path, None) on success or (None, Outcome) on failure/block/429.
+
+    With `force=False` a non-empty file already at `dest` is reused as-is;
+    callers decide whether it is still fresh (`raw_file_is_fresh`) and pass
+    `force=True` when re-indexing a stale snapshot (#48).
     """
     eff_transport = transport or active_transport()
     if eff_transport is not None and eff_transport is not DEFAULT_TRANSPORT:
@@ -243,6 +401,15 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                 coverage=Coverage(queried=[source], errored={source: "status"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
                 detail=f"HTTP {r.status_code}")
+        if 300 <= r.status_code < 400:
+            # A redirect we could not follow (no Location, or a 304 to a request
+            # that sent no validators) carries no dataset. Saving its body would
+            # index an empty or HTML stub as the list itself (#48).
+            return None, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[source], errored={source: "status"}),
+                mechanism=Blocker.HTTP_STATUS, url=url,
+                detail=f"HTTP {r.status_code} without a usable Location header -- not a dataset")
         cl_hdr = r.headers.get("Content-Length") or r.headers.get("content-length")
         if cl_hdr and str(cl_hdr).strip().isdigit() and int(cl_hdr) > max_bytes:
             return None, AccessBlocker(
@@ -382,8 +549,15 @@ def finalize_bulk_query(
     index_origin: str = "own-index",
     cache_params: dict | None = None,
     ttl_s: int = 86400,
-) -> Hit | VerifiedAbsence:
-    """Build complete Probe + Coverage, write Store cache, and return Hit or VerifiedAbsence."""
+    degraded: AccessBlocker | RateLimited | None = None,
+) -> Hit | VerifiedAbsence | AccessBlocker | RateLimited:
+    """Build complete Probe + Coverage, write Store cache, and return Hit or VerifiedAbsence.
+
+    `degraded` is the outcome of a refresh that failed (or was refused) over an
+    index that still holds an older snapshot. Matches from that snapshot are
+    returned as a Hit with dirty coverage and a staleness caveat; an empty
+    result returns `degraded` itself, never a VerifiedAbsence. Neither is cached.
+    """
     probe = Probe(
         source=source,
         endpoint=endpoint,
@@ -396,6 +570,12 @@ def finalize_bulk_query(
     )
     cov = Coverage(queried=[source], responsive=[source], indexes=[index_origin])
     key = cache_key(source, query, **(cache_params or {}))
+
+    if degraded is not None:
+        if not results:
+            return degraded
+        return degrade_hit(Hit(query=query, coverage=cov, results=results, probes=[probe]),
+                           source, degraded)
 
     if not results:
         if use_cache:
