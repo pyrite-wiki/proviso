@@ -596,6 +596,7 @@ def test_sec_edgar_fulltext_and_company_submissions(monkeypatch):
             return tickers_json, None
         return sub_json, None
 
+    monkeypatch.setattr(sec, "MIN_ROSTER_ROWS", 2)
     monkeypatch.setattr(sec, "fetch", _sec_fetch)
     monkeypatch.setattr(core_http, "fetch", _sec_fetch)
     s2, L2 = _kit()
