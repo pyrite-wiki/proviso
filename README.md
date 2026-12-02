@@ -221,7 +221,7 @@ proviso plugin check --all-optional
 - **[SECURITY.md](SECURITY.md):** Vulnerability reporting and SSRF/sandbox threat model.
 - **[CHANGELOG.md](CHANGELOG.md):** Release history.
 
-Requires Python `>=3.10`; tested offline in CI on Python 3.10, 3.12, and 3.13 (over 1,500 offline unit & contract tests, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).
+Requires Python `>=3.10`; tested offline in CI on Python 3.10–3.14 on Linux and 3.12 on macOS (over 1,500 offline unit & contract tests, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).
 
 **Live canary:** a separate weekly workflow (`.github/workflows/live-canary.yml`) runs one known-positive query per source against the real upstream, including downloading and indexing the bulk datasets, and opens a `canary-failure` issue on drift. Sources it deliberately does not run show as `[SKIP]` rather than passing: `courtlistener` needs a `COURTLISTENER_TOKEN` repository secret (CourtListener's search API now returns 401 to anonymous clients), and without it the canary reports `needs-secret`. crt.sh 5xx responses are retried and then reported as `transient`, because that service routinely returns 5xx under load.
 

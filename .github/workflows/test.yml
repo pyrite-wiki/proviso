@@ -7,35 +7,60 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12", "3.13"]
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: macos-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
       - run: |
-          if [ "${{ matrix.python-version }}" = "3.10" ]; then
+          # [fast] pulls lxml; skip it where binary wheels may lag (oldest and newest Python).
+          if [ "${{ matrix.python-version }}" = "3.10" ] || [ "${{ matrix.python-version }}" = "3.14" ]; then
             pip install -e '.[test]'
           else
             pip install -e '.[test,fast]'
           fi
       # The suite is offline by design (every network path is stubbed) AND
-      # binary-free: no poppler/tesseract installed here on purpose. Tests must
-      # assert the INVARIANT rather than one environment's blocker wording --
-      # pinning "no text layer" passed locally and failed here, where the
-      # correct-but-different "pdftotext not found" blocker fires instead.
-      # Depending on the live internet or on host binaries would turn upstream
-      # outages and runner images into red builds.
-      - run: python -m pytest
+      # binary-free: no poppler/tesseract installed here on purpose (neither on
+      # Ubuntu nor on macOS). Tests must assert the INVARIANT rather than one
+      # environment's blocker wording -- pinning "no text layer" passed locally
+      # and failed here, where the correct-but-different "pdftotext not found"
+      # blocker fires instead. Depending on the live internet or on host
+      # binaries would turn upstream outages and runner images into red builds.
+      - name: Run tests with coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          pip install --quiet 'coverage[toml]'
+          python -m coverage run -m pytest -q -o addopts=""
+          python -m coverage xml -o coverage.xml
+          python -m coverage report > coverage.txt
+          python -m coverage report --fail-under=82
+      - name: Upload coverage report
+        if: (success() || failure()) && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: |
+            coverage.xml
+            coverage.txt
+          if-no-files-found: ignore
+      - name: Run tests
+        if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.12'
+        run: python -m pytest -q -o addopts=""
       - run: python -m proviso.cli plugin check
       - run: python -m proviso.cli plugin check --all-optional
       - run: |
-          pip install --quiet ruff
-          ruff check --select E9,F63,F7,F82 proviso tests
+          pip install --quiet 'ruff==0.17.6'
+          ruff check proviso tests
       - run: |
           # --no-build-isolation uses the environment's own build backend, and
           # a fresh runner's Python (3.12+) ships without setuptools.

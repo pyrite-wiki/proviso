@@ -10,7 +10,7 @@ import pytest
 from proviso.core import http as core_http
 from proviso.core.results import AccessBlocker, Blocker, Hit, VerifiedAbsence
 from proviso.core.source import require_row_fields
-from proviso.sources import courtlistener, kev, lda, nonprofit, osv, samgov, sec
+from proviso.sources import kev, lda, nonprofit, osv, samgov, sec
 
 
 # ---------------------------------------------------------------------------
