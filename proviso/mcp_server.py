@@ -10,9 +10,11 @@ Run as stdio server via `proviso mcp` or `proviso-mcp`.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import copy
 from dataclasses import dataclass, field
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -47,7 +49,8 @@ _MCP_SENSITIVE_PARTS = frozenset({
     ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
 })
 _MCP_SENSITIVE_NAMES = frozenset({
-    "id_rsa", "id_ed25519", "id_ecdsa", "credentials", "store.db", "store.db-wal",
+    "id_rsa", "id_ed25519", "id_ecdsa", "credentials",
+    "store.db", "store.db-wal", "store.db-shm", "store.db-journal",
 })
 
 
@@ -784,6 +787,31 @@ _NO_STORE_TOOLS: frozenset[str] = frozenset({
 })
 
 
+_STORE_TOOL_NAMES = frozenset({
+    "proviso_search",
+    "proviso_investigate",
+    "proviso_extract",
+    "proviso_record",
+    "proviso_limits",
+    "proviso_gate_cancel",
+})
+
+
+def _parse_wait_max_s(raw: Any) -> float | None:
+    """Validate optional `wait_max_s` argument as a finite non-negative float."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("Invalid wait_max_s: must be a finite number >= 0, not bool")
+    try:
+        val = float(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid wait_max_s: must be a finite number >= 0") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError("Invalid wait_max_s: must be a finite number >= 0")
+    return val
+
+
 def call_mcp_tool(
     name: str,
     arguments: dict[str, Any] | None = None,
@@ -810,45 +838,47 @@ def call_mcp_tool(
         except Exception as e:
             return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
 
-    owns_store = store is None
-    store = store or Store()
-    if limiter is None:
-        call_limiter = Limiter(store)
-        call_limiter.wait_for_spacing = True
-        if args.get("wait_max_s") is not None:
-            call_limiter.wait_max_s = max(0.0, float(args["wait_max_s"]))
-        elif name in ("proviso_search", "proviso_investigate", "proviso_extract"):
-            call_limiter.wait_max_s = 5.0
-    elif args.get("wait_max_s") is not None:
-        req_wait = max(0.0, float(args["wait_max_s"]))
-        call_limiter = copy.copy(limiter)
-        call_limiter.wait_for_spacing = True if req_wait > 0 else limiter.wait_for_spacing
-        call_limiter.wait_max_s = req_wait
-    else:
-        call_limiter = limiter
-
-    handlers = {
-        "proviso_search": lambda: _tool_search(args, store=store, limiter=call_limiter),
-        "proviso_investigate": lambda: _tool_investigate(
-            args, store=store, limiter=call_limiter, progress_cb=progress_cb
-        ),
-        "proviso_extract": lambda: _tool_extract(args, store=store, limiter=call_limiter),
-        "proviso_record": lambda: _tool_record(args, store=store),
-        "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
-        "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=store),
-    }
-    fn = handlers.get(name)
-    if fn is None:
-        if owns_store:
-            store.close()
+    if name not in _STORE_TOOL_NAMES:
         return _text_result({"error": f"Unknown tool {name!r}"}, is_error=True)
+
     try:
-        return fn()
+        req_wait = _parse_wait_max_s(args.get("wait_max_s"))
+    except (ValueError, TypeError) as exc:
+        return _text_result({"error": str(exc)}, is_error=True)
+
+    owns_store = store is None
+    active_store = store or Store()
+    try:
+        if limiter is None:
+            call_limiter = Limiter(active_store)
+            call_limiter.wait_for_spacing = True
+            if req_wait is not None:
+                call_limiter.wait_max_s = req_wait
+            elif name in ("proviso_search", "proviso_investigate", "proviso_extract"):
+                call_limiter.wait_max_s = 5.0
+        elif req_wait is not None:
+            call_limiter = copy.copy(limiter)
+            call_limiter.wait_for_spacing = True if req_wait > 0 else limiter.wait_for_spacing
+            call_limiter.wait_max_s = req_wait
+        else:
+            call_limiter = limiter
+
+        handlers = {
+            "proviso_search": lambda: _tool_search(args, store=active_store, limiter=call_limiter),
+            "proviso_investigate": lambda: _tool_investigate(
+                args, store=active_store, limiter=call_limiter, progress_cb=progress_cb
+            ),
+            "proviso_extract": lambda: _tool_extract(args, store=active_store, limiter=call_limiter),
+            "proviso_record": lambda: _tool_record(args, store=active_store),
+            "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
+            "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=active_store),
+        }
+        return handlers[name]()
     except Exception as e:
         return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
     finally:
         if owns_store:
-            store.close()
+            active_store.close()
 
 
 def handle_jsonrpc_message(
@@ -1230,7 +1260,7 @@ def serve_stdio(
                 finally:
                     cancel_event_var.reset(tok)
 
-            pool.submit(_run_tool)
+            pool.submit(contextvars.copy_context().run, _run_tool)
         return 0
     finally:
         if pool is not None:

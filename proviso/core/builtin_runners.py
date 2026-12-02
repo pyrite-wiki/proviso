@@ -214,7 +214,7 @@ def _run_usaspending(
     from ..sources import usaspending
 
     cap = max(1, int(limit or 25))
-    pg = int(page or 1)
+    pg = max(1, int(page or 1))
     with _transport_ctx(transport):
         if detail:
             return usaspending.detail(str(detail), store, limiter)
@@ -275,7 +275,7 @@ def _run_usaspending(
                 date_from=date_from,
                 date_to=date_to,
                 agency=agency,
-                max_pages=int(max_pages or 10),
+                max_pages=max(1, int(max_pages or 10)),
                 store=store,
                 limiter=limiter,
                 use_cache=use_cache,
@@ -402,7 +402,16 @@ def _run_fec(
         cycle_nums = [int(y) for y in cycles]
         c_from, c_to = min(cycle_nums), max(cycle_nums)
     else:
-        c_from, c_to = fec.parse_cycle_range(str(cycles or "2024"))
+        try:
+            c_from, c_to = fec.parse_cycle_range(str(cycles or "2024"))
+        except ValueError as exc:
+            return AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=["fec"], errored={"fec": "bad-option"}),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url="",
+                detail=f"fec: {exc}",
+            )
 
     cdir = _cache_dir_opt(cache_dir)
     with _transport_ctx(transport):

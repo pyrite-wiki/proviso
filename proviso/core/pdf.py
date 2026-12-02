@@ -208,15 +208,17 @@ def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
     if not allow_ocr:
         return txt, prov
 
-    missing_ocr = [t for t in ("pdftoppm", "tesseract") if not have(t)]
-    if missing_ocr:
-        raise PdfToolMissing(
-            f"Scanned/image-only PDF ({prov['text_layer_chars']} embedded text chars < "
-            f"{TEXT_LAYER_MIN_CHARS} threshold via {backend}), and OCR binary "
-            f"{', '.join(missing_ocr)} is not installed. {_INSTALL_OCR_HINT}"
-        )
-
-    ocr_txt, ocr_prov = ocr(path, max_pages=max_pages)
+    try:
+        ocr_txt, ocr_prov = ocr(path, max_pages=max_pages)
+    except PdfToolMissing as exc:
+        missing_ocr = [t for t in ("pdftoppm", "tesseract") if not have(t)]
+        if missing_ocr:
+            raise PdfToolMissing(
+                f"Scanned/image-only PDF ({prov['text_layer_chars']} embedded text chars < "
+                f"{TEXT_LAYER_MIN_CHARS} threshold via {backend}), and OCR binary "
+                f"{', '.join(missing_ocr)} is not installed. {_INSTALL_OCR_HINT}"
+            ) from exc
+        raise
     prov.update(ocr_prov)
     prov["source"] = "ocr"
     return ocr_txt, prov

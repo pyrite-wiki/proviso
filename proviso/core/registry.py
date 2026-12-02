@@ -200,7 +200,7 @@ class SourceSpec:
         return out
 
     def to_dict(self) -> dict:
-        pol = POLICIES.get(self.policy_name)
+        pol = POLICIES.get(self.policy_name) or self.policy
         out: dict[str, Any] = {
             "name": self.name,
             "policy_name": self.policy_name,
@@ -345,51 +345,52 @@ def available_optional_plugins() -> list[dict]:
 def set_pack_enabled(pack: str, enabled: bool) -> list[str]:
     """Enable or disable a shipped optional source pack (or `'all'`) and persist it."""
     slug = (pack or "").strip().lower()
-    available_packs = {item["pack"] for item in available_optional_plugins() if item.get("pack")}
-    if slug != "all" and slug not in available_packs:
-        valid = ", ".join(sorted(available_packs)) or "(none)"
-        raise ValueError(f"Unknown optional source pack {pack!r} (available: {valid})")
+    with _PLUGIN_LOCK:
+        available_packs = {item["pack"] for item in available_optional_plugins() if item.get("pack")}
+        if slug != "all" and slug not in available_packs:
+            valid = ", ".join(sorted(available_packs)) or "(none)"
+            raise ValueError(f"Unknown optional source pack {pack!r} (available: {valid})")
 
-    cfg = enabled_packs_path()
-    current: set[str] = set()
-    try:
-        if cfg.is_file():
-            data = json.loads(cfg.read_text())
-            if isinstance(data, list):
-                current = {str(x).strip().lower() for x in data if str(x).strip()}
-    except Exception:
-        current = set()
+        cfg = enabled_packs_path()
+        current: set[str] = set()
+        try:
+            if cfg.is_file():
+                data = json.loads(cfg.read_text())
+                if isinstance(data, list):
+                    current = {str(x).strip().lower() for x in data if str(x).strip()}
+        except Exception:
+            current = set()
 
-    targets = available_packs if slug == "all" else {slug}
-    if enabled:
-        current.update(targets)
-    else:
-        current.difference_update(targets)
+        targets = available_packs if slug == "all" else {slug}
+        if enabled:
+            current.update(targets)
+        else:
+            current.difference_update(targets)
 
-    updated = sorted(current)
-    cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=cfg.parent,
-            prefix=f".{cfg.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_name = fh.name
-            fh.write(json.dumps(updated, indent=2) + "\n")
-        os.replace(tmp_name, cfg)
-    except BaseException:
-        if tmp_name:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-        raise
-    load_plugins(force=True)
-    return updated
+        updated = sorted(current)
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=cfg.parent,
+                prefix=f".{cfg.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_name = fh.name
+                fh.write(json.dumps(updated, indent=2) + "\n")
+            os.replace(tmp_name, cfg)
+        except BaseException:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
+        load_plugins(force=True)
+        return updated
 
 
 @contextlib.contextmanager

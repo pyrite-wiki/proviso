@@ -663,7 +663,7 @@ class Store:
             if self._auto_prune_every > 0 and call_id > 0 and call_id % self._auto_prune_every == 0:
                 self._maybe_opportunistic_prune(now, extra_max_window_s=max(spans, default=0.0))
             return True, None, "", ""
-        except Exception:
+        except BaseException:
             try:
                 self.conn.execute("ROLLBACK")
             except sqlite3.OperationalError:

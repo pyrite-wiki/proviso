@@ -51,6 +51,7 @@ def test_conformance_does_not_mutate_module_globals_and_runs_concurrently():
                 saw_mismatch.append("fec_dl")
             if sanctions.download_bulk_file is not orig_refs["sanc_dl"]:
                 saw_mismatch.append("sanc_dl")
+            stop_watch.wait(0.001)
 
     wt = threading.Thread(target=_watcher, daemon=True)
     wt.start()

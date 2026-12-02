@@ -350,11 +350,11 @@ def inspect_and_strip_hidden(
     # 6. Browser render divergence (external CSS classes hiding long blocks)
     render_checked = rendered_inner_text is not None
     if rendered_inner_text is not None and clean_text:
-        norm_rendered = re.sub(r"\s+", " ", rendered_inner_text).strip()
+        norm_rendered = re.sub(r"\s+", " ", rendered_inner_text).strip().casefold()
         kept_lines: list[str] = []
         for ln in clean_text.splitlines():
             norm_ln = re.sub(r"\s+", " ", ln).strip()
-            if len(norm_ln) >= 40 and norm_ln not in norm_rendered:
+            if len(norm_ln) >= 40 and norm_ln.casefold() not in norm_rendered:
                 _record_span("render_innertext_divergence", "css-rendered-hidden", norm_ln)
                 continue
             kept_lines.append(ln)

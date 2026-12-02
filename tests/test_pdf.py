@@ -223,3 +223,16 @@ def test_owner_encrypted_pdf_reads_cleanly_and_user_encrypted_pdf_blocks(tmp_pat
     assert blk2 is not None
     assert blk2.coverage.errored == {"extract": "pdf-read-failed"}
     assert "password-protected" in blk2.detail
+
+
+def test_read_invokes_mocked_ocr_even_without_system_binaries(monkeypatch, tmp_path):
+    monkeypatch.setattr(pdf, "have", lambda tool: False)
+    monkeypatch.setattr(pdf, "text_layer", lambda p, timeout=120: "")
+    monkeypatch.setattr(pdf, "ocr", lambda *a, **k: (
+        "mocked ocr",
+        {"ocr": True, "human_verified": False, "pages_ocred": 1, "page_cap": 50, "dpi": 300},
+    ))
+    txt, prov = pdf.read(tmp_path / "scanned.pdf")
+    assert txt == "mocked ocr"
+    assert prov["source"] == "ocr"
+    assert prov["ocr"] is True

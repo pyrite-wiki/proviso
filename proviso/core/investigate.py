@@ -11,6 +11,7 @@ verified absences, and incomplete/blocked sources.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 import inspect
 from pathlib import Path
 import re
@@ -453,22 +454,16 @@ def _run_batch(
                 on_task_done(name, out)
         return ordered
 
-    parent_cancel = cancel_event_var.get()
-
     def _exec(fn: Callable[[Store, Limiter], Outcome]) -> Outcome:
-        tok = cancel_event_var.set(parent_cancel)
-        try:
-            check_cancelled()
-            with Store(store.path) as t_store:
-                t_limiter = Limiter(t_store)
-                t_limiter.wait_for_spacing = limiter.wait_for_spacing
-                t_limiter.wait_max_s = limiter.wait_max_s
-                return fn(t_store, t_limiter)
-        finally:
-            cancel_event_var.reset(tok)
+        check_cancelled()
+        with Store(store.path) as t_store:
+            t_limiter = Limiter(t_store)
+            t_limiter.wait_for_spacing = limiter.wait_for_spacing
+            t_limiter.wait_max_s = limiter.wait_max_s
+            return fn(t_store, t_limiter)
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
-        futures = {pool.submit(_exec, fn): name for name, fn in tasks}
+        futures = {pool.submit(contextvars.copy_context().run, _exec, fn): name for name, fn in tasks}
         try:
             for fut in as_completed(futures):
                 check_cancelled()
