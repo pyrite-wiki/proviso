@@ -12,6 +12,7 @@ Two access facts learned the hard way on 2026-08-19:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import math
 import os
@@ -25,8 +26,8 @@ from ..core.archive import archive
 from ..core.http import fetch
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
-                            RateLimited, Result, absence_meta, replay_cached,
-                            verified_absence)
+                            RateLimited, Result, VerifiedAbsence, absence_meta,
+                            replay_cached, verified_absence)
 from ..core.source import (
     RecognizedEmpty,
     ensure_exact_phrase,
@@ -71,6 +72,19 @@ def _token() -> str | None:
 def _headers():
     tok = _token()
     return {"Authorization": f"Token {tok}"} if tok else {}
+
+
+def _extract_cursor(next_url: str) -> str:
+    """Extract the unquoted `cursor` query parameter from an upstream `next` URL."""
+    if not isinstance(next_url, str) or not next_url:
+        return ""
+    from urllib.parse import unquote, urlsplit
+
+    query = urlsplit(next_url).query
+    for part in query.split("&"):
+        if part.startswith("cursor="):
+            return unquote(part[len("cursor="):])
+    return ""
 
 
 def _parse(body: str, query: str = "", store=None) -> list[Result]:
@@ -133,16 +147,20 @@ def _parse(body: str, query: str = "", store=None) -> list[Result]:
             "firm", "attorney", "party",
         ) if r.get(k) not in (None, "", [], {})}
         nxt = data.get("next") or ""
-        next_cursor = ""
-        if nxt and "cursor=" in nxt:
-            from urllib.parse import unquote as _unq
-            next_cursor = _unq(nxt.split("cursor=", 1)[1].split("&")[0])
-        meta.update({"record_id": record_id, "total_matches": total,
-                     "returned_this_page": returned,
-                     "more_available": bool(nxt),
-                     "next_cursor": next_cursor,
-                     "paging_note": ("v4 pages by CURSOR, not page number. Pass "
-                                     "meta.next_cursor to --cursor for the next page.")})
+        next_cursor = _extract_cursor(nxt)
+        meta.update({
+            "record_id": record_id,
+            "total_matches": total,
+            "returned_this_page": returned,
+            "shown": returned,
+            "more_available": bool(nxt),
+            "next_cursor": next_cursor,
+            "next_offset": 0 if next_cursor else None,
+            "paging_note": (
+                "v4 pages by CURSOR, not page number. Follow top-level `next` "
+                "(pass next.cursor to --cursor and next.offset to --offset)."
+            ),
+        })
 
         # The heaviest field, summarised: descriptions are what say whether a
         # filing is an expert disclosure. Full text stays in the record.
@@ -201,17 +219,42 @@ def _parse(body: str, query: str = "", store=None) -> list[Result]:
 def search(query: str, kind: str = "r", court: str | None = None,
            store: Store | None = None, limiter: Limiter | None = None,
            use_cache: bool = True, cursor: str | None = None,
-           *, exact: bool = False):
+           *, exact: bool = False, limit: int | None = None, offset: int = 0):
     """Search. kind: r=RECAP dockets, rd=documents, o=opinions, p=people."""
     with open_store(store) as store:
         eff_query = ensure_exact_phrase(query, exact)
         is_exact = is_single_quoted_phrase(eff_query)
+        eff_cursor = cursor or None
         url = f"{API}/search/?q={quote(eff_query)}&type={kind}"
         if court:
             url += f"&court={court}"
-        if cursor:
-            url += f"&cursor={quote(cursor)}"
-        return run_source(
+        if eff_cursor:
+            url += f"&cursor={quote(eff_cursor)}"
+
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return AccessBlocker(
+                query=eff_query,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "bad-offset"}),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url=url,
+                detail=(f"offset must be a non-negative integer, got {offset!r}. "
+                        "THIS IS NOT AN ABSENCE."),
+            )
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            return AccessBlocker(
+                query=eff_query,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "bad-limit"}),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url=url,
+                detail=(f"limit must be a positive integer (or None), got {limit!r}. "
+                        "THIS IS NOT AN ABSENCE."),
+            )
+
+        # Cache the full upstream page keyed by (kind, court, cursor) and slice
+        # afterwards so slices never poison the page cache and walking a page
+        # with --limit < page size reuses the cached page instead of burning
+        # CourtListener's 5/min API quota.
+        outcome = run_source(
             eff_query, source=SOURCE, url=url,
             searched=f"courtlistener search (type={kind})",
             parse=lambda b: _parse(b, eff_query, store), store=store, limiter=limiter, use_cache=use_cache,
@@ -224,8 +267,108 @@ def search(query: str, kind: str = "r", court: str | None = None,
             caveats=([] if is_exact else
                      ["UNQUOTED query: CourtListener tokenises, so this searched for the WORDS, "
                       "not the phrase. Re-run with `--exact` (or quoted) before relying on this negative."]),
-            cache_params={"kind": kind, "court": court, "cursor": cursor}, headers=_headers(),
+            cache_params={"kind": kind, "court": court, "cursor": eff_cursor}, headers=_headers(),
         )
+        if not isinstance(outcome, Hit):
+            if isinstance(outcome, VerifiedAbsence) and offset > 0:
+                return AccessBlocker(
+                    query=eff_query,
+                    coverage=Coverage(
+                        queried=[SOURCE],
+                        errored={SOURCE: "offset-out-of-range"},
+                        elapsed_ms=outcome.coverage.elapsed_ms,
+                    ),
+                    mechanism=Blocker.WRONG_ID_TYPE,
+                    url=url,
+                    detail=(
+                        f"offset {offset} exceeds the 0-row page. "
+                        "Re-run with offset=0 to inspect this page. THIS IS NOT AN ABSENCE."
+                    ),
+                )
+            return outcome
+
+        all_rows = outcome.results
+        returned_this_page = len(all_rows)
+        if offset >= returned_this_page:
+            valid_desc = (
+                f"valid offsets for this page: 0..{returned_this_page - 1}"
+                if returned_this_page > 0
+                else "this page has 0 rows"
+            )
+            return AccessBlocker(
+                query=eff_query,
+                coverage=Coverage(
+                    queried=[SOURCE],
+                    errored={SOURCE: "offset-out-of-range"},
+                    elapsed_ms=outcome.coverage.elapsed_ms,
+                ),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url=url,
+                detail=(
+                    f"offset {offset} exceeds the {returned_this_page}-row page "
+                    f"({valid_desc}). "
+                    "Pass offset=0 with the next page's cursor, or start from offset 0. "
+                    "THIS IS NOT AN ABSENCE."
+                ),
+            )
+
+        sliced = all_rows[offset:] if limit is None else all_rows[offset : offset + limit]
+        shown = len(sliced)
+        first_meta = (all_rows[0].meta or {}) if all_rows else {}
+        upstream_next_cursor = str(first_meta.get("next_cursor") or "")
+        upstream_has_next = bool(first_meta.get("more_available"))
+
+        has_more_on_page = limit is not None and (offset + limit) < returned_this_page
+        if has_more_on_page:
+            next_cursor = eff_cursor or ""
+            next_offset: int | None = offset + limit
+            more_available = True
+            if next_cursor:
+                paging_note = (
+                    f"Showing {shown} of {returned_this_page} rows on this page "
+                    f"(offset {offset}). Pass --cursor {next_cursor!r} --offset {next_offset} "
+                    "for the remaining rows on this page."
+                )
+            else:
+                paging_note = (
+                    f"Showing {shown} of {returned_this_page} rows on this page "
+                    f"(offset {offset}). Pass --offset {next_offset} "
+                    "for the remaining rows on this page."
+                )
+        elif upstream_next_cursor:
+            next_cursor = upstream_next_cursor
+            next_offset = 0
+            more_available = True
+            paging_note = (
+                "v4 pages by CURSOR, not page number. Pass "
+                f"--cursor {next_cursor!r} --offset 0 (or top-level next) for the next page."
+            )
+        else:
+            next_cursor = ""
+            next_offset = None
+            more_available = upstream_has_next
+            paging_note = (
+                "v4 pages by CURSOR, not page number. End of results."
+                if not more_available
+                else "v4 pages by CURSOR, not page number. Upstream reported next without a cursor token."
+            )
+
+        updated_results = [
+            replace(
+                r,
+                meta={
+                    **(r.meta or {}),
+                    "returned_this_page": returned_this_page,
+                    "shown": shown,
+                    "more_available": more_available,
+                    "next_cursor": next_cursor,
+                    "next_offset": next_offset,
+                    "paging_note": paging_note,
+                },
+            )
+            for r in sliced
+        ]
+        return replace(outcome, results=updated_results)
 
 
 # --- Issue #18: Docket-watch mode (`courtlistener --docket <court>:<number>`) ---

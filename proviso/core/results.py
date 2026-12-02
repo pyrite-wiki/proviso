@@ -140,12 +140,31 @@ class Hit(Outcome):
     def __len__(self) -> int:
         return len(self.results)
 
+    def next_page(self) -> dict[str, Any] | None:
+        """Lift pagination pointer from result metadata, or None when no next page exists."""
+        for r in self.results:
+            meta = r.meta or {}
+            raw_cursor = meta.get("next_cursor")
+            raw_offset = meta.get("next_offset")
+            cursor = raw_cursor if isinstance(raw_cursor, str) else ""
+            offset: int | None = (
+                raw_offset
+                if isinstance(raw_offset, int) and not isinstance(raw_offset, bool)
+                else None
+            )
+            if cursor or (offset is not None and offset > 0):
+                return {"cursor": cursor, "offset": offset if offset is not None else 0}
+        return None
+
     def to_dict(self) -> dict:
         d = super().to_dict()
         total = next((r.meta.get("total_matches") for r in self.results
                       if r.meta.get("total_matches") is not None), None)
         if total is not None:
             d["total_matches"] = total
+        nxt = self.next_page()
+        if nxt is not None:
+            d["next"] = nxt
         seen: list[dict] = []
         for pr in self.probes:
             q = (pr.query or "").strip()

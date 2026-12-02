@@ -71,14 +71,23 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
         if isinstance(outcome, Hit):
             total = next((r.meta.get("total_matches") for r in outcome.results
                           if r.meta.get("total_matches") is not None), None)
+            nxt = outcome.next_page()
+            end_hdr = "" if nxt is not None else "\n"
             if total is not None and total > len(outcome.results):
                 print(f"results:  {len(outcome.results)} of {total} total_matches"
-                      f"  (this page only -- cite {total}, not {len(outcome.results)})\n")
+                      f"  (this page only -- cite {total}, not {len(outcome.results)}){end_hdr}")
             elif trimmed_from is not None:
                 print(f"results:  {len(outcome.results)} of {trimmed_from} fetched"
-                      "  (trimmed by --limit; corpus total not reported)\n")
+                      f"  (trimmed by --limit; corpus total not reported){end_hdr}")
             else:
-                print(f"results:  {len(outcome.results)}\n")
+                print(f"results:  {len(outcome.results)}{end_hdr}")
+            if nxt is not None:
+                parts: list[str] = []
+                if nxt["cursor"]:
+                    parts.append(f"--cursor {nxt['cursor']!r}")
+                parts.append(f"--offset {nxt['offset']}")
+                hint = "more results on this page" if nxt["offset"] > 0 else "next page"
+                print(f"next:     {' '.join(parts)}   ({hint})\n")
             for i, r in enumerate(outcome.results, 1):
                 mark = " *UNIQUE*" if r.unique_to_engine and len(r.engines) else ""
                 print(f"{i:3}. {r.title[:100]}{mark}")
