@@ -40,6 +40,9 @@ SOURCE = "sec"
 EFTS_API = "https://efts.sec.gov/LATEST/search-index"
 SUBMISSIONS_API = "https://data.sec.gov/submissions"
 TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+# Real company_tickers.json carries ~10k active SEC issuers; anything smaller
+# signals truncation or schema drift rather than an empty market.
+MIN_ROSTER_ROWS = 1000
 
 
 def _headers() -> dict[str, str]:
@@ -227,7 +230,7 @@ def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
 
     key = cache_key(f"{SOURCE}:tickers:v1", "all")
     roster = store.get(key)
-    if not isinstance(roster, list):
+    if not isinstance(roster, list) or not roster or len(roster) < MIN_ROSTER_ROWS:
         ok, retry, why = limiter.reserve(SOURCE)
         if not ok:
             from ..core.results import RateLimited
@@ -240,18 +243,44 @@ def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
             return None, blocked
         try:
             raw = json.loads(body)
-            vals = raw.values() if isinstance(raw, dict) else raw
+            if not isinstance(raw, (dict, list)):
+                raise ValueError(f"expected JSON object or list, got {type(raw).__name__}")
+            vals = list(raw.values()) if isinstance(raw, dict) else raw
+            dict_entries = [r for r in vals if isinstance(r, dict)]
             roster = [
                 {"cik": f"{int(r['cik_str']):010d}",
                  "ticker": str(r.get("ticker") or "").upper(),
                  "title": str(r.get("title") or "")}
-                for r in vals if isinstance(r, dict) and str(r.get("cik_str", "")).isdigit()
+                for r in dict_entries if str(r.get("cik_str", "")).isdigit()
             ]
         except Exception as e:
             return None, AccessBlocker(
                 query=company, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=TICKERS_URL,
                 detail=f"payload shape changed on company_tickers.json ({e}) -- NOT an absence.")
+
+        reason: str | None = None
+        if not roster:
+            reason = f"0 valid rows out of {len(dict_entries)} dict entries"
+        elif len(dict_entries) > 0 and len(roster) * 10 < len(dict_entries) * 9:
+            pct = (len(roster) * 100) / len(dict_entries)
+            reason = (
+                f"only {len(roster)}/{len(dict_entries)} ({pct:.1f}%) dict entries "
+                "produced valid rows (expected >=90%)"
+            )
+        elif len(roster) < MIN_ROSTER_ROWS:
+            reason = (
+                f"only {len(roster)} valid rows, below MIN_ROSTER_ROWS={MIN_ROSTER_ROWS}"
+            )
+        if reason is not None:
+            return None, AccessBlocker(
+                query=company,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
+                mechanism=Blocker.SERVER_ERROR,
+                url=TICKERS_URL,
+                detail=f"payload shape changed on company_tickers.json ({reason}) -- NOT an absence.",
+            )
+
         store.put(key, SOURCE, roster, ttl_s=86400, is_metadata=True)
 
     q = company.strip().upper()
