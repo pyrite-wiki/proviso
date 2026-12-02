@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import inspect
 import re
+from typing import Any
 import warnings
 
 from bs4 import BeautifulSoup, Comment
