@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
+import difflib
 import inspect
 import re
 from typing import Any, Callable, Sequence
@@ -20,7 +21,7 @@ from urllib.parse import urlsplit
 from . import extract as _extract
 from .env import RequestCancelled, as_bool as _as_bool, check_cancelled, env_get
 from .limits import Limiter
-from .registry import disabled_optional_plugin, get_spec
+from .registry import all_specs, disabled_optional_plugin, get_spec
 from .results import (
     AccessBlocker,
     AwaitingHuman,
@@ -138,6 +139,28 @@ def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -
     return default
 
 
+def _close_matches(
+    word: str,
+    candidates: Sequence[str],
+    *,
+    n: int = 3,
+    cutoff: float = 0.6,
+) -> list[str]:
+    """Return closest canonical candidate spellings for a mistyped name or value."""
+    target = (word or "").strip().lower()
+    if not target:
+        return []
+    lower_to_canon: dict[str, str] = {}
+    for cand in candidates:
+        lower_to_canon.setdefault(str(cand).lower(), str(cand))
+    hits = difflib.get_close_matches(target, list(lower_to_canon), n=n, cutoff=cutoff)
+    if not hits and "-" in target:
+        hits = difflib.get_close_matches(
+            target.replace("-", "_"), list(lower_to_canon), n=n, cutoff=cutoff
+        )
+    return [lower_to_canon[h] for h in hits]
+
+
 def _unknown_opts_error(
     source_name: str,
     query: str,
@@ -147,16 +170,25 @@ def _unknown_opts_error(
     unknown_opts = sorted(k for k in ex if k not in allowed_opts)
     if not unknown_opts:
         return None
-    opts_desc = ", ".join(sorted(allowed_opts)) if allowed_opts else "(none)"
+    sorted_allowed = sorted(allowed_opts)
+    opts_desc = ", ".join(sorted_allowed) if sorted_allowed else "(none)"
+    suggestions: list[str] = []
+    for opt in unknown_opts:
+        for match in _close_matches(opt, sorted_allowed):
+            if match not in suggestions:
+                suggestions.append(match)
+    detail = (
+        f"Unknown option(s) {', '.join(unknown_opts)} for {source_name!r}; "
+        f"valid options: {opts_desc}"
+    )
+    if suggestions:
+        detail += f". Did you mean: {', '.join(suggestions)}?"
     return AccessBlocker(
         query=query,
         coverage=Coverage(queried=[source_name], errored={source_name: "unknown-options"}),
-        mechanism=Blocker.WRONG_ID_TYPE,
+        mechanism=Blocker.USAGE_ERROR,
         url="",
-        detail=(
-            f"Unknown option(s) {', '.join(unknown_opts)} for {source_name!r}; "
-            f"valid options: {opts_desc}"
-        ),
+        detail=detail,
     )
 
 
@@ -205,7 +237,7 @@ def _coerce_spec_options(
                     return {}, AccessBlocker(
                         query=query,
                         coverage=Coverage(queried=[label], errored={label: "bad-option"}),
-                        mechanism=Blocker.WRONG_ID_TYPE,
+                        mechanism=Blocker.USAGE_ERROR,
                         url="",
                         detail=f"Invalid option value for {key!r} on {label!r}: {exc}",
                     )
@@ -216,7 +248,7 @@ def _coerce_spec_options(
                     return {}, AccessBlocker(
                         query=query,
                         coverage=Coverage(queried=[label], errored={label: "bad-option"}),
-                        mechanism=Blocker.WRONG_ID_TYPE,
+                        mechanism=Blocker.USAGE_ERROR,
                         url="",
                         detail=f"Invalid option value for {key!r} on {label!r}: {exc}",
                     )
@@ -224,12 +256,16 @@ def _coerce_spec_options(
         if choices:
             sval = str(canonical[key])
             if sval not in choices and sval.lower() not in choices:
+                suggestions = _close_matches(sval, list(choices))
+                detail = f"Unknown {label} {key} {canonical[key]!r}; valid: {', '.join(choices)}"
+                if suggestions:
+                    detail += f". Did you mean: {', '.join(suggestions)}?"
                 return {}, AccessBlocker(
                     query=query,
                     coverage=Coverage(queried=[label], errored={label: "bad-option"}),
-                    mechanism=Blocker.WRONG_ID_TYPE,
+                    mechanism=Blocker.USAGE_ERROR,
                     url="",
-                    detail=f"Unknown {label} {key} {canonical[key]!r}; valid: {', '.join(choices)}",
+                    detail=detail,
                 )
     return canonical, None
 
@@ -314,7 +350,7 @@ def _run_single_source_with_store(
         return AccessBlocker(
             query=query,
             coverage=Coverage(queried=[source_name], errored={source_name: "pack-disabled"}),
-            mechanism=Blocker.WRONG_ID_TYPE,
+            mechanism=Blocker.USAGE_ERROR,
             url="",
             detail=(
                 f"Source {source_name!r} belongs to the optional {pack!r} pack, which is currently disabled. "
@@ -323,12 +359,30 @@ def _run_single_source_with_store(
                 f"PROVISO_ENABLED_PACKS={pack}."
             ),
         )
+    all_source_names = [sp.name for sp in all_specs(include_optional=True)]
+    suggestions = _close_matches(source_name, all_source_names)
+    detail = f"Source {source_name!r} is not registered or requires explicit target flags."
+    if suggestions:
+        detail += f" Did you mean: {', '.join(suggestions)}?"
+        disabled_notes: list[str] = []
+        for s_name in suggestions:
+            d_info = disabled_optional_plugin(s_name)
+            if d_info is not None:
+                d_pack = d_info["pack"]
+                disabled_notes.append(
+                    f"{s_name!r} belongs to the disabled optional {d_pack!r} pack "
+                    f"(enable via `proviso plugin enable {d_pack}`, MCP "
+                    f"`proviso_pack_manage(pack={d_pack!r}, enable=True)`, or "
+                    f"PROVISO_ENABLED_PACKS={d_pack})"
+                )
+        if disabled_notes:
+            detail += " Note: " + "; ".join(disabled_notes) + "."
     return AccessBlocker(
         query=query,
         coverage=Coverage(queried=[source_name], errored={source_name: "unknown-source"}),
-        mechanism=Blocker.WRONG_ID_TYPE,
+        mechanism=Blocker.USAGE_ERROR,
         url="",
-        detail=f"Source {source_name!r} is not registered or requires explicit target flags.",
+        detail=detail,
     )
 
 

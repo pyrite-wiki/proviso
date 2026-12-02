@@ -20,6 +20,7 @@ An empty JSON array `[]` cannot distinguish "nothing exists" from "blocked, rate
 | `Hit` | `10` | Matching records found; check `total_matches` vs `--limit`, `meta.entity_caveat`, and `asked`. |
 | `VerifiedAbsence` | `11` | **Defensible negative (as scoped):** every required upstream engine answered cleanly with 0 matches. Cite `asked`, `not_searched`, and `caveats`. |
 | `AccessBlocker` | `12` | **Blocked, not absent:** HTTP 403/404, Cloudflare, Turnstile, JS-only SPA, or wrong identifier format. Record the `mechanism` and claim nothing about existence. |
+| `AccessBlocker` (`usage-error`) | `2` | **Caller mistake, nothing searched:** unknown source, option, or invalid choice (`mechanism: usage-error`). Never an absence or a block. |
 | `RateLimited` | `13` | **Tooling-limited, not content-exhausted:** budget exhausted, shared HTTP 429 block, or incomplete coverage. Retry later; never report as absence. |
 | `AwaitingHuman` | `14` | Human challenge queued (`$CS gate ui`) with a `resume_token`. |
 | `Held` | `15` | **Safety quarantine:** hidden-text / adversarial capture held behind `SAFETY_REVIEW`; raw payload redacted. Human approves/rejects in `$CS gate ui` or `$CS gate review <token>` before releasing stripped text (`$CS extract <target> --resume-token <token>`). |
@@ -98,7 +99,7 @@ See [references/sources.md](references/sources.md) for per-source syntax, traps,
 
 When connected via `proviso mcp` / `proviso-mcp`:
 - `proviso_sources`: Defaults to `brief=True` when listing all sources (includes `bulk_ready` on `driver == "bulk"`); pass `source="<name>"` for full `options` schema and `not_searched` scope.
-- `proviso_search`: Pass `source`, `query` (or `options={...}` for filter-only queries like `sec --cik` or `usaspending --idv`; `options={"exact": true}` on `sec`/`courtlistener`). Unknown `options` fail closed as `AccessBlocker(wrong-identifier-type)`.
+- `proviso_search`: Pass `source`, `query` (or `options={...}` for filter-only queries like `sec --cik` or `usaspending --idv`; `options={"exact": true}` on `sec`/`courtlistener`). Unknown `options` fail closed as `AccessBlocker(usage-error)`.
 - `proviso_investigate`: Defaults to `compact=True` (pivots + top 3 hits per source; skips cold bulk sources unless `include_cold_bulk=True` or warmed via `proviso bulk warm`; pass `compact=False` for full objects).
 - `proviso_extract`: Strips chrome and iXBRL hidden metadata, extracts tables cleanly, reads PDFs verbatim, and reports `truncated` / `total_chars` / `returned_chars` (`max_chars=12000` default; `0` for unlimited). Every Outcome returns with `isError=false`.
 - `proviso_gate_list` / `proviso_gate_get`: Inspect pending, completed (`state="done"` with cached `Outcome`), or cancelled gates by `resume_token`.
