@@ -483,6 +483,91 @@ def _norm_date(s: str) -> str:
     return s
 
 
+_FEDERAL_DOCKET_RE = re.compile(
+    r"^(?:(?P<office>\d+):)?(?P<year>\d{2,4})-(?P<kind>[a-z]+)-(?P<seq>\d+)(?:-[a-z]+)*$"
+)
+_SHORT_DOCKET_RE = re.compile(
+    r"^(?:(?P<office>\d+):)?(?P<year>\d{2,4})-(?P<seq>\d+)(?:-[a-z]+)*$"
+)
+
+
+def _normalize_docket_number(s: str) -> str:
+    """Normalize a court docket number for exact-docket matching (#46).
+
+    Rules:
+      1. Strip surrounding whitespace and case-fold.
+      2. Strip trailing alphabetic judge-initials suffixes (one or more
+         ``-<letters>`` groups, e.g. ``-ABC`` or ``-JRG-RSP``).
+      3. Strip leading zeros from the sequence number (and from the office
+         prefix when present, preserving ``0``) so ``1:20-cv-00123`` and
+         ``1:20-cv-123`` normalize identically.
+      4. Preserve the ``<office>:`` prefix when present so two different
+         offices (``1:20-cv-123`` vs ``2:20-cv-123``) stay distinct; use
+         :func:`_docket_numbers_match` to compare a number lacking an office
+         prefix against one that carries one (matching on year + type +
+         sequence when either side omits the office prefix).
+
+    Examples:
+        ``_normalize_docket_number("1:20-cv-00123-ABC")`` -> ``"1:20-cv-123"``
+        ``_normalize_docket_number("1:20-cv-123")``       -> ``"1:20-cv-123"``
+        ``_normalize_docket_number(" 20-CV-00123-XYZ ")`` -> ``"20-cv-123"``
+        ``_normalize_docket_number("0:26-cr-00042")``     -> ``"0:26-cr-42"``
+        ``_normalize_docket_number("1:20-cv-1")``         -> ``"1:20-cv-1"``
+    """
+    cleaned = (s or "").strip().casefold()
+    if not cleaned:
+        return ""
+    m = _FEDERAL_DOCKET_RE.match(cleaned)
+    if m:
+        office = m.group("office")
+        year = m.group("year")
+        kind = m.group("kind")
+        seq = m.group("seq").lstrip("0") or "0"
+        if office is not None:
+            office_norm = office.lstrip("0") or "0"
+            return f"{office_norm}:{year}-{kind}-{seq}"
+        return f"{year}-{kind}-{seq}"
+    m2 = _SHORT_DOCKET_RE.match(cleaned)
+    if m2:
+        office = m2.group("office")
+        year = m2.group("year")
+        seq = m2.group("seq").lstrip("0") or "0"
+        if office is not None:
+            office_norm = office.lstrip("0") or "0"
+            return f"{office_norm}:{year}-{seq}"
+        return f"{year}-{seq}"
+    return cleaned
+
+
+def _docket_numbers_match(query_num: str, candidate_num: str) -> bool:
+    """Return True if two docket numbers match after normalization.
+
+    Requires normalized equality when both sides carry (or both omit) an
+    ``<office>:`` prefix. When only one side has an office prefix (e.g.
+    ``20-cv-123`` vs ``1:20-cv-123``), compares year + type + sequence and
+    treats the missing office prefix as matching.
+    """
+    na = _normalize_docket_number(query_num)
+    nb = _normalize_docket_number(candidate_num)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ma = _FEDERAL_DOCKET_RE.match(na)
+    mb = _FEDERAL_DOCKET_RE.match(nb)
+    if ma and mb and ((ma.group("office") is None) != (mb.group("office") is None)):
+        return (
+            ma.group("year") == mb.group("year")
+            and ma.group("kind") == mb.group("kind")
+            and ma.group("seq") == mb.group("seq")
+        )
+    sa = _SHORT_DOCKET_RE.match(na)
+    sb = _SHORT_DOCKET_RE.match(nb)
+    if sa and sb and ((sa.group("office") is None) != (sb.group("office") is None)):
+        return sa.group("year") == sb.group("year") and sa.group("seq") == sb.group("seq")
+    return False
+
+
 def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = None,
            store: Store | None = None, limiter: Limiter | None = None,
            use_cache: bool = True):
@@ -583,19 +668,65 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
 
         # Separate the primary docket from any related cases that matched the quoted
         # docket number (e.g. a second case whose "Notice of Related Case" cites it).
-        primary = None
+        # Match strictly by normalized equality (#46): never fall back to rows[0]
+        # and never accept substring matches like `1:20-cv-1` in `1:20-cv-123`.
+        def _fmt_candidate(r: dict) -> str:
+            cn = r.get("caseName") or r.get("case_name") or "?"
+            dn_val = (r.get("docketNumber") or r.get("docket_number") or "?").strip() or "?"
+            return f"{cn} ({dn_val})"
+
+        matches: list[dict] = []
         related_dockets: list[dict] = []
         for r in rows:
             if not isinstance(r, dict):
                 continue
             dn = (r.get("docketNumber") or r.get("docket_number") or "").strip()
-            if primary is None and (dn.lower() == docket_num.lower() or docket_num.lower() in dn.lower()):
-                primary = r
+            if _docket_numbers_match(docket_num, dn):
+                matches.append(r)
             else:
                 related_dockets.append(r)
-        if primary is None:
-            primary = rows[0]
-            related_dockets = rows[1:]
+
+        if not matches:
+            candidates = [_fmt_candidate(r) for r in related_dockets[:5]]
+            cand_str = "; ".join(candidates) if candidates else "none"
+            return AccessBlocker(
+                query=query,
+                coverage=Coverage(
+                    queried=[SOURCE],
+                    errored={SOURCE: "no-exact-docket-match"},
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                ),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url=search_url,
+                detail=(
+                    f"No exact docket match for {court_id}:{docket_num} among "
+                    f"{len(related_dockets)} candidate row(s): {cand_str}. "
+                    "Pass the exact `<court>:<office>:<yy>-<type>-<seq>` docket number. "
+                    "THIS IS NOT AN ABSENCE."
+                ),
+            )
+
+        if len(matches) > 1:
+            candidates = [_fmt_candidate(r) for r in matches[:5]]
+            cand_str = "; ".join(candidates)
+            return AccessBlocker(
+                query=query,
+                coverage=Coverage(
+                    queried=[SOURCE],
+                    errored={SOURCE: "ambiguous-docket-match"},
+                    elapsed_ms=int((time.time() - t0) * 1000),
+                ),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url=search_url,
+                detail=(
+                    f"Multiple dockets ({len(matches)}) matched {court_id}:{docket_num} "
+                    f"after normalization: {cand_str}. "
+                    "Pass the full `<court>:<office>:<yy>-<type>-<seq>` form to disambiguate. "
+                    "THIS IS NOT AN ABSENCE."
+                ),
+            )
+
+        primary = matches[0]
 
         docket_id = primary.get("docket_id") or primary.get("id")
         docket_path = primary.get("docket_absolute_url") or primary.get("absolute_url") or (
@@ -625,9 +756,15 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 "is_text_only": ("text-only" in desc.lower() or "minute order" in desc.lower()) and not pdf_url,
             })
 
+        full_entries = False
+        page_allowed = True
+        page_retry: float | None = None
+        page_why = ""
+        page_blocked = None
+        page_url = ""
         if docket_url:
             page_url = docket_url + ("&" if "?" in docket_url else "?") + "order_by=desc"
-            page_allowed, _, _ = limiter.reserve("host:courtlistener.com")
+            page_allowed, page_retry, page_why = limiter.reserve("host:courtlistener.com")
             if page_allowed:
                 page_html, page_blocked = fetch(page_url, source="host:courtlistener.com", query=query)
                 limiter.note_outcome("host:courtlistener.com", page_blocked, count_failure=False)
@@ -638,6 +775,7 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 last_updated = parsed_html["last_updated"] or last_updated
                 date_last_filing = parsed_html["date_last_filing"] or date_last_filing
                 if parsed_html["entries"]:
+                    full_entries = True
                     # Merge HTML entries with API recap_documents by entry_number
                     by_num = {e["entry_number"]: e for e in entries if e["entry_number"]}
                     merged_entries = []
@@ -678,16 +816,96 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 rx = re.compile(re.escape(grep_pattern), re.I)
             filtered = [e for e in filtered if rx.search(e["description"])]
 
+        entries_source = "docket-page" if full_entries else "recap_documents (partial)"
         probes = [Probe(
             source=SOURCE, endpoint=docket_url or search_url, query=query,
             params={"court": court_id, "docket": docket_num,
                     "since": since or "", "grep": grep_pattern or "",
-                    "last_updated": last_updated or "unknown"},
+                    "last_updated": last_updated or "unknown",
+                    "entries_source": entries_source},
             corpus=f"CourtListener RECAP docket {court_id}:{docket_num} (Last Updated: {last_updated or 'unknown'})",
             result_count=len(filtered), exact_match_supported=True, at=time.time(),
         )]
 
         if (since or grep_pattern) and not filtered:
+            # Never certify an absence over the search API's partial
+            # `recap_documents` preview (#46): require the full docket HTML
+            # page to have been read with parsed entries.
+            if not full_entries:
+                if not page_allowed:
+                    return RateLimited(
+                        query=query,
+                        coverage=Coverage(
+                            queried=[SOURCE, "host:courtlistener.com"],
+                            responsive=[SOURCE],
+                            rate_limited=["host:courtlistener.com"],
+                            elapsed_ms=int((time.time() - t0) * 1000),
+                        ),
+                        source="host:courtlistener.com",
+                        retry_after_s=math.ceil(page_retry) if page_retry else None,
+                        detail=(
+                            f"Docket page reservation refused ({page_why or 'rate-limited'}); "
+                            "only the partial `recap_documents` list was searched. "
+                            "THIS IS NOT AN ABSENCE."
+                        ),
+                    )
+                if isinstance(page_blocked, RateLimited):
+                    return RateLimited(
+                        query=query,
+                        coverage=Coverage(
+                            queried=[SOURCE, "host:courtlistener.com"],
+                            responsive=[SOURCE],
+                            rate_limited=["host:courtlistener.com"],
+                            elapsed_ms=int((time.time() - t0) * 1000),
+                        ),
+                        source="host:courtlistener.com",
+                        retry_after_s=page_blocked.retry_after_s,
+                        detail=(
+                            f"Docket page fetch rate-limited ({page_blocked.detail or 'HTTP 429'}); "
+                            "only the partial `recap_documents` list was searched. "
+                            "THIS IS NOT AN ABSENCE."
+                        ),
+                    )
+                if isinstance(page_blocked, AccessBlocker):
+                    mech = page_blocked.mechanism
+                    why_blk = f" ({page_blocked.detail})" if page_blocked.detail else ""
+                    return AccessBlocker(
+                        query=query,
+                        coverage=Coverage(
+                            queried=[SOURCE, "host:courtlistener.com"],
+                            responsive=[SOURCE],
+                            errored={"host:courtlistener.com": mech.value},
+                            elapsed_ms=int((time.time() - t0) * 1000),
+                        ),
+                        mechanism=mech,
+                        url=page_blocked.url or page_url or docket_url or search_url,
+                        detail=(
+                            f"Docket page fetch blocked{why_blk}; "
+                            "only the partial `recap_documents` list was searched. "
+                            "THIS IS NOT AN ABSENCE."
+                        ),
+                    )
+                reason = (
+                    "docket HTML page yielded 0 parsed entries"
+                    if docket_url
+                    else "no docket page URL in search response"
+                )
+                return AccessBlocker(
+                    query=query,
+                    coverage=Coverage(
+                        queried=[SOURCE, "host:courtlistener.com"] if docket_url else [SOURCE],
+                        responsive=[SOURCE],
+                        errored={"host:courtlistener.com" if docket_url else SOURCE: "partial-entries-only"},
+                        elapsed_ms=int((time.time() - t0) * 1000),
+                    ),
+                    mechanism=Blocker.SERVER_ERROR,
+                    url=page_url or docket_url or search_url,
+                    detail=(
+                        f"Full docket entry list unavailable ({reason}); "
+                        "only the partial `recap_documents` list was searched. "
+                        "THIS IS NOT AN ABSENCE."
+                    ),
+                )
             # An absence on a docket watch is ONLY valid with the Last Updated
             # timestamp, because RECAP is a mirror (#18).
             if not last_updated:
@@ -717,6 +935,12 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 probes=probes, not_searched=not_searched, caveats=caveats)
 
         results: list[Result] = []
+        partial_caveat = (
+            "Partial entry list: the full docket page was not read; entries come only from "
+            "the CourtListener search API `recap_documents` preview and may be incomplete."
+            if not full_entries
+            else None
+        )
         common_meta = {
             "docket_id": docket_id,
             "court": court_id,
@@ -728,6 +952,8 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
             "related_cases": all_related,
             "total_entries_on_page": len(entries),
         }
+        if partial_caveat:
+            common_meta["entity_caveat"] = partial_caveat
 
         if filtered:
             for e in filtered:
