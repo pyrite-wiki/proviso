@@ -307,5 +307,15 @@ def test_mcp_call_tool_contains_unexpected_exceptions(tmp_path, monkeypatch):
         assert res["isError"] is True
         body = json.loads(res["content"][0]["text"])
         assert "RuntimeError: boom" in body["error"]
+
+        for bad_mc in (-1, -50, True, "abc"):
+            bad_res = mcp_server.call_mcp_tool(
+                "proviso_extract",
+                {"target": "https://example.gov/doc.html", "max_chars": bad_mc},
+                store=s,
+                limiter=Limiter(s),
+            )
+            assert bad_res["isError"] is True
+            assert "max_chars" in json.loads(bad_res["content"][0]["text"])["error"]
     finally:
         s.close()

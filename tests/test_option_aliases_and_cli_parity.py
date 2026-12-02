@@ -186,9 +186,10 @@ def test_mcp_cli_option_aliases_end_to_end(tmp_path, monkeypatch, capsys):
                 "INSERT INTO icij_nodes VALUES ('1', 'entity', 'Holdings Ltd', 'holdings ltd', 'BVI', 'VG', 'Panama Papers', '', '')"
             )
             mark_bulk_indexed(conn, "icij", 1)
+        monkeypatch.setenv("PROVISO_ICIJ_DIR", str(bulk_icij))
         r_icij = mcp_server.call_mcp_tool(
             "proviso_search",
-            {"source": "icij", "query": "Holdings", "use_cache": False, "options": {"type": "entity", "cache_dir": str(bulk_icij)}},
+            {"source": "icij", "query": "Holdings", "use_cache": False, "options": {"type": "entity"}},
             store=s, limiter=lim,
         )
         assert r_icij["isError"] is False
@@ -207,13 +208,25 @@ def test_mcp_cli_option_aliases_end_to_end(tmp_path, monkeypatch, capsys):
             conn.execute("INSERT INTO sanctions_indexed_files VALUES ('ofac', 1700000000.0, 1, 1)")
             conn.execute("INSERT INTO sanctions_indexed_files VALUES ('eu', 1700000000.0, 1, 0)")
             conn.commit()
+        monkeypatch.setenv("PROVISO_SANCTIONS_DIR", str(bulk_sanc))
         r_sanc = mcp_server.call_mcp_tool(
             "proviso_search",
-            {"source": "sanctions", "query": "Intellexa", "use_cache": False, "options": {"list": "ofac", "cache_dir": str(bulk_sanc)}},
+            {"source": "sanctions", "query": "Intellexa", "use_cache": False, "options": {"list": "ofac"}},
             store=s, limiter=lim,
         )
         assert r_sanc["isError"] is False
         assert json.loads(r_sanc["content"][0]["text"])["outcome"] == "Hit"
+
+        # MCP must refuse arbitrary cache_dir in proviso_search options
+        blocked_cache_dir = tmp_path / "forbidden_bulk_dir"
+        r_bad_cd = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {"source": "fara", "query": "x", "options": {"cache_dir": str(blocked_cache_dir)}},
+            store=s, limiter=lim,
+        )
+        assert r_bad_cd["isError"] is True
+        assert "cache_dir" in json.loads(r_bad_cd["content"][0]["text"])["error"]
+        assert not blocked_cache_dir.exists()
 
         # Permanent bidirectional aliases must NEVER emit stderr deprecation warnings
         assert capsys.readouterr().err == ""

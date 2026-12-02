@@ -126,6 +126,20 @@ def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -
     return default
 
 
+def _as_bool(v: Any, default: bool = False) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("false", "0", "no", "off", ""):
+            return False
+        if s in ("true", "1", "yes", "on"):
+            return True
+    return bool(v)
+
+
 def _run_single_source_with_store(
     source_name: str,
     query: str,
@@ -232,7 +246,7 @@ def _run_single_source_with_store(
         cl_kind = str(_opt(ex, "type", "kind", default="r"))
         return courtlistener.search(
             query, cl_kind, ex.get("court"), store, limiter, use_cache,
-            cursor=ex.get("cursor"), exact=bool(ex.get("exact", False)),
+            cursor=ex.get("cursor"), exact=_as_bool(ex.get("exact"), False),
         )
 
     def _usaspending() -> Outcome:
@@ -402,7 +416,7 @@ def _run_single_source_with_store(
         "web": lambda: web.search(
             query,
             ex.get("categories", "general"),
-            int(ex.get("page", 1)),
+            int(ex.get("page") or 1),
             ex.get("base"),
             store,
             limiter,
@@ -433,7 +447,7 @@ def _run_single_source_with_store(
             use_cache=use_cache,
         ),
         "docs": lambda: docs.search(
-            query, ex.get("site", "claude-code"), int(ex.get("fetch_top", 0)),
+            query, ex.get("site", "claude-code"), int(ex.get("fetch_top") or 0),
             store, limiter, use_cache,
         ),
         "lda": _lda,
@@ -465,7 +479,7 @@ def _run_single_source_with_store(
                 date_from=_opt(ex, "date_from", "from"),
                 date_to=_opt(ex, "date_to", "to"),
                 entity=ex.get("entity"),
-                exact=bool(ex.get("exact", False)),
+                exact=_as_bool(ex.get("exact"), False),
                 page=int(ex.get("page") or 1),
                 limit=cap,
                 store=store,

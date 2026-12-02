@@ -1301,6 +1301,23 @@ def main(argv=None) -> int:
             return 0
         return EXIT_USAGE
 
+    if a.cmd == "mcp":
+        # Before `Store()` below: `proviso mcp` uses lazy store creation like `proviso-mcp`.
+        from . import mcp_server
+        if a.list_tools:
+            print(json.dumps(mcp_server.list_mcp_tools(), indent=2))
+            return 0
+        if a.call:
+            try:
+                call_args = json.loads(a.args or "{}")
+            except json.JSONDecodeError as e:
+                print(f"mcp --args: invalid JSON: {e}", file=sys.stderr)
+                return EXIT_USAGE
+            res = mcp_server.call_mcp_tool(a.call, call_args)
+            print(json.dumps(res, indent=2, default=str))
+            return EXIT_USAGE if res.get("isError") else 0
+        return mcp_server.serve_stdio()
+
     store = Store()
     try:
         limiter = Limiter(store)
@@ -1338,22 +1355,6 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         if summ["verified_absence_sources"]:
             return EXIT_VERIFIED_ABSENCE
         return 0
-
-    if a.cmd == "mcp":
-        from . import mcp_server
-        if a.list_tools:
-            print(json.dumps(mcp_server.list_mcp_tools(), indent=2))
-            return 0
-        if a.call:
-            try:
-                call_args = json.loads(a.args or "{}")
-            except json.JSONDecodeError as e:
-                print(f"mcp --args: invalid JSON: {e}", file=sys.stderr)
-                return EXIT_USAGE
-            res = mcp_server.call_mcp_tool(a.call, call_args, store=store, limiter=limiter)
-            print(json.dumps(res, indent=2, default=str))
-            return EXIT_USAGE if res.get("isError") else 0
-        return mcp_server.serve_stdio(store=store, limiter=limiter)
 
     if a.cmd == "plugin":
         from pathlib import Path as _PlugPath

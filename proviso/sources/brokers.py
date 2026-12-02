@@ -223,6 +223,8 @@ def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path
             if rows:
                 index_brokers(conn, rows, state=st_code)
             else:
+                with conn:
+                    conn.execute("DELETE FROM data_brokers WHERE state = ?", (st_code,))
                 mark_bulk_indexed(conn, st_code, 0)
         except ValueError as e:
             return False, AccessBlocker(

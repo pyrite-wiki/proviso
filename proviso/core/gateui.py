@@ -223,6 +223,9 @@ def _handler(db_path=None):
             except json.JSONDecodeError:
                 return self._send(400, json.dumps({"ok": False, "message": "Unreadable request."}),
                                   "application/json")
+            if not isinstance(data, dict):
+                return self._send(400, json.dumps({"ok": False, "message": "Invalid JSON object."}),
+                                  "application/json")
 
             token = data.get("token", "")
             store = self.store

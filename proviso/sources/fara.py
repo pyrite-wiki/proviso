@@ -252,16 +252,21 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                    force_refresh: bool = False, query: str = "fara",
                    progress_cb=None):
     """Ensure local DOJ FARA bulk table is populated. Returns `(ok, err_outcome)`."""
-    count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
-    has_local = bool(count_row and count_row[0] > 0)
-    if has_local and not force_refresh:
+    def _has_local() -> bool:
+        count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
+        if count_row and count_row[0] > 0:
+            return True
+        meta_row = conn.execute(
+            "SELECT 1 FROM bulk_indexed_meta WHERE dataset_key = ?",
+            (SOURCE,),
+        ).fetchone()
+        return bool(meta_row)
+
+    if _has_local() and not force_refresh:
         return True, None
     with bulk_lock(cache_dir):
-        if not force_refresh:
-            count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
-            has_local = bool(count_row and count_row[0] > 0)
-            if has_local:
-                return True, None
+        if not force_refresh and _has_local():
+            return True, None
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
             return False, RateLimited(

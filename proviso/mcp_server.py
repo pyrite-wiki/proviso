@@ -496,6 +496,16 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
     query = str(args.get("query") or "")
     extra = dict(args["options"]) if isinstance(args.get("options"), dict) else None
     if extra is not None:
+        if extra.get("cache_dir") not in (None, ""):
+            return _text_result(
+                {
+                    "error": (
+                        "Refused: 'cache_dir' cannot be set via MCP proviso_search options "
+                        "(use PROVISO_BULK_DIR or source-specific env vars)."
+                    )
+                },
+                is_error=True,
+            )
         if isinstance(extra.get("goggles"), str):
             extra["goggles"] = [extra["goggles"]]
         if isinstance(extra.get("goggle"), str):
@@ -549,7 +559,30 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
             return _text_result({"error": path_err}, is_error=True)
 
     raw_max_chars = args.get("max_chars")
-    max_chars = _extract.DEFAULT_EXTRACT_MAX_CHARS if raw_max_chars is None else max(0, int(raw_max_chars))
+    if raw_max_chars is not None:
+        if isinstance(raw_max_chars, bool):
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+        try:
+            max_chars = int(raw_max_chars)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+        if max_chars < 0:
+            return _text_result({"error": "'max_chars' must be a non-negative integer (0 for unlimited)"}, is_error=True)
+    else:
+        max_chars = _extract.DEFAULT_EXTRACT_MAX_CHARS
+
+    raw_ocr_pages = args.get("ocr_pages")
+    if raw_ocr_pages is not None:
+        if isinstance(raw_ocr_pages, bool):
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+        try:
+            ocr_pages = int(raw_ocr_pages)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+        if ocr_pages < 0:
+            return _text_result({"error": "'ocr_pages' must be a non-negative integer"}, is_error=True)
+    else:
+        ocr_pages = 50
 
     res = _extract.extract_target(
         target,
@@ -562,7 +595,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         max_chars=max_chars,
         use_browser=bool(args.get("browser", False)),
         allow_ocr=not bool(args.get("no_ocr", False)),
-        ocr_pages=int(args.get("ocr_pages") or 50),
+        ocr_pages=ocr_pages,
         http_fetch=_http.fetch,
         read_pdf_fn=_pdf.read_with_outcome,
     )
@@ -892,6 +925,16 @@ def handle_jsonrpc_message(
     }
 
 
+_STORE_TOOLS: frozenset[str] = frozenset({
+    "proviso_search",
+    "proviso_investigate",
+    "proviso_extract",
+    "proviso_record",
+    "proviso_limits",
+    "proviso_gate_cancel",
+})
+
+
 def serve_stdio(
     in_stream: TextIO | None = None,
     out_stream: TextIO | None = None,
@@ -933,11 +976,22 @@ def serve_stdio(
                 writer.flush()
                 continue
 
+            if not isinstance(msg, dict):
+                err = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                }
+                writer.write(json.dumps(err) + "\n")
+                writer.flush()
+                continue
+
             call_store = active_store
             call_limiter = active_limiter
             method = str(msg.get("method") or "")
-            tool_name = str((msg.get("params") or {}).get("name") or "") if method == "tools/call" else ""
-            if method == "tools/call" and tool_name not in _NO_STORE_TOOLS:
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            tool_name = str(params.get("name") or "") if method == "tools/call" else ""
+            if method == "tools/call" and tool_name in _STORE_TOOLS:
                 call_store, call_limiter = _ensure_session_store()
 
             resp = handle_jsonrpc_message(msg, store=call_store, limiter=call_limiter)

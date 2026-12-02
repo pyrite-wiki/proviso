@@ -29,6 +29,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
+import tempfile
 import threading
 from typing import Any, Callable
 
@@ -293,9 +294,26 @@ def set_pack_enabled(pack: str, enabled: bool) -> list[str]:
 
     updated = sorted(current)
     cfg.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfg.with_suffix(cfg.suffix + ".tmp")
-    tmp.write_text(json.dumps(updated, indent=2) + "\n")
-    tmp.replace(cfg)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cfg.parent,
+            prefix=f".{cfg.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(json.dumps(updated, indent=2) + "\n")
+        os.replace(tmp_name, cfg)
+    except BaseException:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     load_plugins(force=True)
     return updated
 

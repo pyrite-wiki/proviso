@@ -167,3 +167,38 @@ def test_mcp_server_subprocess_stdio_pipes(tmp_path):
 
     doc = json.loads(responses[3]["result"]["content"][0]["text"])
     assert doc["source_keys"]["SAM_API_KEY"] is True
+
+
+def test_cli_proviso_mcp_is_lazy_store_and_handles_invalid_jsonrpc(tmp_path):
+    """`proviso mcp` CLI subcommand creates zero store.db on no-store/unknown tools and rejects non-dict JSON."""
+    env = _sub_env(tmp_path)
+    fb_file = tmp_path / "fb.md"
+    env["PROVISO_FEEDBACK"] = str(fb_file)
+    messages = [
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "proviso_feedback", "arguments": {"text": "cli mcp note"}},
+        }),
+        json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "nonexistent_tool", "arguments": {}},
+        }),
+        "[1, 2, 3]",
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "mcp"],
+        input="\n".join(messages) + "\n",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "home" / ".proviso" / "store.db").exists()
+    resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert resps[2]["result"]["isError"] is False
+    assert fb_file.is_file()
+    assert resps[3]["result"]["isError"] is True
+    assert resps[4]["error"]["code"] == -32600
