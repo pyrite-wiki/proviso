@@ -45,6 +45,7 @@ def _isolated_state(tmp_path, monkeypatch, request):
         "COURTLISTENER_TOKEN", "COURTLISTENER_TOKEN_FILE", "SOCRATA_APP_TOKEN",
         "SAM_API_KEY", "DATA_GOV_API_KEY", "CONGRESS_API_KEY", "NCBI_API_KEY",
         "PROVISO_DB", "PROVISO_ARCHIVE",
+        "EVIDENCE_DB", "EVIDENCE_ARCHIVE", "CASCADE_DB", "CASCADE_ARCHIVE",
         "PROVISO_BROWSER_CDP", "PROVISO_ALLOWED_HOSTS", "PROVISO_BULK_DIR",
         "PROVISO_FEC_CACHE", "PROVISO_FEC_DIR",
         "PROVISO_SANCTIONS_CACHE", "PROVISO_SANCTIONS_DIR",
@@ -55,6 +56,9 @@ def _isolated_state(tmp_path, monkeypatch, request):
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("PROVISO_ENABLED_PACKS_FILE", str(tmp_path / "no-enabled-packs.json"))
+    # A developer's real ~/.evidence-search or ~/.proviso must never be read.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    store_mod._announced.clear()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
 
     monkeypatch.setattr(store_mod, "DEFAULT_DB", tmp_path / "store.db")

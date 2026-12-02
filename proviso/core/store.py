@@ -12,17 +12,98 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
-def _resolve(env_var: str, leaf: str) -> Path:
-    """Storage path: explicit env var, else `~/.proviso/<leaf>`."""
+#: Locations an evidence-search (or older cascade-search) install used, newest
+#: first. Proviso reads them only as a fallback, in place; see `resolve_location`.
+LEGACY_ROOTS = (".evidence-search", ".cascade-search")
+
+#: PROVISO_* variable -> the legacy variables that used to set the same path.
+LEGACY_ENV = {
+    "PROVISO_DB": ("EVIDENCE_DB", "CASCADE_DB"),
+    "PROVISO_ARCHIVE": ("EVIDENCE_ARCHIVE", "CASCADE_ARCHIVE"),
+}
+
+
+class Location:
+    """Where one store path resolved to, and why (`doctor` prints `why`)."""
+
+    __slots__ = ("path", "why", "legacy", "notice")
+
+    def __init__(self, path: Path, why: str, legacy: bool = False, notice: str = ""):
+        self.path, self.why, self.legacy, self.notice = path, why, legacy, notice
+
+
+def find_legacy(env_var: str, leaf: str) -> Location | None:
+    """First legacy location for `leaf` that is set or exists, else None.
+
+    Order: the legacy environment variables (an explicit path is honoured even
+    if nothing is there yet, as evidence-search did), then the legacy default
+    roots, taken only when they hold the leaf.
+    """
+    for var in LEGACY_ENV.get(env_var, ()):
+        explicit = os.environ.get(var)
+        if explicit:
+            return Location(Path(explicit), f"{var} is set (legacy evidence-search variable)",
+                            True, f"{var}={explicit}")
+    home = Path.home()
+    for root in LEGACY_ROOTS:
+        cand = home / root / leaf
+        if cand.exists():
+            return Location(cand, f"no ~/.proviso/{leaf}; found legacy {cand}", True,
+                            str(home / root))
+    return None
+
+
+def resolve_location(env_var: str, leaf: str) -> Location:
+    """Resolve a store path without printing anything.
+
+    Precedence: PROVISO_* env > ~/.proviso/<leaf> if it exists > legacy env
+    (EVIDENCE_*, then CASCADE_*) > ~/.evidence-search/<leaf> >
+    ~/.cascade-search/<leaf> > create ~/.proviso/<leaf>.
+
+    The legacy fallback exists because a rename that silently starts an empty
+    store is not cosmetic: the rate-limit ledger and the open gates live in
+    store.db, and an empty one reads as "no calls spent, nothing pending", so
+    the next parallel run walks into upstream 429s and forgets its gates. The
+    archive is an append-only provenance chain; starting a second one beside
+    the first puts a seam in it. So a legacy store is used in place, with a
+    notice, until `proviso store migrate` copies it.
+    """
     explicit = os.environ.get(env_var)
     if explicit:
-        return Path(explicit)
-    return Path.home() / ".proviso" / leaf
+        return Location(Path(explicit), f"{env_var} is set")
+    current = Path.home() / ".proviso" / leaf
+    if current.exists():
+        return Location(current, f"~/.proviso/{leaf} exists")
+    legacy = find_legacy(env_var, leaf)
+    if legacy is not None:
+        return legacy
+    return Location(current, f"no store found; ~/.proviso/{leaf} will be created")
+
+
+_announced: set[str] = set()
+
+
+def announce_legacy(loc: Location) -> None:
+    """Print one deprecation notice per process per legacy source, to stderr."""
+    if not loc.legacy or loc.notice in _announced:
+        return
+    _announced.add(loc.notice)
+    print(
+        f"proviso: no ~/.proviso store; using the legacy evidence-search store "
+        f"({loc.notice}) in place. Run `proviso store migrate` to copy it to ~/.proviso.",
+        file=sys.stderr,
+    )
+
+
+def _resolve(env_var: str, leaf: str) -> Path:
+    """Storage path for `leaf`; see `resolve_location` for the precedence."""
+    return resolve_location(env_var, leaf).path
 
 
 #: The call ledger and cache. Override with PROVISO_DB.
@@ -35,14 +116,21 @@ _INITIAL_DEFAULT_DB = _resolve("PROVISO_DB", "store.db")
 DEFAULT_DB = _INITIAL_DEFAULT_DB
 
 
-def default_db_path() -> Path:
-    """Resolve the active SQLite ledger path dynamically while honoring monkeypatches."""
-    explicit = os.environ.get("PROVISO_DB")
-    if explicit:
-        return Path(explicit)
+def db_location() -> Location:
+    """The active ledger location and why, honouring monkeypatched DEFAULT_DB."""
+    if os.environ.get("PROVISO_DB"):
+        return resolve_location("PROVISO_DB", "store.db")
     if DEFAULT_DB != _INITIAL_DEFAULT_DB:
-        return Path(DEFAULT_DB)
-    return _resolve("PROVISO_DB", "store.db")
+        return Location(Path(DEFAULT_DB), "DEFAULT_DB override")
+    return resolve_location("PROVISO_DB", "store.db")
+
+
+def default_db_path(announce: bool = True) -> Path:
+    """Resolve the active SQLite ledger path dynamically while honoring monkeypatches."""
+    loc = db_location()
+    if announce:
+        announce_legacy(loc)
+    return loc.path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cache (
