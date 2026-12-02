@@ -126,7 +126,7 @@ def _make_minimal_pdf(lines: list[str]) -> bytes:
 
 
 def test_pypdf_fallback_extracts_born_digital_pdf_when_pdftotext_missing(tmp_path, monkeypatch):
-    """When `pdftotext` is absent, pure-Python `pypdf` extracts exact text with `human_verified=True`."""
+    """When `pdftotext` is absent, pure-Python `pypdf` extracts exact text with `verbatim_text_layer=True`."""
     lines = [
         "SEC. 11101. CONTRACT AUTHORIZATION 70CDCR26FR0000001 Amount $313,769,023",
         "Federal contractor performance record verbatim identifier verification paragraph.",
@@ -141,7 +141,8 @@ def test_pypdf_fallback_extracts_born_digital_pdf_when_pdftotext_missing(tmp_pat
     assert prov["source"] == "text-layer"
     assert prov["backend"] == "pypdf"
     assert prov["ocr"] is False
-    assert prov["human_verified"] is True
+    assert prov["verbatim_text_layer"] is True
+    assert prov["human_verified"] is False
     assert "70CDCR26FR0000001" in txt
     assert "$313,769,023" in txt
 
@@ -165,7 +166,8 @@ def test_pdftotext_preferred_when_available(tmp_path, monkeypatch):
     assert prov["source"] == "text-layer"
     assert prov["backend"] == "pdftotext"
     assert prov["ocr"] is False
-    assert prov["human_verified"] is True
+    assert prov["verbatim_text_layer"] is True
+    assert prov["human_verified"] is False
     assert not called_pypdf
 
 
@@ -210,7 +212,8 @@ def test_owner_encrypted_pdf_reads_cleanly_and_user_encrypted_pdf_blocks(tmp_pat
     assert blk is None
     assert prov["source"] == "text-layer"
     assert prov["backend"] == "pypdf"
-    assert prov["human_verified"] is True
+    assert prov["verbatim_text_layer"] is True
+    assert prov["human_verified"] is False
     assert "70CDCR26FR0000001" in txt
 
     user_locked = tmp_path / "user_locked.pdf"

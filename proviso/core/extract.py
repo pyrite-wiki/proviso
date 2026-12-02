@@ -18,6 +18,7 @@ parts that matter.
 """
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
 import importlib.util
@@ -387,21 +388,37 @@ def page_text(html: str, max_chars: int = 0, *, html_parser: str | None = None) 
     return text[:max_chars] if max_chars else text
 
 
+def _page_break_offsets(text: str) -> list[int]:
+    """Return sorted character offsets of every form-feed (`\\f`) page break."""
+    breaks: list[int] = []
+    pos = text.find("\f")
+    while pos != -1:
+        breaks.append(pos)
+        pos = text.find("\f", pos + 1)
+    return breaks
+
+
+def _page_at(page_breaks: list[int], offset: int) -> int:
+    """Return 1-based page number for `offset` given sorted `\\f` positions."""
+    return bisect.bisect_left(page_breaks, offset) + 1
+
+
 def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
          is_html: bool = True, max_hits: int = 40,
-         *, html_parser: str | None = None) -> list[dict]:
+         *, html_parser: str | None = None,
+         track_pages: bool = False,
+         warnings_out: list[str] | None = None) -> list[dict]:
     """Return matching passages. `max_hits` is PER PATTERN, not global.
 
     Every pattern is always searched to completion, and a pattern that exceeds
     the cap reports its true total rather than silently showing a prefix.
-    """
-    """Return only the passages matching the caller's patterns.
-
-    This is the highest-leverage primitive here: a worker asking 'does this page
-    mention <person-h> or a manager roster?' should receive four matching
-    lines, not a 90KB page.
+    Overlapping or touching context windows for the same pattern are merged
+    into a single match whose `spans` list records every hit. When
+    `track_pages=True` (PDF extraction), each match and span carries a 1-based
+    `page` computed from `\\f` boundaries in the searched text.
     """
     text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
+    page_breaks = _page_break_offsets(text) if track_pages else None
     out: list[dict] = []
     # Per-pattern accounting. The cap used to be global with an early `return`,
     # so a first pattern with 40 matches meant later patterns were NEVER
@@ -415,23 +432,45 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
     # extract_target) instead of hanging the process over a 50 MB document.
     from . import userregex
     for pat in patterns:
-        rx = userregex.compile_user_pattern(pat)
+        rx, warning = userregex.compile_user_pattern_checked(pat)
+        if warning is not None and warnings_out is not None and warning not in warnings_out:
+            warnings_out.append(warning)
         n = 0
+        windows: list[dict[str, Any]] = []
         for m in userregex.finditer(rx, text, pattern=pat):
             n += 1
             if n > max_hits:
                 continue          # keep counting; stop collecting
             a = max(0, m.start() - context_chars)
             b = min(len(text), m.end() + context_chars)
-            out.append({
-                "pattern": pat,
+            span: dict[str, Any] = {
                 "match": m.group(0),
                 "start_char": m.start(),
                 "end_char": m.end(),
-                "context_start_char": a,
-                "context_end_char": b,
-                "context": re.sub(r"\s+", " ", text[a:b]).strip(),
-            })
+            }
+            if page_breaks is not None:
+                span["page"] = _page_at(page_breaks, m.start())
+            if windows and a <= windows[-1]["context_end_char"]:
+                windows[-1]["context_end_char"] = max(windows[-1]["context_end_char"], b)
+                windows[-1]["spans"].append(span)
+            else:
+                entry: dict[str, Any] = {
+                    "pattern": pat,
+                    "match": span["match"],
+                    "start_char": span["start_char"],
+                    "end_char": span["end_char"],
+                    "spans": [span],
+                    "context_start_char": a,
+                    "context_end_char": b,
+                }
+                if page_breaks is not None:
+                    entry["page"] = span["page"]
+                windows.append(entry)
+        for entry in windows:
+            a = entry["context_start_char"]
+            b = entry["context_end_char"]
+            entry["context"] = re.sub(r"\s+", " ", text[a:b]).strip()
+            out.append(entry)
         if n > max_hits:
             truncated[pat] = n
     if truncated:
@@ -688,7 +727,15 @@ def _extract_target_impl(
         )
         payload: dict = {}
         if grep_patterns:
-            payload["matches"] = grep(clean_doc, list(grep_patterns), is_html=False)
+            pat_warnings: list[str] = []
+            payload["matches"] = grep(
+                clean_doc,
+                list(grep_patterns),
+                is_html=False,
+                warnings_out=pat_warnings,
+            )
+            if pat_warnings:
+                payload["pattern_warnings"] = pat_warnings
         if want_ids:
             payload["identifiers"] = identifiers(clean_doc, is_html=False)
         if want_tables:
@@ -718,6 +765,11 @@ def _extract_target_impl(
             "truncated": bool(payload.get("truncated", False)),
         }
         payload["provenance"] = {
+            # The held job does not record how the text was obtained; say "unknown"
+            # (None) rather than claim a verbatim text layer for what may be OCR.
+            "verbatim_text_layer": job.get("verbatim_text_layer") if isinstance(job, dict) else None,
+            # Deprecated (kept for one release for backward compatibility).
+            "human_verified": False,
             "human_safety_verified": True,
             "safety_calibration_token": job["token"],
             "safety_decided_at": jres.get("decided_at"),
@@ -1021,7 +1073,16 @@ def _extract_target_impl(
                 return {"outcome": held}
 
     if grep_patterns:
-        payload["matches"] = grep(clean_doc, list(grep_patterns), is_html=False)
+        pat_warnings: list[str] = []
+        payload["matches"] = grep(
+            clean_doc,
+            list(grep_patterns),
+            is_html=False,
+            track_pages=bool(pdf_provenance),
+            warnings_out=pat_warnings,
+        )
+        if pat_warnings:
+            payload["pattern_warnings"] = pat_warnings
         found = [m for m in payload["matches"] if m["pattern"] != "__truncated__"]
         if not found and is_html and visible < min_visible_chars:
             return {
@@ -1098,11 +1159,23 @@ def _extract_target_impl(
         "truncated": bool(payload.get("truncated", False)),
     }
 
-    if pdf_provenance or safety_verified_prov:
-        prov = dict(pdf_provenance or {})
-        if safety_verified_prov:
-            prov.update(safety_verified_prov)
-        payload["provenance"] = prov
+    if pdf_provenance:
+        prov = dict(pdf_provenance)
+        is_ocr_prov = prov.get("source") == "ocr" or bool(prov.get("ocr"))
+        prov["verbatim_text_layer"] = not is_ocr_prov
+        # Deprecated (kept for one release for backward compatibility): no human verified this.
+        prov["human_verified"] = False
+    else:
+        prov = {
+            "source": "html" if is_html else "text",
+            "ocr": False,
+            "verbatim_text_layer": True,
+            # Deprecated (kept for one release for backward compatibility): no human verified this.
+            "human_verified": False,
+        }
+    if safety_verified_prov:
+        prov.update(safety_verified_prov)
+    payload["provenance"] = prov
     if decision_trace is not None:
         payload["classifier_trace"] = decision_trace
     if render_backend:

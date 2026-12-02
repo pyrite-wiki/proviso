@@ -194,7 +194,9 @@ def test_grep_catastrophic_pattern_times_out(monkeypatch):
 def test_grep_ordinary_patterns_unchanged():
     out = core_extract.grep("Contract 70CDCR26 awarded. contract two [bad token.",
                             ["contract", "[bad"], is_html=False)
-    assert [m["match"] for m in out if m["pattern"] == "contract"] == ["Contract", "contract"]
+    contract_hits = [m for m in out if m["pattern"] == "contract"]
+    assert len(contract_hits) == 1
+    assert [s["match"] for s in contract_hits[0]["spans"]] == ["Contract", "contract"]
     # An invalid regex is still searched as a literal, as before.
     assert [m["match"] for m in out if m["pattern"] == "[bad"] == ["[bad"]
 

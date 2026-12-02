@@ -11,7 +11,8 @@ be archived with a SHA-256, looking authoritative.
 
 So the rule is: extract the text layer. Fall back to OCR ONLY when there is no
 text layer to lose -- a scanned document -- and when that happens, say so
-loudly and mark every downstream artifact `ocr: true, human_verified: false`.
+loudly and mark every downstream artifact `ocr: true, verbatim_text_layer: false`
+(with deprecated `human_verified: false` kept for one release).
 
 The scanned case is real, not hypothetical: the corpus records scanned Illinois
 State Police PDFs as a live blocker.
@@ -164,11 +165,13 @@ def ocr(path: Path, max_pages: int = 50, dpi: int = 300,
                                    capture_output=True, timeout=timeout)
             except subprocess.TimeoutExpired:
                 continue
-            chunks.append(r.stdout.decode("utf-8", errors="replace"))
+            chunks.append(r.stdout.decode("utf-8", errors="replace").rstrip("\f"))
             pages_done += 1
 
-    return "\n".join(chunks), {
+    return "\f".join(chunks), {
         "ocr": True,
+        "verbatim_text_layer": False,
+        # Deprecated (kept for one release for backward compatibility): no human verified this.
         "human_verified": False,
         "engine": "tesseract",
         "dpi": dpi,
@@ -184,8 +187,11 @@ def ocr(path: Path, max_pages: int = 50, dpi: int = 300,
 def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
     """Return (text, provenance).
 
-    provenance['source'] is 'text-layer' or 'ocr'. When it is 'ocr', the text
-    was never human-verified and every artifact derived from it must say so.
+    provenance['source'] is 'text-layer' or 'ocr'. `verbatim_text_layer` is
+    True only when embedded PDF text was read directly and False for OCR or
+    unread PDFs. `human_verified` is deprecated (kept for one release for
+    backward compatibility) and is always False because no human verified the
+    extracted text.
     """
     backend = active_text_backend() or "custom"
     txt = text_layer(path)
@@ -194,7 +200,9 @@ def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
             "source": "text-layer",
             "backend": backend,
             "ocr": False,
-            "human_verified": True,
+            "verbatim_text_layer": True,
+            # Deprecated (kept for one release for backward compatibility): no human verified this.
+            "human_verified": False,
             "chars": len(txt),
         }
 
@@ -202,6 +210,8 @@ def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
         "source": "none",
         "backend": backend,
         "ocr": False,
+        "verbatim_text_layer": False,
+        # Deprecated (kept for one release for backward compatibility): no human verified this.
         "human_verified": False,
         "text_layer_chars": len(txt.strip()),
     }
@@ -221,6 +231,8 @@ def read(path: Path, allow_ocr: bool = True, max_pages: int = 50):
         raise
     prov.update(ocr_prov)
     prov["source"] = "ocr"
+    prov["verbatim_text_layer"] = False
+    prov["human_verified"] = False
     return ocr_txt, prov
 
 
