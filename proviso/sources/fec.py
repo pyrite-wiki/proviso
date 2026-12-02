@@ -421,7 +421,7 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
             if cooled is not None:
                 return _fail(cooled)
 
-        allowed, retry, why = limiter.reserve(SOURCE)
+        allowed, retry, why = limiter.reserve(SOURCE, wait_spacing=True)
         if not allowed:
             return _fail(RateLimited(
                 query=label, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),

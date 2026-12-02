@@ -848,7 +848,7 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
             if cooled is not None:
                 return _fail(cooled)
 
-        allowed, retry, why = limiter.reserve(SOURCE)
+        allowed, retry, why = limiter.reserve(SOURCE, wait_spacing=True)
         if not allowed:
             return _fail(RateLimited(
                 query=list_name, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),

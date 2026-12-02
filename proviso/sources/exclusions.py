@@ -501,7 +501,7 @@ def _extract_v2_filename(body: str) -> str:
 
 
 def _discover_latest_filename(limiter: Limiter, query: str) -> tuple[str | None, Outcome | None]:
-    ok, wait_s, reason = limiter.reserve(SOURCE)
+    ok, wait_s, reason = limiter.reserve(SOURCE, wait_spacing=True)
     if not ok:
         return None, RateLimited(
             query=query,
@@ -581,7 +581,7 @@ def ensure_indexed(
             assert fname is not None
             dl_url = f"{DOWNLOAD_BASE}{quote(fname, safe='')}?privacy=Public"
 
-        ok, wait_s, reason = limiter.reserve(SOURCE)
+        ok, wait_s, reason = limiter.reserve(SOURCE, wait_spacing=True)
         if not ok:
             return _fail(RateLimited(
                 query=query or fname,
