@@ -535,6 +535,20 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
             extra["goggles"] = [extra["goggles"]]
         if isinstance(extra.get("goggle"), str):
             extra["goggle"] = [extra["goggle"]]
+        if source == "osv" and extra.get("lockfile") not in (None, ""):
+            from .core.results import AccessBlocker, Blocker, Coverage
+
+            ok_path, path_err = _mcp_local_path_allowed(str(extra["lockfile"]))
+            if not ok_path:
+                return _text_result(
+                    AccessBlocker(
+                        query=query,
+                        coverage=Coverage(queried=["osv"], errored={"osv": "forbidden-path"}),
+                        mechanism=Blocker.FORBIDDEN,
+                        url="",
+                        detail=path_err,
+                    ).to_dict()
+                )
     if not source or (not query and not extra):
         return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
     limit = max(1, int(args.get("limit") or 10))

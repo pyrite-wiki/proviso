@@ -1,13 +1,13 @@
 # proviso: Per-Source Reference & Known Traps
 
-Concise usage, epistemic limits, and real-world traps for all **28 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
+Concise usage, epistemic limits, and real-world traps for all **30 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
 
 ## Contents
 - Federal Contracts, Solicitations & Exclusions (`usaspending`, `samgov`, `exclusions`)
 - Courts & Federal Rules (`courtlistener`, `fedreg`)
 - Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `gleif`, `nonprofit`, `sanctions`, `icij`)
 - Politics, Lobbying & Influence (`fec`, `lda`, `fara`, `propublica`)
-- Environment, Health, Consumer & Cyber (`epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers`)
+- Environment, Health, Consumer & Cyber (`epa`, `openfda`, `cfpb`, `kev`, `osv`, `packages`, `crtsh`, `brokers`)
 - Discovery & Generic Drivers (`web`, `news`, `gdelt`, `crossref`, `openalex`, `wayback`, `socrata`, `arcgis`)
 - Optional Source Packs (`us-state-local`, `federal-open-data`, `vendor-docs`)
 
@@ -115,6 +115,10 @@ Concise usage, epistemic limits, and real-world traps for all **28 built-in sour
 ### `packages` (PyPI, npm, and crates.io Slopsquatting Guard; `counts: true`)
 - **Flags:** `packages <name> --registry pypi|npm|crates|all` (`--registry` accepts comma-separated lists; auto-detects `pypi:`, `npm:`, `crates:`, `@scope/pkg`, and `pkg:<eco>/<name>` purls).
 - **Traps & rules:** Normalizes names per PEP 503 (PyPI) and `-`/`_` equivalence (crates.io); `ASKED` records the normalized identifier. Raises a `<30d` `entity_caveat` on freshly registered packages. `VerifiedAbsence` holds at retrieval timestamp only (cannot prevent post-check slopsquatting or separate deleted PyPI projects). `crates.io` `403` (missing User-Agent) stays `AccessBlocker`, never `VerifiedAbsence`.
+
+### `osv` (OSV.dev Vulnerabilities, `--lockfile` Batch Scan & EPSS Enrichment; `counts: true`)
+- **Flags:** `osv <pkg@ver> --ecosystem PyPI|npm|crates.io|Go|Maven --version V`, `osv --id GHSA-jfh8-c2jp-5v3q`, `osv --lockfile uv.lock`, `--no-epss`.
+- **Traps & rules:** Package-version lookups query `POST /v1/querybatch` (`{"results": [{}]}` distinguishes clean absence from bare `{}` parse errors) and hydrate details via `/v1/query`. Withdrawn advisories disappear from coordinate queries yet resolve via `--id`. FIRST EPSS scores include `date`; empty `total: 0` EPSS responses report `unscored_or_unknown` metadata and NEVER produce `VerifiedAbsence`. Unsupported unpinned `requirements.txt` lines are skipped with a caveat.
 
 ### `brokers` (State Data-Broker Registries CA/VT/TX/OR; `counts: true`)
 - **Flags:** `brokers <query> --state all|CA|VT|TX|OR --exact --refresh --cache-dir --limit`.

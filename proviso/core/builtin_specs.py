@@ -179,6 +179,16 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "registry": "pypi | npm | crates | all (comma-separated allowed; alias: ecosystem)",
         "ecosystem": "alias for registry",
     },
+    "osv": {
+        "ecosystem": "PyPI | npm | crates.io | Go | Maven | NuGet | Packagist | RubyGems (alias: registry)",
+        "registry": "alias for ecosystem",
+        "version": "exact package version string (optional; or pass name@version)",
+        "vuln_id": "OSV / GHSA / CVE / PYSEC / RUSTSEC advisory ID (alias: id)",
+        "id": "alias for vuln_id",
+        "lockfile": "local lockfile path for /v1/querybatch scan (requirements.txt, uv.lock, Cargo.lock, package-lock.json)",
+        "epss": "bool — enrich CVE findings with FIRST EPSS probability (default: True)",
+        "no_epss": "bool — skip FIRST EPSS enrichment",
+    },
     "crtsh": {
         "active_only": "bool — exclude expired certificates",
     },
@@ -247,7 +257,7 @@ PACK_DESCRIPTIONS: dict[str, str] = {
     "courts-legal": "Federal court dockets and Federal Register rules, notices, and executive orders",
     "us-state-local": "State court dockets, Socrata & ArcGIS portals, cadastral parcels, and data-broker registries",
     "environment-health": "EPA ECHO environmental compliance and FDA medical-device/drug recalls",
-    "consumer-cyber": "CFPB consumer complaints, CISA KEV advisories, Certificate Transparency logs, and public package registries",
+    "consumer-cyber": "CFPB consumer complaints, CISA KEV & OSV vulnerabilities, CT logs, and public package registries",
 }
 
 SOURCE_PACKS: dict[str, str] = {
@@ -286,6 +296,7 @@ SOURCE_PACKS: dict[str, str] = {
     "kev": "consumer-cyber",
     "crtsh": "consumer-cyber",
     "packages": "consumer-cyber",
+    "osv": "consumer-cyber",
 }
 
 
@@ -1651,6 +1662,72 @@ def build_builtin_specs(
             run=_r._run_packages,
             conformance_probes=(
                 _P("packages.search", "httpx", options={"registry": "pypi"}),
+            ),
+        ),
+        _spec(
+            name="osv",
+            policy_name="osv",
+            summary="OSV.dev package vulnerability, lockfile batch scan & FIRST EPSS enrichment",
+            cli_help="Search OSV.dev vulnerabilities by package@version, CVE/GHSA ID, or --lockfile",
+            corpus=(
+                "OSV.dev open-source vulnerability database (GitHub Advisories, PyPA, "
+                "RustSec, Go, Maven, npm, Debian, Alpine) with optional FIRST EPSS enrichment."
+            ),
+            not_searched=(
+                "Proprietary/closed-source software CVEs and NVD-only CVEs lacking an open-source ecosystem mapping (use `proviso kev --nvd`)",
+                "Withdrawn advisories when scanning by package coordinate (OSV omits withdrawn records from /v1/query and /v1/querybatch; only GET /v1/vulns/<id> returns them)",
+                "Local vendor patches/backports applied downstream by Linux distributions or vendored forks",
+            ),
+            caveats=(
+                "A 404 on GET /v1/vulns/<id> confirms the ID is absent from OSV (or failed upstream import); it is not proof a CVE was never assigned elsewhere.",
+                "EPSS scores update daily and cannot separate unscored CVEs from nonexistent CVEs (`total: 0` is reported as unscored_or_unavailable, never VerifiedAbsence).",
+            ),
+            exact_match_supported=True,
+            counts=True,
+            tier=1,
+            driver="rest",
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="package name (`pkg@ver`, `npm:pkg@ver`, `pkg:pypi/name@ver`), advisory ID (`GHSA-...`/`CVE-...`), or omit with --lockfile/--id",
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--ecosystem",
+                    aliases=("registry",),
+                    help="OSV ecosystem (PyPI, npm, crates.io, Go, Maven, NuGet, Packagist, RubyGems; default: PyPI)",
+                    option_help="PyPI | npm | crates.io | Go | Maven | NuGet | Packagist | RubyGems (alias: registry)",
+                ),
+                _A("--version", help="exact package version string (or use name@version)"),
+                _A(
+                    "--id",
+                    dest="vuln_id",
+                    aliases=("id",),
+                    metavar="ADVISORY_ID",
+                    help="explicit OSV / GHSA / CVE / PYSEC / RUSTSEC / GO advisory identifier",
+                    option_help="OSV / GHSA / CVE / PYSEC / RUSTSEC advisory ID (alias: id)",
+                ),
+                _A(
+                    "--lockfile",
+                    metavar="PATH",
+                    help="local lockfile path for batch /v1/querybatch scan (requirements.txt, uv.lock, Cargo.lock, package-lock.json)",
+                    option_help="local lockfile path for /v1/querybatch scan (requirements.txt, uv.lock, Cargo.lock, package-lock.json)",
+                ),
+                _A(
+                    "--no-epss",
+                    dest="no_epss",
+                    aliases=("epss",),
+                    action="store_true",
+                    help="disable FIRST EPSS score enrichment for CVE hits",
+                    option_help="bool — skip FIRST EPSS enrichment (alias: epss=False)",
+                ),
+            ),
+            run=_r._run_osv,
+            conformance_probes=(
+                _P("osv.search", "jinja2", options={"ecosystem": "PyPI", "version": "2.4.1"}),
+                _P("osv.by_id", "GHSA-jfh8-c2jp-5v3q"),
             ),
         ),
     ]

@@ -228,6 +228,15 @@ POLICIES: dict[str, Policy] = {
         windows=[(60, 45), (3600, 1200)], min_interval_s=1.0,
         note="crates.io API crawler policy (identifying Contact UA required; <=1 req/s).",
     ),
+    # OSV.dev vulnerabilities and FIRST EPSS enrichment (#38).
+    "osv": Policy(
+        windows=[(60, 60)], min_interval_s=0.2,
+        note="OSV.dev REST API (/v1/querybatch, /v1/query, /v1/vulns; 32 MiB response cap).",
+    ),
+    "epss": Policy(
+        windows=[(60, 30)], min_interval_s=0.4,
+        note="FIRST EPSS probability API (daily scores; free public endpoint).",
+    ),
 }
 
 DEFAULT_POLICY = Policy(windows=[(60, 20)], min_interval_s=0.5)

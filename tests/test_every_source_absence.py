@@ -196,6 +196,16 @@ def _packages(**kw):
     return packages.search("anything", registry="pypi", **kw)
 
 
+def _osv_search(**kw):
+    from proviso.sources import osv
+    return osv.search("anything", ecosystem="PyPI", version="1.0.0", epss=False, **kw)
+
+
+def _osv_by_id(**kw):
+    from proviso.sources import osv
+    return osv.by_id("GHSA-jfh8-c2jp-5v3q", epss=False, **kw)
+
+
 def _montana_cadastral(**kw):
     from proviso.core.registry import get_spec, include_optional_plugins
     with include_optional_plugins():
@@ -322,6 +332,8 @@ ENTRY_POINTS = [
     ("brokers.search", _brokers),
     ("gdelt.search", _gdelt),
     ("packages.search", _packages),
+    ("osv.search", _osv_search),
+    ("osv.by_id", _osv_by_id),
     ("montana_cadastral.run", _montana_cadastral),
     ("nyc_contracts.run", _nyc_contracts),
     ("chicago_contracts.run", _chicago_contracts),
@@ -368,6 +380,12 @@ def test_transport_failure_is_never_an_absence(label, call, monkeypatch):
     _patch_fetch(monkeypatch, _blocked)
     import proviso.sources.usaspending as us
     monkeypatch.setattr(us, "_post", lambda p, pl: (None, ("http", "simulated failure")))
+    import proviso.sources.osv as osv_src
+    monkeypatch.setattr(
+        osv_src,
+        "post_json",
+        lambda url, pl, *, source, query="", **kw: _blocked(url, source=source, query=query),
+    )
     import proviso.sources.fec as fec_src
     monkeypatch.setattr(fec_src, "_download", lambda base, cycle, cache_dir, timeout=180.0: (
         None, AccessBlocker(query=f"{base}{cycle}", mechanism=Blocker.SERVER_ERROR,
@@ -415,6 +433,12 @@ def test_malformed_success_payload_is_never_an_absence(label, call, monkeypatch)
         {"results": [{"Award ID": "W1", "Recipient Name": "ACME",
                       "Award Amount": "5,000,000"}],
          "page_metadata": {"hasNext": False}}, None))
+    import proviso.sources.osv as osv_src
+    monkeypatch.setattr(
+        osv_src,
+        "post_json",
+        lambda url, pl, *, source, query="", **kw: _garbage(url, source=source, query=query),
+    )
 
     import proviso.sources.fec as fec_src
     _gz = pathlib.Path(tempfile.mkdtemp()) / "garbage.zip"
@@ -474,6 +498,12 @@ def test_wellformed_non_answer_is_never_an_absence(label, call, body, monkeypatc
     except ValueError:
         decoded = {"unexpected": body[:40]}
     monkeypatch.setattr(us, "_post", lambda p, pl: (decoded, None))
+    import proviso.sources.osv as osv_src
+    monkeypatch.setattr(
+        osv_src,
+        "post_json",
+        lambda url, pl, *, source, query="", **kw: (body, None),
+    )
 
     import proviso.sources.fec as fec_src
     _gz = pathlib.Path(tempfile.mkdtemp()) / "nonanswer.zip"
@@ -542,12 +572,12 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
     }
 
     def _fetch(url, *, source, query="", **kw):
-        if source == "packages":
+        if source in ("packages", "osv"):
             return None, AccessBlocker(
                 query=query,
                 mechanism=Blocker.NOT_FOUND,
                 url=url,
-                detail="HTTP 404: package not found",
+                detail="HTTP 404: record not found",
             )
         if url.endswith("/lei-records/549300PROBESUB000139"):
             return None, AccessBlocker(
@@ -567,6 +597,12 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         return empties.get(label, "{}"), None
 
     _patch_fetch(monkeypatch, _fetch)
+    import proviso.sources.osv as osv_src
+    monkeypatch.setattr(
+        osv_src,
+        "post_json",
+        lambda url, pl, *, source, query="", **kw: ('{"results": [{}]}', None),
+    )
     import proviso.sources.usaspending as us
     monkeypatch.setattr(us, "_post", lambda p, pl: (
         {"results": ({g: 0 for g in us.AWARD_GROUPS} if "count" in p else []),

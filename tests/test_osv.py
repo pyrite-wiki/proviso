@@ -1,0 +1,316 @@
+"""Tests for `osv` (#38): OSV.dev vulnerabilities, `--lockfile` batch scan, FIRST EPSS, and CVE/GHSA pivots."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+from proviso import mcp_server
+from proviso.cli import EXIT_ACCESS_BLOCKER, EXIT_HIT, EXIT_VERIFIED_ABSENCE, main
+from proviso.core import conformance, extract, investigate, limits, registry
+from proviso.core.http import use_transport
+from proviso.core.results import AccessBlocker, Blocker, Coverage, Hit, VerifiedAbsence
+from proviso.core.store import Store
+from proviso.sources import osv
+
+
+class _OsvTransport:
+    def __init__(self, *, get_handler=None, post_handler=None):
+        self.get_handler = get_handler
+        self.post_handler = post_handler
+        self.gets: list[str] = []
+        self.posts: list[tuple[str, dict]] = []
+
+    def get(self, url: str, *, source: str, query: str = "", **kw):
+        self.gets.append(url)
+        if self.get_handler is not None:
+            return self.get_handler(url, query=query)
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "404"}),
+            mechanism=Blocker.NOT_FOUND,
+            url=url,
+            detail="HTTP 404 Not Found",
+        )
+
+    def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
+        self.posts.append((url, payload))
+        if self.post_handler is not None:
+            return self.post_handler(url, payload, query=query)
+        return json.dumps({"results": [{}]}), None
+
+    def download_file(self, url: str, dest: Path, **kw):
+        return dest, None
+
+
+def test_osv_coordinate_hit_with_epss_and_empty_epss_is_never_absence(tmp_path):
+    """Package version hit enriches with FIRST EPSS score/date, and EPSS total=0 stays a valid Hit (unscored_or_unknown)."""
+    epss_mode = {"empty": False}
+
+    def _get(url: str, *, query: str):
+        if "api.first.org" in url:
+            if epss_mode["empty"]:
+                return json.dumps({"status": "OK", "status-code": 200, "total": 0, "data": []}), None
+            return json.dumps({
+                "status": "OK",
+                "status-code": 200,
+                "total": 1,
+                "data": [{"cve": "CVE-2019-10906", "epss": "0.42150", "percentile": "0.97400", "date": "2026-12-01"}],
+            }), None
+        return "{}", None
+
+    def _post(url: str, payload: dict, *, query: str):
+        if url.endswith("/v1/querybatch"):
+            return json.dumps({"results": [{"vulns": [{"id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z"}]}]}), None
+        return json.dumps({
+            "vulns": [{
+                "id": "GHSA-462w-v97r-4m45",
+                "summary": "Jinja2 sandbox escape via string formatting",
+                "aliases": ["CVE-2019-10906"],
+                "severity": [{"type": "CVSS_V3", "score": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"}],
+            }]
+        }), None
+
+    tr = _OsvTransport(get_handler=_get, post_handler=_post)
+    with Store(tmp_path / "osv1.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        hit = osv.search("jinja2@2.4.1", ecosystem="PyPI", store=st, limiter=lim, use_cache=False)
+        assert isinstance(hit, Hit)
+        assert hit.probes[0].exact_match_supported is True
+        meta = hit.results[0].meta
+        assert meta["id"] == "GHSA-462w-v97r-4m45"
+        assert meta["epss"] == {
+            "cve": "CVE-2019-10906",
+            "score": 0.4215,
+            "percentile": 0.974,
+            "date": "2026-12-01",
+        }
+        assert "EPSS=0.42150" in hit.results[0].snippet
+
+        epss_mode["empty"] = True
+        hit_unscored = osv.search("pypi:Jinja_2@2.4.1", store=st, limiter=lim, use_cache=False)
+        assert isinstance(hit_unscored, Hit)
+        assert hit_unscored.results[0].meta["epss"] is None
+        assert hit_unscored.results[0].meta["epss_status"] == "unscored_or_unknown"
+        assert "unscored" in hit_unscored.results[0].meta["entity_caveat"]
+
+
+def test_osv_bare_empty_dict_fails_closed_while_querybatch_empty_certifies_absence(tmp_path):
+    """Bare `{}` from OSV MUST return AccessBlocker; `{\"results\": [{}]}` returns VerifiedAbsence."""
+    tr_bare = _OsvTransport(post_handler=lambda u, p, **kw: ("{}", None))
+    with Store(tmp_path / "bare.db") as st, use_transport(tr_bare):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        blk = osv.search("httpx", ecosystem="PyPI", version="999.999.999", store=st, limiter=lim, use_cache=False)
+    assert isinstance(blk, AccessBlocker)
+
+    tr_empty = _OsvTransport(post_handler=lambda u, p, **kw: ('{"results": [{}]}', None))
+    with Store(tmp_path / "empty.db") as st2, use_transport(tr_empty):
+        lim2 = limits.Limiter(st2)
+        lim2.wait_for_spacing = False
+        miss = osv.search("httpx", ecosystem="PyPI", version="999.999.999", store=st2, limiter=lim2, use_cache=False)
+    assert isinstance(miss, VerifiedAbsence)
+    assert "Withdrawn advisories" in " ".join(miss.not_searched)
+
+
+def test_osv_by_id_withdrawn_and_404(tmp_path):
+    """GET /v1/vulns/<id> surfaces withdrawn caveats on Hits and maps 404 to bounded VerifiedAbsence."""
+    def _get(url: str, *, query: str):
+        if "GHSA-jfh8-c2jp-5v3q" in url:
+            return json.dumps({
+                "id": "GHSA-jfh8-c2jp-5v3q",
+                "summary": "Remote code injection in Log4j",
+                "aliases": ["CVE-2021-44228"],
+                "withdrawn": "2025-01-01T00:00:00Z",
+            }), None
+        if "api.first.org" in url:
+            return json.dumps({
+                "status": "OK",
+                "total": 1,
+                "data": [{"cve": "CVE-2021-44228", "epss": "0.99999", "percentile": "1.0", "date": "2026-12-01"}],
+            }), None
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=["osv"], errored={"osv": "404"}),
+            mechanism=Blocker.NOT_FOUND,
+            url=url,
+            detail="HTTP 404 Vulnerability not found",
+        )
+
+    with Store(tmp_path / "id.db") as st, use_transport(_OsvTransport(get_handler=_get)):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        hit = osv.search("GHSA-jfh8-c2jp-5v3q", store=st, limiter=lim, use_cache=False)
+        assert isinstance(hit, Hit)
+        assert hit.results[0].meta["withdrawn"] == "2025-01-01T00:00:00Z"
+        assert "Withdrawn advisory" in hit.results[0].meta["entity_caveat"]
+        assert hit.results[0].meta["epss"]["score"] == 0.99999
+
+        miss = osv.search("CVE-2099-9999999", store=st, limiter=lim, use_cache=False)
+        assert isinstance(miss, VerifiedAbsence)
+        assert "404" in " ".join(miss.caveats)
+
+
+def test_lockfile_parsers_cli_and_mcp_containment(tmp_path, monkeypatch, capsys):
+    """Lockfile scans support requirements.txt, uv.lock, Cargo.lock (Python 3.10 fallback too), package-lock.json, and MCP path confinement."""
+    req_file = tmp_path / "requirements.txt"
+    req_file.write_text(
+        "# comment\n"
+        "Jinja2==2.4.1\n"
+        "requests>=2.30.0\n"
+        "httpx[http2]==0.28.1 ; python_version >= '3.10'\n",
+        encoding="utf-8",
+    )
+    uv_file = tmp_path / "uv.lock"
+    uv_file.write_text(
+        'version = 1\n'
+        '[[package]]\n'
+        'name = "demo-app"\n'
+        'version = "0.1.0"\n'
+        'source = { virtual = "." }\n\n'
+        '[[package]]\n'
+        'name = "jinja2"\n'
+        'version = "2.4.1"\n',
+        encoding="utf-8",
+    )
+    cargo_file = tmp_path / "Cargo.lock"
+    cargo_file.write_text(
+        'version = 3\n[[package]]\nname = "serde"\nversion = "1.0.215"\n',
+        encoding="utf-8",
+    )
+    npm_file = tmp_path / "package-lock.json"
+    npm_file.write_text(json.dumps({
+        "name": "app",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0"},
+            "node_modules/lodash": {"version": "4.17.20"},
+            "node_modules/@types/node": {"version": "22.10.0"},
+        },
+    }), encoding="utf-8")
+
+    coords_req, notes_req = osv.parse_lockfile(req_file)
+    assert [q["package"]["name"] for q in coords_req] == ["jinja2", "httpx"]
+    assert notes_req and "unpinned" in notes_req[0].lower()
+    assert len(osv.parse_lockfile(npm_file)[0]) == 2
+    assert osv.parse_lockfile(cargo_file)[0][0] == {"package": {"name": "serde", "ecosystem": "crates.io"}, "version": "1.0.215"}
+
+    # Force Python 3.10 fallback TOML parser path and verify uv.lock skips virtual local project
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    uv_coords, _ = osv.parse_lockfile(uv_file)
+    assert uv_coords == [{"package": {"name": "jinja2", "ecosystem": "PyPI"}, "version": "2.4.1"}]
+    monkeypatch.delitem(sys.modules, "tomllib", raising=False)
+
+    def _lock_post(url: str, payload: dict, *, query: str):
+        if url.endswith("/v1/querybatch"):
+            res = []
+            for q in payload["queries"]:
+                if q["package"]["name"] == "jinja2":
+                    res.append({"vulns": [{"id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z"}]})
+                else:
+                    res.append({})
+            return json.dumps({"results": res}), None
+        return "{}", None
+
+    def _lock_get(url: str, *, query: str):
+        if "GHSA-462w-v97r-4m45" in url:
+            return json.dumps({"id": "GHSA-462w-v97r-4m45", "summary": "Jinja2 escape", "aliases": ["CVE-2019-10906"]}), None
+        return json.dumps({"status": "OK", "total": 0, "data": []}), None
+
+    monkeypatch.setenv("PROVISO_DB", str(tmp_path / "cli_lock.db"))
+    with use_transport(_OsvTransport(get_handler=_lock_get, post_handler=_lock_post)):
+        rc = main(["--json", "osv", "--lockfile", str(req_file), "--no-epss"])
+        assert rc == EXIT_HIT
+        cli_hit = json.loads(capsys.readouterr().out)
+        assert cli_hit["results"][0]["meta"]["package"] == {"ecosystem": "PyPI", "name": "jinja2", "version": "2.4.1"}
+
+        rc_clean = main(["--json", "osv", "--lockfile", str(cargo_file), "--no-epss"])
+        assert rc_clean == EXIT_VERIFIED_ABSENCE
+        capsys.readouterr()
+
+        # Symlink lockfile fails closed
+        sym = tmp_path / "sym_req.txt"
+        sym.symlink_to(req_file)
+        assert main(["--json", "osv", "--lockfile", str(sym)]) == EXIT_ACCESS_BLOCKER
+        capsys.readouterr()
+
+    # MCP lockfile outside allowed roots refuses with AccessBlocker(FORBIDDEN)
+    outside = Path("/etc/hosts")
+    with Store(tmp_path / "mcp_osv.db") as mst:
+        mlim = limits.Limiter(mst)
+        mlim.wait_for_spacing = False
+        refused = mcp_server.call_mcp_tool(
+            "proviso_search",
+            {"source": "osv", "query": "", "options": {"lockfile": str(outside)}},
+            store=mst,
+            limiter=mlim,
+        )
+        assert refused["isError"] is False
+        ref_body = json.loads(refused["content"][0]["text"])
+        assert ref_body["outcome"] == "AccessBlocker"
+        assert ref_body["mechanism"] == "http-403"
+
+
+def test_investigate_cve_and_ghsa_pivots_and_conformance(tmp_path, monkeypatch):
+    """extract + investigate detect CVE & GHSA pivots and dispatch to osv.by_id / kev.search."""
+    ids = extract.identifiers("Advisory GHSA-jfh8-c2jp-5v3q (CVE-2021-44228) affected Log4j.")
+    assert "CVE-2021-44228" in ids["cve"]
+    assert "GHSA-jfh8-c2jp-5v3q" in ids["ghsa"]
+
+    def _get(url: str, *, query: str):
+        if "services.nvd.nist.gov" in url:
+            return json.dumps({
+                "totalResults": 1,
+                "vulnerabilities": [{"cve": {"id": "CVE-2021-44228", "descriptions": [{"lang": "en", "value": "Log4Shell"}]}}],
+            }), None
+        if "known_exploited_vulnerabilities" in url:
+            return json.dumps({
+                "title": "CISA KEV",
+                "vulnerabilities": [{
+                    "cveID": "CVE-2021-44228",
+                    "vendorProject": "Apache",
+                    "product": "Log4j",
+                    "vulnerabilityName": "Log4Shell RCE",
+                    "dateAdded": "2021-12-10",
+                    "dueDate": "2021-12-24",
+                    "knownRansomwareCampaignUse": "Known",
+                }],
+            }), None
+        if "GHSA-jfh8-c2jp-5v3q" in url or "CVE-2021-44228" in url:
+            return json.dumps({
+                "id": "GHSA-jfh8-c2jp-5v3q",
+                "summary": "Remote code injection in Log4j",
+                "aliases": ["CVE-2021-44228"],
+            }), None
+        return json.dumps({"status": "OK", "total": 0, "data": []}), None
+
+    with Store(tmp_path / "inv.db") as st, use_transport(_OsvTransport(get_handler=_get)):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        rep = investigate.run_investigation(
+            "CVE-2021-44228",
+            sources=["kev"],
+            store=st,
+            limiter=lim,
+            use_cache=False,
+        )
+        rep_ghsa = investigate.run_investigation(
+            "GHSA-jfh8-c2jp-5v3q",
+            sources=["osv"],
+            store=st,
+            limiter=lim,
+            use_cache=False,
+        )
+
+    assert "CVE-2021-44228" in rep["pivots"]["cve"]
+    assert "osv:id:CVE-2021-44228" in rep["pivot_outcomes"]
+    assert rep["pivot_outcomes"]["osv:id:CVE-2021-44228"]["outcome"] == "Hit"
+    assert "GHSA-jfh8-c2jp-5v3q" in rep_ghsa["pivots"]["ghsa"]
+    assert "CVE-2021-44228" in rep_ghsa["pivots"]["cve"]
+    assert rep_ghsa["pivot_outcomes"]["kev:cve:CVE-2021-44228"]["outcome"] == "Hit"
+
+    assert "osv" in {s.name for s in registry.all_specs()}
+    chk = conformance.check_source("osv")
+    assert chk["passed"] is True, chk["errors"]
+    assert chk["entry_points"] == ["osv.search", "osv.by_id"]

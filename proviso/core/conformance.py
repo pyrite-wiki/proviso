@@ -305,6 +305,13 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
             "0.28.1": [{"upload_time_iso_8601": "2025-11-01T10:00:00Z"}],
         },
     }),
+    "osv.by_id": json.dumps({
+        "id": "GHSA-jfh8-c2jp-5v3q",
+        "summary": "Remote code injection in Log4j",
+        "aliases": ["CVE-2021-44228"],
+        "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"}],
+        "published": "2021-12-10T00:00:00Z",
+    }),
     "rest.query": json.dumps({
         "count": 1,
         "results": [{"title": "Probe Dataset", "name": "probe-dataset", "notes": "Probe summary"}],
@@ -409,6 +416,7 @@ def iter_fetch_modules() -> list[object]:
     from ..sources import sec as sec_src
     from ..sources import gleif as gleif_src
     from ..sources import packages as pkg_src
+    from ..sources import osv as osv_src
     from ..sources import fara as fara_src
     from ..sources import icij as icij_src
     from ..sources import brokers as brok_src
@@ -420,7 +428,7 @@ def iter_fetch_modules() -> list[object]:
     from ..engines import web as web_src
 
     targets: list[object] = [
-        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, pkg_src, sx_src, web_src,
+        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, pkg_src, osv_src, sx_src, web_src,
         fara_src, icij_src, brok_src, soc_src, wb_src, crt_src, epa_src,
     ]
     for mod_name, mod in list(sys.modules.items()):
@@ -610,6 +618,9 @@ def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
             elif spec.name == "packages":
                 from ..sources import packages
                 out = packages.search("httpx", registry="pypi", store=s_live, limiter=L_live, use_cache=False)
+            elif spec.name == "osv":
+                from ..sources import osv
+                out = osv.search("jinja2", ecosystem="PyPI", version="2.4.1", store=s_live, limiter=L_live, use_cache=False)
             elif spec.canary_query and spec.run is not None:
                 out = spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
             else:
@@ -721,17 +732,42 @@ class _FixtureTransport:
                         },
                     }
                 }), None
-        if self.label == "packages.search" and not self.positive:
+        if "api.first.org/data/v1/epss" in url:
+            return json.dumps({
+                "status": "OK",
+                "status-code": 200,
+                "total": 1,
+                "data": [{"cve": "CVE-2021-44228", "epss": "0.999990000", "percentile": "1.000000000", "date": "2026-12-01"}],
+            }), None
+        if self.label in ("packages.search", "osv.by_id") and not self.positive:
             return None, AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[source], errored={source: "404"}),
                 mechanism=Blocker.NOT_FOUND,
                 url=url,
-                detail="conformance test: HTTP 404 package not found",
+                detail="conformance test: HTTP 404 not found",
             )
         return _fixture_body(self.spec, self.label, positive=self.positive, url=url), None
 
     def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
+        if "api.osv.dev" in url:
+            if url.endswith("/v1/querybatch"):
+                if self.positive:
+                    return json.dumps({
+                        "results": [{"vulns": [{"id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z"}]}]
+                    }), None
+                return json.dumps({"results": [{}]}), None
+            if url.endswith("/v1/query"):
+                if self.positive:
+                    return json.dumps({
+                        "vulns": [{
+                            "id": "GHSA-462w-v97r-4m45",
+                            "summary": "Jinja2 sandbox escape via string formatting",
+                            "aliases": ["CVE-2019-10906"],
+                            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"}],
+                        }]
+                    }), None
+                return "{}", None
         if "api.usaspending.gov" in url:
             from ..sources import usaspending as us_src
             if "count" in url:

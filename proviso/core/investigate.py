@@ -54,6 +54,8 @@ _UEI_RE = re.compile(_extract.IDENTIFIERS["uei"])
 _LEI_RE = re.compile(_extract.IDENTIFIERS["lei"])
 _AWARD_RE = re.compile(_extract.IDENTIFIERS["federal_award"])
 _DOCKET_RE = re.compile(_extract.IDENTIFIERS["docket"])
+_CVE_RE = re.compile(_extract.IDENTIFIERS["cve"], re.I)
+_GHSA_RE = re.compile(_extract.IDENTIFIERS["ghsa"], re.I)
 _DOMAIN_SUFFIX_GOV = (".gov", ".mil", "sec.gov", "courtlistener.com", "usaspending.gov",
                       "sam.gov", "propublica.org", "efile.fara.gov", "icij.org")
 
@@ -354,6 +356,7 @@ def extract_pivots(
     outcomes: dict[str, Outcome],
     *,
     seed_domain: str | None = None,
+    seed_query: str | None = None,
 ) -> dict[str, list[str]]:
     """Extract deduplicated entity identifiers from completed `Hit` results."""
     pivots: dict[str, list[str]] = {
@@ -365,11 +368,18 @@ def extract_pivots(
         "fara_reg_numbers": [],
         "dockets": [],
         "domains": [],
+        "cve": [],
+        "ghsa": [],
     }
     if seed_domain:
         dom = _normalize_domain(seed_domain)
         if dom:
             _add_unique(pivots["domains"], dom)
+    if seed_query:
+        for m in _CVE_RE.finditer(seed_query):
+            _add_unique(pivots["cve"], m.group(0).upper())
+        for m in _GHSA_RE.finditer(seed_query):
+            _add_unique(pivots["ghsa"], "GHSA-" + m.group(0)[5:].lower())
 
     for out in outcomes.values():
         if not isinstance(out, Hit):
@@ -433,6 +443,26 @@ def extract_pivots(
                 lei_tok = m.group(0).upper()
                 if _extract.is_valid_lei(lei_tok):
                     _add_unique(pivots["lei"], lei_tok)
+            if meta.get("cve_id"):
+                _add_unique(pivots["cve"], str(meta["cve_id"]).strip().upper())
+            for c_tok in meta.get("cves") or []:
+                _add_unique(pivots["cve"], str(c_tok).strip().upper())
+            for a_tok in meta.get("aliases") or []:
+                sa = str(a_tok).strip()
+                if _CVE_RE.fullmatch(sa):
+                    _add_unique(pivots["cve"], sa.upper())
+                elif _GHSA_RE.fullmatch(sa):
+                    _add_unique(pivots["ghsa"], "GHSA-" + sa[5:].lower())
+            if meta.get("id"):
+                sid = str(meta["id"]).strip()
+                if _CVE_RE.fullmatch(sid):
+                    _add_unique(pivots["cve"], sid.upper())
+                elif _GHSA_RE.fullmatch(sid):
+                    _add_unique(pivots["ghsa"], "GHSA-" + sid[5:].lower())
+            for m in _CVE_RE.finditer(blob):
+                _add_unique(pivots["cve"], m.group(0).upper())
+            for m in _GHSA_RE.finditer(blob):
+                _add_unique(pivots["ghsa"], "GHSA-" + m.group(0)[5:].lower())
 
     return pivots
 
@@ -587,9 +617,9 @@ def run_investigation(
             on_task_done=_on_primary if progress_cb is not None else None,
         )
 
-        pivots = extract_pivots(outcomes, seed_domain=clean_domain or None)
+        pivots = extract_pivots(outcomes, seed_domain=clean_domain or None, seed_query=query)
 
-        from ..sources import crtsh, exclusions, gleif, nonprofit, sec
+        from ..sources import crtsh, exclusions, gleif, kev, nonprofit, osv, sec
 
         pivot_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = []
         for ein in pivots["ein"][:3]:
@@ -641,6 +671,32 @@ def run_investigation(
                     f"crtsh:domain:{dom}",
                     lambda s, l, dom=dom: crtsh.search(
                         dom, limit=limit, store=s, limiter=l, use_cache=use_cache
+                    ),
+                ))
+        already_osv_ids: set[str] = set()
+        if "osv" in outcomes and isinstance(outcomes["osv"], Hit):
+            for r in outcomes["osv"].results:
+                if (r.meta or {}).get("id"):
+                    already_osv_ids.add(str(r.meta["id"]).upper())
+        for adv_id in (pivots["cve"] + pivots["ghsa"])[:3]:
+            if adv_id.upper() not in already_osv_ids:
+                pivot_tasks.append((
+                    f"osv:id:{adv_id}",
+                    lambda s, l, adv_id=adv_id: osv.by_id(
+                        adv_id, store=s, limiter=l, use_cache=use_cache
+                    ),
+                ))
+        already_kev_cves: set[str] = set()
+        if "kev" in outcomes and isinstance(outcomes["kev"], Hit):
+            for r in outcomes["kev"].results:
+                if (r.meta or {}).get("cve_id"):
+                    already_kev_cves.add(str(r.meta["cve_id"]).upper())
+        for cve_id in pivots["cve"][:3]:
+            if cve_id.upper() not in already_kev_cves:
+                pivot_tasks.append((
+                    f"kev:cve:{cve_id}",
+                    lambda s, l, cve_id=cve_id: kev.search(
+                        cve_id=cve_id, limit=limit, store=s, limiter=l, use_cache=use_cache
                     ),
                 ))
 
