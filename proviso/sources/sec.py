@@ -21,11 +21,10 @@ SEC fair-access discipline:
 from __future__ import annotations
 
 import json
-import os
 import re
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 
-from ..core.http import SEC_DEFAULT_UA as DEFAULT_UA, fetch, sec_user_agent, using_placeholder_sec_ua
+from ..core.http import fetch, sec_user_agent, using_placeholder_sec_ua
 from ..core.limits import Limiter
 from ..core.results import AccessBlocker, Blocker, Coverage, Hit, Outcome, Result, VerifiedAbsence
 from ..core.source import (
@@ -124,7 +123,7 @@ def _parse_efts(body: str, query: str, store: Store | None) -> list[Result]:
         elif cik_int and adsh_nodash:
             url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{adsh_nodash}/{adsh}-index.htm"
         else:
-            url = f"https://www.sec.gov/edgar/searchedgar/companysearch"
+            url = "https://www.sec.gov/edgar/searchedgar/companysearch"
 
         rid = f"{SOURCE}:efts:{hit_id or adsh}"
         if store is not None:

@@ -214,6 +214,20 @@ CREATE TABLE IF NOT EXISTS jobs (
     payload TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
     result TEXT
 );
+CREATE TABLE IF NOT EXISTS safety_calibrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL,
+    url TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    raw_sha256 TEXT NOT NULL,
+    extracted_sha256 TEXT,
+    mechanical_flags TEXT NOT NULL,
+    classifier_trace TEXT,
+    human_verdict TEXT NOT NULL,
+    operator_note TEXT,
+    decided_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_safety_cal_sha ON safety_calibrations(raw_sha256);
 """
 
 
@@ -288,7 +302,7 @@ def looks_degenerate(rows) -> bool:
     return False
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 
 class Store:
@@ -747,6 +761,8 @@ class Store:
         `gates.open_gate` and `browser.fetch` -- which drifted independently.
         """
         url = (payload or {}).get("url")
+        gate_type = str((payload or {}).get("gate_type") or "captcha")
+        capture_id = str((payload or {}).get("capture_id") or "")
         now = time.time()
         token = uuid.uuid4().hex[:12]
         self.conn.execute("BEGIN IMMEDIATE")
@@ -754,8 +770,11 @@ class Store:
             if url and state == "awaiting_human":
                 row = self.conn.execute(
                     "SELECT token, payload FROM jobs WHERE source=? AND state=? "
-                    "AND json_extract(payload, '$.url')=? ORDER BY created_at LIMIT 1",
-                    (source, state, url)).fetchone()
+                    "AND json_extract(payload, '$.url')=? "
+                    "AND COALESCE(json_extract(payload, '$.gate_type'), 'captcha')=? "
+                    "AND COALESCE(json_extract(payload, '$.capture_id'), '')=? "
+                    "ORDER BY created_at LIMIT 1",
+                    (source, state, url, gate_type, capture_id)).fetchone()
                 if row:
                     # Refresh updated_at so the queue reflects renewed interest,
                     # but keep the ORIGINAL token: anything already holding it stays valid.
@@ -808,6 +827,88 @@ class Store:
         else:
             rows = self.conn.execute("SELECT token FROM jobs ORDER BY created_at").fetchall()
         return [self.get_job(r[0]) for r in rows]
+
+    # ---- safety calibrations (Layer 4/5 human provenance log) ------------
+    def record_safety_calibration(
+        self,
+        *,
+        token: str,
+        url: str,
+        capture_id: str,
+        raw_sha256: str,
+        extracted_sha256: str | None,
+        mechanical_flags: dict,
+        classifier_trace: dict | None,
+        human_verdict: str,
+        operator_note: str = "",
+    ) -> int:
+        now = time.time()
+        cur = self.conn.execute(
+            "INSERT INTO safety_calibrations "
+            "(token, url, capture_id, raw_sha256, extracted_sha256, mechanical_flags, "
+            "classifier_trace, human_verdict, operator_note, decided_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                token,
+                url,
+                capture_id,
+                raw_sha256,
+                extracted_sha256,
+                json.dumps(mechanical_flags or {}),
+                json.dumps(classifier_trace) if classifier_trace is not None else None,
+                human_verdict,
+                operator_note or "",
+                now,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def get_safety_calibration(self, raw_sha256: str) -> dict | None:
+        if not raw_sha256:
+            return None
+        row = self.conn.execute(
+            "SELECT id, token, url, capture_id, raw_sha256, extracted_sha256, "
+            "mechanical_flags, classifier_trace, human_verdict, operator_note, decided_at "
+            "FROM safety_calibrations WHERE raw_sha256=? ORDER BY decided_at DESC, id DESC LIMIT 1",
+            (raw_sha256,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "token": row[1],
+            "url": row[2],
+            "capture_id": row[3],
+            "raw_sha256": row[4],
+            "extracted_sha256": row[5],
+            "mechanical_flags": json.loads(row[6]) if row[6] else {},
+            "classifier_trace": json.loads(row[7]) if row[7] else None,
+            "human_verdict": row[8],
+            "operator_note": row[9] or "",
+            "decided_at": row[10],
+        }
+
+    def list_safety_calibrations(self, limit: int = 50) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT id, token, url, capture_id, raw_sha256, extracted_sha256, "
+            "human_verdict, operator_note, decided_at "
+            "FROM safety_calibrations ORDER BY decided_at DESC, id DESC LIMIT ?",
+            (max(1, int(limit or 50)),),
+        ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "token": r[1],
+                "url": r[2],
+                "capture_id": r[3],
+                "raw_sha256": r[4],
+                "extracted_sha256": r[5],
+                "human_verdict": r[6],
+                "operator_note": r[7] or "",
+                "decided_at": r[8],
+            }
+            for r in rows
+        ]
 
     def prune(
         self,

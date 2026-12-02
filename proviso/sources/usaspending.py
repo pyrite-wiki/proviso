@@ -38,7 +38,7 @@ from typing import Any
 
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe, RateLimited,
-                            Result, absence_meta, replay_cached, verified_absence)
+                            Result, verified_absence)
 from ..core.source import RecognizedEmpty, Unanswerable, json_rows, run_source
 from ..core.store import Store, cache_key, open_store
 

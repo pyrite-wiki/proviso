@@ -110,7 +110,7 @@ def test_cli_and_mcp_pack_filtering(monkeypatch, capsys):
     monkeypatch.setenv("PROVISO_ENABLED_PACKS", "all")
     assert main(["--json", "sources", "--pack", "courts-legal"]) == 0
     courts = json.loads(capsys.readouterr().out)
-    assert {s["name"] for s in courts} == {"courtlistener", "fedreg", "oscn"}
+    assert {s["name"] for s in courts} == {"courtlistener", "fedreg"}
 
     assert main(["sources", "--brief", "--pack", "us-state-local"]) == 0
     brief_txt = capsys.readouterr().out
@@ -136,9 +136,8 @@ def test_plugin_api_exports_complete():
 
 
 def test_custom_plugin_args_conformance_cli_and_mcp(tmp_path, monkeypatch, capsys):
-    from proviso import cli
-    from proviso.core import conformance, investigate
-    from proviso.core.results import Blocker, Coverage, Hit, Probe, Result
+    from proviso.core import conformance
+    from proviso.core.results import Result
 
     seen_calls: list[dict] = []
 

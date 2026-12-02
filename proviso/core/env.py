@@ -187,3 +187,18 @@ def check_cancelled() -> None:
     ev = cancel_event_var.get()
     if ev is not None and ev.is_set():
         raise RequestCancelled("Request cancelled")
+
+
+def as_bool(v: object, default: bool = False) -> bool:
+    """Coerce flexible CLI/MCP/string boolean option values safely."""
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("false", "0", "no", "off", ""):
+            return False
+        if s in ("true", "1", "yes", "on"):
+            return True
+    return bool(v)

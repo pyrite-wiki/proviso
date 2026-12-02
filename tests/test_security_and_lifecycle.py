@@ -24,7 +24,6 @@ from proviso.core import gateui
 from proviso.core import http as http_mod
 from proviso.core import pdf as pdf_mod
 from proviso.core import registry
-from proviso.core import source as source_mod
 from proviso.core import store as store_mod
 from proviso.core.results import AccessBlocker, Blocker, Hit, VerifiedAbsence
 from proviso.sources import arcgis, socrata
@@ -46,7 +45,13 @@ def test_builtin_specs_split_and_reexported():
     assert registry.SOURCE_OPTIONS is builtin_specs.SOURCE_OPTIONS
     assert registry.PACK_DESCRIPTIONS is builtin_specs.PACK_DESCRIPTIONS
     assert registry.SOURCE_PACKS is builtin_specs.SOURCE_PACKS
-    assert len(registry.BUILTIN_SPECS) == 27
+    built = builtin_specs.build_builtin_specs(
+        registry.SourceSpec, registry.Arg, registry.QueryArg, registry.ConformanceProbe
+    )
+    assert len(registry.BUILTIN_SPECS) == len(built)
+    builtin_names = {s.name for s in registry.BUILTIN_SPECS}
+    assert {"sec", "gleif", "exclusions", "sanctions"} <= builtin_names
+    assert "oscn" not in builtin_names
     # Core extract and MCP server do not pull cli on module import.
     extract_src = Path(extract_mod.__file__).read_text()
     mcp_src = Path(mcp_server.__file__).read_text()

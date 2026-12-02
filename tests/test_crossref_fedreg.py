@@ -11,8 +11,7 @@ import tempfile
 
 from proviso.core import http as core_http
 from proviso.core.limits import Limiter
-from proviso.core.results import (AccessBlocker, Hit, RateLimited,
-                                         VerifiedAbsence)
+from proviso.core.results import (AccessBlocker, Hit, VerifiedAbsence)
 from proviso.core.store import Store
 from proviso.sources import crossref as cr
 from proviso.sources import federal_register as fr

@@ -18,7 +18,7 @@ from proviso.core import investigate as core_investigate
 from proviso.core.bulk import bulk_lock
 from proviso.core.limits import Limiter
 from proviso.core.registry import all_specs, get_spec
-from proviso.core.results import Coverage, GateType, Hit, Probe, Result
+from proviso.core.results import Coverage, Hit, Probe, Result
 from proviso.core.store import Store, open_store
 
 

@@ -237,7 +237,7 @@ def _run_source_with_store(
     transport=None,
 ):
     from .http import DEFAULT_TRANSPORT, Transport, active_transport, fetch as http_fetch, use_transport
-    from .results import AccessBlocker, Blocker
+    from .results import Blocker
 
     eff_tx = transport if transport is not None else active_transport()
     tx_cm = (

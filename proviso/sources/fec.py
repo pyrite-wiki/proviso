@@ -45,7 +45,6 @@ search already warns about.
 from __future__ import annotations
 
 import io
-import os
 import re
 import sqlite3
 import time

@@ -37,6 +37,7 @@ from .core.limits import Limiter, POLICIES
 from .core.registry import (
     all_specs,
     available_optional_plugins,
+    disabled_optional_plugin,
     enabled_packs,
     get_spec,
     known_packs,
@@ -89,22 +90,20 @@ PROTOCOL_VERSION = "2025-03-26"
 
 MCP_INSTRUCTIONS = (
     "proviso is an evidentiary public-records research server. Follow this contract strictly:\n"
-    "1. Five typed Outcomes (every Outcome returns with isError=false via `outcome`): "
-    "`Hit` (records found), `VerifiedAbsence` (bounded zero-result proof), `AccessBlocker` "
-    "(403/404/WAF/SPA/bad-id -- NEVER an absence), `RateLimited` (budget/429/incomplete coverage "
-    "-- check `proviso_limits`, do not tight-loop), and `AwaitingHuman` (CAPTCHA/login gate with "
-    "`resume_token`; inspect via `proviso_gate_get`).\n"
-    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (exact query string + params; "
-    "`exact_match_supported=false` means token/fuzzy match) bounded by `not_searched` and `caveats`. "
-    "Never state an unqualified negative.\n"
+    "1. Six Outcomes (all return with isError=false via `outcome`): `Hit`, `VerifiedAbsence` "
+    "(bounded zero-result proof), `AccessBlocker` (403/404/WAF/SPA/bad-id -- NEVER absence), "
+    "`RateLimited` (check `proviso_limits`, do not loop), `AwaitingHuman` (`resume_token`; inspect "
+    "via `proviso_gate_get`), and `Held` (safety quarantine with redacted flags + `resume_token`; "
+    "STOP for human review in `proviso gate ui` -- never bypass or self-approve).\n"
+    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (`exact_match_supported=false` "
+    "means fuzzy) bounded by `not_searched` and `caveats`. Never state an unqualified negative.\n"
     "3. Counts & phrases: cite `total_matches` only when present (`counts=true`), never `len(results)` "
     "trimmed by `limit`. Pass `options={\"exact\": true}` (or quote `'\"Phrase\"'`) on `sec`/`courtlistener`.\n"
-    "4. Discovery & bulk: call `proviso_sources(source=...)` before passing `options`; check `bulk_ready` "
-    "(`proviso_investigate` skips cold bulk sources unless `include_cold_bulk=true` or warmed via "
-    "`proviso bulk warm`). Toggle optional packs with `proviso_pack_manage`, configure SEC contact info with "
-    "`proviso config set contact-email`, and log friction via `proviso_feedback`.\n"
+    "4. Discovery & bulk: call `proviso_sources(source=...)` before `options`; check `bulk_ready` "
+    "(`proviso_investigate` skips cold bulk unless `include_cold_bulk=true` or `proviso bulk warm`). "
+    "Use `proviso_pack_manage` for optional packs and `proviso_feedback` to log friction.\n"
     "5. Verbatim extraction: use `proviso_extract` for quotes/IDs/PDFs (check `provenance.source==\"ocr\"`). "
-    "Never bypass walls. Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
+    "Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
 )
 
 MCP_RESOURCES: tuple[tuple[str, str, str, str], ...] = (
@@ -182,7 +181,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_search",
-            "description": "Search one registered source or plugin and return a typed Outcome (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman).",
+            "description": "Search one registered source or plugin and return a typed Outcome (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, Held).",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -226,7 +225,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_extract",
-            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman) with isError=false.",
+            "description": "Fetch a URL or local text/HTML/PDF file with shared rate-limit accounting and extract grep matches, identifiers, tables, or readable text. On walls, rate limits, safety quarantines, or CAPTCHA gates, returns a typed Outcome (AccessBlocker, RateLimited, AwaitingHuman, Held) with isError=false.",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -240,6 +239,16 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "max_chars": {"type": "integer", "default": _extract.DEFAULT_EXTRACT_MAX_CHARS, "description": "Max text characters to return (0 for unlimited). Truncation sets truncated=true and total_chars."},
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
+                    "safety_policy": {
+                        "type": "string",
+                        "enum": ["auto", "strict", "off"],
+                        "default": "auto",
+                        "description": "Safety quarantine policy for hidden/adversarial text (default: auto).",
+                    },
+                    "resume_token": {
+                        "type": "string",
+                        "description": "SAFETY_REVIEW gate resume_token after human approval via `proviso gate ui` or `proviso gate review`.",
+                    },
                 },
             },
         },
@@ -277,7 +286,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                 "properties": {
                     "state": {
                         "type": "string",
-                        "enum": ["awaiting_human", "done", "cancelled", "all"],
+                        "enum": ["awaiting_human", "done", "cancelled", "rejected", "all"],
                         "default": "awaiting_human",
                         "description": "Filter by gate state (default: awaiting_human).",
                     },
@@ -427,6 +436,7 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
             else:
                 for key_field in (
                     "detail",
+                    "reason",
                     "mechanism",
                     "source",
                     "retry_after_s",
@@ -434,6 +444,9 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                     "url",
                     "resume_token",
                     "instructions",
+                    "archive_ref",
+                    "mechanical_flags",
+                    "classifier_trace",
                 ):
                     if out_d.get(key_field) not in (None, ""):
                         entry[key_field] = out_d[key_field]
@@ -475,6 +488,23 @@ def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
         brief = bool(args.get("brief", False))
         sp = get_spec(str(src), include_optional=include_optional)
         if sp is None:
+            disabled = disabled_optional_plugin(str(src))
+            if disabled is not None:
+                pack = disabled["pack"]
+                return _text_result(
+                    {
+                        "error": (
+                            f"Source {src!r} belongs to the optional {pack!r} pack (currently disabled). "
+                            f"Call proviso_pack_manage(pack={pack!r}, enable=True) to enable it, "
+                            "run `proviso plugin enable " + pack + "`, or pass include_optional=True to inspect its schema."
+                        ),
+                        "source": disabled["name"],
+                        "pack": pack,
+                        "disabled": True,
+                        "enable_tool": "proviso_pack_manage",
+                    },
+                    is_error=True,
+                )
             return _text_result({"error": f"Unknown source {src!r}"}, is_error=True)
         return _text_result(sp.to_brief_dict() if brief else sp.to_dict())
     brief = bool(args.get("brief", True))
@@ -600,6 +630,8 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         ocr_pages=ocr_pages,
         http_fetch=_http.fetch,
         read_pdf_fn=_pdf.read_with_outcome,
+        safety_policy=str(args.get("safety_policy") or "auto"),
+        resume_token=str(args["resume_token"]) if args.get("resume_token") else None,
     )
     if res.get("file_not_found"):
         return _text_result({"error": f"File not found: {target}"}, is_error=True)
@@ -640,18 +672,36 @@ def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
     return _text_result({"limits": rows})
 
 
+def _sanitize_job_for_mcp(job: dict[str, Any]) -> dict[str, Any]:
+    """Strip unredacted quarantine previews before returning safety-review jobs to MCP agents."""
+    from .core.safety import redact_mechanical_flags
+
+    out = dict(job)
+    payload = out.get("payload")
+    if isinstance(payload, dict) and payload.get("gate_type") == "safety-review":
+        sanitized = dict(payload)
+        sanitized["mechanical_checks"] = sanitized.get("redacted_mechanical_flags") or redact_mechanical_flags(
+            sanitized.get("mechanical_checks")
+        )
+        sanitized.pop("extracted_preview", None)
+        out["payload"] = sanitized
+    return out
+
+
 def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None = None) -> dict[str, Any]:
     params = dict(args or {})
     state = str(params.get("state") or "awaiting_human").strip().lower()
-    if state not in ("awaiting_human", "done", "cancelled", "all"):
-        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, or all."}, is_error=True)
+    if state not in ("awaiting_human", "done", "cancelled", "rejected", "all"):
+        return _text_result({"error": f"Invalid state {state!r}; expected awaiting_human, done, cancelled, rejected, or all."}, is_error=True)
     source = str(params.get("source") or "").strip() or None
     if store is None and not db_location().path.is_file():
         return _text_result({"gates": []})
     if store is None:
         with Store() as tmp_store:
-            return _text_result({"gates": _gates.list_gates(tmp_store, state=state, source=source)})
-    return _text_result({"gates": _gates.list_gates(store, state=state, source=source)})
+            gates = [_sanitize_job_for_mcp(g) for g in _gates.list_gates(tmp_store, state=state, source=source)]
+            return _text_result({"gates": gates})
+    gates = [_sanitize_job_for_mcp(g) for g in _gates.list_gates(store, state=state, source=source)]
+    return _text_result({"gates": gates})
 
 
 def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[str, Any]:
@@ -667,7 +717,7 @@ def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[
         job = store.get_job(token)
     if not job:
         return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
-    return _text_result(job)
+    return _text_result(_sanitize_job_for_mcp(job))
 
 
 def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
@@ -1121,14 +1171,20 @@ def serve_stdio(
                 if tool_name in _STORE_TOOLS:
                     call_store, call_limiter = _ensure_inline_store()
 
-                def _inline_progress(progress: int, total: int, message_text: str) -> None:
-                    if progress_token is None:
+                def _inline_progress(
+                    progress: int,
+                    total: int,
+                    message_text: str,
+                    *,
+                    _ptok: str | int | None = progress_token,
+                ) -> None:
+                    if _ptok is None:
                         return
                     _send_inline({
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",
                         "params": {
-                            "progressToken": progress_token,
+                            "progressToken": _ptok,
                             "progress": progress,
                             "total": total,
                             "message": message_text,

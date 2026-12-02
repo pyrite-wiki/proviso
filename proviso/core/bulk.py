@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import sqlite3
 import threading
 import time
@@ -43,7 +42,6 @@ from .http import (
     get_pooled_client,
     is_blocked_private_url,
     retry_after_seconds,
-    use_transport,
 )
 from .limits import Limiter
 from .results import (
@@ -77,11 +75,12 @@ BULK_ENV_VARS: dict[str, tuple[str, ...]] = {
     "icij": ("PROVISO_ICIJ_DIR",),
     "brokers": ("PROVISO_BROKERS_DIR",),
     "fec": ("PROVISO_FEC_CACHE", "PROVISO_FEC_DIR"),
+    "exclusions": ("PROVISO_EXCLUSIONS_DIR",),
 }
 INVESTIGATE_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij")
-ALL_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij", "brokers", "fec")
+ALL_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij", "brokers", "fec", "exclusions")
 _BROKER_STATES: tuple[str, ...] = ("CA", "VT", "TX", "OR")
-_SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu")
+_SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu", "uk", "un")
 _FEC_FILES: frozenset[str] = frozenset({"cm", "pas2", "oth"})
 
 
@@ -571,6 +570,37 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
             base["bulk_ready"] = bool(complete_ts)
             if complete_ts:
                 base["bulk_indexed_at"] = max(complete_ts)
+        elif source == "exclusions":
+            row_cnt = 0
+            if _ro_table_exists(conn, "sam_exclusions"):
+                row_cnt = int(conn.execute("SELECT COUNT(*) FROM sam_exclusions").fetchone()[0] or 0)
+            file_row = None
+            if _ro_table_exists(conn, "exclusions_indexed_files"):
+                file_row = conn.execute(
+                    "SELECT indexed_at, entity_count, sha256, filename FROM exclusions_indexed_files WHERE dataset_key = ?",
+                    ("exclusions",),
+                ).fetchone()
+            if file_row and int(file_row[1] or 0) > 0:
+                ts = float(file_row[0])
+                cnt = max(int(file_row[1] or 0), row_cnt)
+                base["bulk_ready"] = True
+                base["bulk_indexed_at"] = ts
+                base["datasets"] = {
+                    "exclusions": {
+                        "ready": True,
+                        "indexed_at": ts,
+                        "entity_count": cnt,
+                        "sha256": file_row[2],
+                        "filename": file_row[3],
+                    }
+                }
+            elif "exclusions" in meta_rows and row_cnt > 0:
+                ts, rc = meta_rows["exclusions"]
+                base["bulk_ready"] = True
+                base["bulk_indexed_at"] = ts
+                base["datasets"] = {"exclusions": {"ready": True, "indexed_at": ts, "entity_count": max(rc, row_cnt)}}
+            else:
+                base["datasets"] = {"exclusions": {"ready": False, "indexed_at": None, "entity_count": row_cnt}}
     except sqlite3.Error:
         return base
     finally:
@@ -666,6 +696,16 @@ def warm_bulk_source(
                             break
                     if err is not None:
                         break
+            finally:
+                conn.close()
+        elif src == "exclusions":
+            from ..sources import exclusions as excl_src
+            conn = excl_src.conn_for(cache_dir)
+            try:
+                _ok, err = excl_src.ensure_indexed(
+                    conn, root, active_limiter,
+                    force_refresh=refresh, query="warm:exclusions", progress_cb=progress_cb,
+                )
             finally:
                 conn.close()
 

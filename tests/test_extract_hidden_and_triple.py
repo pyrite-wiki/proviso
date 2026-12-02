@@ -9,7 +9,7 @@ import types
 import pytest
 
 from proviso import cli
-from proviso.core import archive, browser, extract
+from proviso.core import archive, extract
 from proviso.core.limits import Limiter
 from proviso.core.store import Store
 
@@ -100,6 +100,7 @@ def test_hidden_text_vectors_stripped_from_all_outputs(
             want_ids=True,
             want_tables=True,
             want_text=True,
+            safety_policy="off",
         )
 
     payload = res["payload"]

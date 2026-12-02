@@ -1,7 +1,14 @@
 """The gate worklist page. Kept apart from the server so the markup stays legible."""
 from __future__ import annotations
 
+import base64
 import html
+import json
+from pathlib import Path
+
+from .archive import default_archive_path
+
+_ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
 
 def _safe_url(u: str) -> str:
@@ -133,26 +140,50 @@ async function hand(token, text, source){
 function wire(card){
   const token = card.dataset.token;
   const drop = card.querySelector('.drop');
-  drop.addEventListener('paste', e => {
-    e.preventDefault();
-    hand(token, (e.clipboardData||window.clipboardData).getData('text'), 'paste');
-  });
-  ['dragenter','dragover'].forEach(n => drop.addEventListener(n, e => {
-    e.preventDefault(); drop.classList.add('over');
-  }));
-  ['dragleave','drop'].forEach(n => drop.addEventListener(n, e => {
-    e.preventDefault(); drop.classList.remove('over');
-  }));
-  drop.addEventListener('drop', async e => {
-    const f = e.dataTransfer.files[0];
-    if (f) hand(token, await f.text(), 'file:' + f.name);
-  });
-  card.querySelector('.pick').addEventListener('click', () => {
+  if (drop){
+    drop.addEventListener('paste', e => {
+      e.preventDefault();
+      hand(token, (e.clipboardData||window.clipboardData).getData('text'), 'paste');
+    });
+    ['dragenter','dragover'].forEach(n => drop.addEventListener(n, e => {
+      e.preventDefault(); drop.classList.add('over');
+    }));
+    ['dragleave','drop'].forEach(n => drop.addEventListener(n, e => {
+      e.preventDefault(); drop.classList.remove('over');
+    }));
+    drop.addEventListener('drop', async e => {
+      const f = e.dataTransfer.files[0];
+      if (f) hand(token, await f.text(), 'file:' + f.name);
+    });
+  }
+  const pick = card.querySelector('.pick');
+  if (pick) pick.addEventListener('click', () => {
     const i = document.createElement('input');
     i.type = 'file'; i.accept = '.html,.htm,.txt';
     i.onchange = async () => { if (i.files[0]) hand(token, await i.files[0].text(), 'file:' + i.files[0].name); };
     i.click();
   });
+  async function submitReview(verdict){
+    const noteEl = card.querySelector('.review-note');
+    const note = noteEl ? noteEl.value : '';
+    const v = card.querySelector('.verdict');
+    v.className = 'verdict ok'; v.textContent = 'Recording review\u2026';
+    const r = await fetch('/review', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({token, verdict, note})
+    });
+    const d = await r.json();
+    v.className = 'verdict ' + (d.ok ? 'ok' : 'bad');
+    v.textContent = d.message;
+    if (d.ok){
+      card.dataset.done = '1';
+      card.querySelectorAll('button,input').forEach(el => el.setAttribute('disabled',''));
+    }
+  }
+  const app = card.querySelector('.approve-btn');
+  if (app) app.addEventListener('click', () => submitReview('approve'));
+  const rej = card.querySelector('.reject-btn');
+  if (rej) rej.addEventListener('click', () => submitReview('reject'));
   const dis = card.querySelector('.dismiss');
   if (dis) dis.addEventListener('click', async () => {
     const r = await fetch('/cancel', {
@@ -209,8 +240,11 @@ def render(gates: list[dict]) -> str:
 
 def _card(g: dict) -> str:
     e = html.escape
-    dupe = (f'<span class="dupe">solve once · clears {len(g["also"]) + 1}</span>'
-            if g["also"] else "")
+    also = g.get("also") or []
+    dupe = (f'<span class="dupe">solve once · clears {len(also) + 1}</span>'
+            if also else "")
+    if g.get("gate") == "safety-review":
+        return _safety_card(g, dupe)
     return f"""
 <article class="gate" data-token="{e(g['token'])}">
   <div class="gate-top">
@@ -237,6 +271,89 @@ def _card(g: dict) -> str:
       </div>
       <p class="hint">No clipboard? <button class="linkish pick" type="button">choose a saved file</button> · <button class="linkish dismiss" type="button">dismiss gate</button>.</p>
     </div>
+  </div>
+  <div class="verdict" role="status" aria-live="polite"></div>
+</article>"""
+
+
+def _safety_card(g: dict, dupe: str) -> str:
+    e = html.escape
+    mc = g.get("mechanical_checks") or {}
+    spans = mc.get("quarantined_spans") or []
+    span_lines: list[str] = []
+    for sp in spans[:10]:
+        if not isinstance(sp, dict):
+            continue
+        mech = str(sp.get("mechanism") or "?")
+        tag = str(sp.get("tag") or "?")
+        chars = sp.get("chars") or 0
+        sha = str(sp.get("sha256") or "")[:12]
+        prev = str(sp.get("preview") or "")
+        span_lines.append(f"[{mech} · {tag} · {chars} chars · sha256={sha}]\n{prev}")
+    spans_block = "\n---\n".join(span_lines) if span_lines else "(no hidden spans recorded)"
+
+    cls_trace = g.get("classifier_trace")
+    cls_block = json.dumps(cls_trace, indent=2) if cls_trace else "(classifier disabled / not run)"
+    ext_prev = str(g.get("extracted_preview") or "")[:2000] or "(empty extracted text)"
+
+    arch_ref = g.get("archive_ref") or {}
+    shot_html = ""
+    shot_obj = arch_ref.get("screenshot") if isinstance(arch_ref.get("screenshot"), dict) else None
+    if shot_obj and shot_obj.get("path"):
+        try:
+            sp_path = Path(str(shot_obj["path"]))
+            arch_root = default_archive_path(announce=False).resolve()
+            resolved = sp_path.resolve()
+            if (
+                not sp_path.is_symlink()
+                and resolved.is_relative_to(arch_root)
+                and resolved.suffix.lower() in _ALLOWED_IMAGE_SUFFIXES
+                and resolved.is_file()
+                and resolved.stat().st_size <= 2 * 1024 * 1024
+            ):
+                b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
+                suf = resolved.suffix.lower()
+                mime = (
+                    "image/jpeg" if suf in (".jpg", ".jpeg") else ("image/webp" if suf == ".webp" else "image/png")
+                )
+                shot_html = (
+                    f'<p class="hint">Rendered screenshot snapshot:</p>'
+                    f'<img src="data:{mime};base64,{e(b64)}" alt="Captured page screenshot" '
+                    f'style="max-width:100%;border:1px solid var(--rule);margin-top:8px">'
+                )
+        except OSError:
+            shot_html = ""
+
+    raw_sha = str(g.get("raw_sha256") or "")[:16]
+    ext_sha = str(g.get("extracted_sha256") or "")[:16]
+    return f"""
+<article class="gate" data-token="{e(g['token'])}" data-gate="safety-review">
+  <div class="gate-top">
+    <p class="seeking">{e(g['seeking'])}{dupe}</p>
+    <span class="age">parked {e(g['age'])}</span>
+  </div>
+  <dl class="meta">
+    <div><dt>Source</dt><dd class="mono">{e(g['source'])}</dd></div>
+    <div><dt>Gate</dt><dd>{e(g['gate'])}</dd></div>
+    <div><dt>Capture ID</dt><dd class="mono">{e(str(g.get('capture_id') or '-'))}</dd></div>
+    <div><dt>Token</dt><dd class="mono">{e(g['token'])}</dd></div>
+    <div><dt>Raw / Extracted SHA-256</dt><dd class="mono">{e(raw_sha or '-')} / {e(ext_sha or '-')}</dd></div>
+    <div><dt>URL / Target</dt><dd class="mono">{e(str(g.get('url') or ''))}</dd></div>
+  </dl>
+  <div style="margin-top:16px">
+    <p class="hint"><strong>Quarantined Hidden Spans (escaped verbatim):</strong></p>
+    <pre class="mono" style="white-space:pre-wrap;border:1px solid var(--rule);padding:10px;background:var(--paper)">{e(spans_block)}</pre>
+    <p class="hint"><strong>Bidirectional Classifier Trace:</strong></p>
+    <pre class="mono" style="white-space:pre-wrap;border:1px solid var(--rule);padding:10px;background:var(--paper)">{e(cls_block)}</pre>
+    <p class="hint"><strong>Stripped Extracted Text Preview:</strong></p>
+    <pre class="mono" style="white-space:pre-wrap;border:1px solid var(--rule);padding:10px;background:var(--paper)">{e(ext_prev)}</pre>
+    {shot_html}
+  </div>
+  <div style="margin-top:14px">
+    <input class="review-note" type="text" placeholder="Optional operator calibration note"
+           style="width:100%;padding:8px;border:1px solid var(--rule);font:inherit;margin-bottom:10px">
+    <button class="btn approve-btn" type="button">Approve &amp; Release Stripped Text</button>
+    <button class="btn ghost reject-btn" type="button" style="margin-left:8px">Reject (Confirm Adversarial)</button>
   </div>
   <div class="verdict" role="status" aria-live="polite"></div>
 </article>"""

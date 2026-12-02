@@ -46,6 +46,7 @@ class GateType(str, Enum):
     PAYMENT = "payment"                # minutes, needs authorization
     RECORDS_REQUEST = "records-request" # weeks
     PHONE_CALL = "phone-call"          # days
+    SAFETY_REVIEW = "safety-review"    # human quarantine review for suspect captures
 
 
 @dataclass
@@ -346,6 +347,22 @@ class AwaitingHuman(Outcome):
     url: str = ""
     resume_token: str = ""
     capture: list[str] = field(default_factory=list)  # what to bring back
+
+
+@dataclass
+class Held(Outcome):
+    """Retrieved, archived, and SHA-256 hashed, but quarantined by a safety check.
+
+    Claim nothing until human review approves or rejects the capture via
+    `proviso gate ui` or `proviso gate review <token>`.
+    """
+    url: str = ""
+    reason: str = ""
+    archive_ref: dict[str, Any] = field(default_factory=dict)
+    mechanical_flags: dict[str, Any] = field(default_factory=dict)
+    classifier_trace: dict[str, Any] | None = None
+    resume_token: str = ""
+    instructions: str = ""
 
 
 def verified_absence(query: str, coverage: Coverage, searched: str,

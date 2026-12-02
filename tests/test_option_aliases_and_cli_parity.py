@@ -5,7 +5,6 @@ import argparse
 import json
 
 from proviso import cli, mcp_server
-from proviso.core import http as core_http
 from proviso.core.builtin_specs import SOURCE_OPTIONS, build_builtin_specs
 from proviso.core.limits import Limiter
 from proviso.core.registry import SourceSpec
@@ -205,8 +204,14 @@ def test_mcp_cli_option_aliases_end_to_end(tmp_path, monkeypatch, capsys):
                 "INSERT INTO sanctions_aliases (list_name, entity_id, alias_name, norm_name, is_primary) "
                 "VALUES ('ofac', '1', 'INTELLEXA SA', 'intellexa', 1)"
             )
-            conn.execute("INSERT INTO sanctions_indexed_files VALUES ('ofac', 1700000000.0, 1, 1)")
-            conn.execute("INSERT INTO sanctions_indexed_files VALUES ('eu', 1700000000.0, 1, 0)")
+            conn.execute(
+                "INSERT INTO sanctions_indexed_files (list_name, indexed_at, entity_count, alias_count) "
+                "VALUES ('ofac', 1700000000.0, 1, 1)"
+            )
+            conn.execute(
+                "INSERT INTO sanctions_indexed_files (list_name, indexed_at, entity_count, alias_count) "
+                "VALUES ('eu', 1700000000.0, 1, 0)"
+            )
             conn.commit()
         monkeypatch.setenv("PROVISO_SANCTIONS_DIR", str(bulk_sanc))
         r_sanc = mcp_server.call_mcp_tool(

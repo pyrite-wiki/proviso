@@ -1,8 +1,5 @@
 """PDF reading: exact by default, OCR only when there is no text to lose."""
-import pathlib
-import tempfile
 
-import pytest
 
 from proviso.core import pdf
 

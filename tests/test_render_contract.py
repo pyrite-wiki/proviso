@@ -78,7 +78,6 @@ def test_limit_above_result_count_changes_nothing(capsys):
 
 def test_limit_is_spelled_the_same_on_every_listing_source():
     """Learning the flag six times cost a round-trip per source."""
-    import argparse
     import contextlib
     import io
     for cmd in ("news", "courtlistener", "propublica", "web", "usaspending",
@@ -91,7 +90,6 @@ def test_limit_is_spelled_the_same_on_every_listing_source():
 
 def test_upstream_flag_names_still_work():
     """--rows and --per-page are in field commands already; keep them working."""
-    import argparse
     import contextlib
     import io
     for cmd, alias in (("crossref", "--rows"), ("fedreg", "--per-page")):

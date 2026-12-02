@@ -1,11 +1,11 @@
 # proviso: Per-Source Reference & Known Traps
 
-Concise usage, epistemic limits, and real-world traps for all **27 built-in sources** and **5 optional source-pack sources** (`plugin enable <pack>`).
+Concise usage, epistemic limits, and real-world traps for all **28 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
 
 ## Contents
-- Federal Contracts & Solicitations (`usaspending`, `samgov`)
-- Courts & Federal Rules (`courtlistener`, `oscn`, `fedreg`)
-- Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `nonprofit`, `sanctions`, `icij`)
+- Federal Contracts, Solicitations & Exclusions (`usaspending`, `samgov`, `exclusions`)
+- Courts & Federal Rules (`courtlistener`, `fedreg`)
+- Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `gleif`, `nonprofit`, `sanctions`, `icij`)
 - Politics, Lobbying & Influence (`fec`, `lda`, `fara`, `propublica`)
 - Environment, Health, Consumer & Cyber (`epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers`)
 - Discovery & Generic Drivers (`web`, `news`, `gdelt`, `crossref`, `openalex`, `wayback`, `socrata`, `arcgis`)
@@ -29,6 +29,10 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 - **Flags:** `samgov <query> --active-only --type p`, `samgov --detail <opp_id>`, `samgov --attachments <opp_id> --download`.
 - **Traps & rules:** Covers pre-award RFPs, RFIs, Sources Sought, and sole-source J&As missing from `usaspending`. Executed contract awards live on `usaspending`. Unquoted queries token-match across notice text; quote a solicitation number (PIID) before claiming absence. Entity-registration detail pages are JS SPAs and not covered here.
 
+### `exclusions` (SAM.gov Federal Debarment & Suspension Exclusions; `counts: true`)
+- **Flags:** `exclusions "Acme Corp" --include-inactive`, `exclusions --uei VG1HDQR1Y1P5`, `exclusions --cage 4ZVJ2 --exact`, `--agency GSA`, `--classification firm|individual|vessel|special`, `--live-api`, `--refresh`.
+- **Traps & rules:** Local bulk SQLite index (`PROVISO_EXCLUSIONS_DIR` or `~/.proviso/exclusions_bulk/`) of GSA Public Exclusions V2 extracts, with optional live v4 API fallback (`SAM_API_KEY` sent strictly via `X-Api-Key`). Public extracts omit SSN/TIN on `Individual` rows; verify middle name, city/state, and excluding agency. Excludes state debarment lists, HHS OIG LEIE, and OFAC/EU financial sanctions (`proviso sanctions`).
+
 ### `propublica` (ProPublica Federal Ethics Disclosures; `counts: true`)
 - **Flags:** `propublica <query> --limit`.
 - **Traps & rules:** Covers ProPublica's Trump-era / federal financial-disclosure index only; does not cover current congressional STOCK Act filings on Clerk/Senate portals.
@@ -48,10 +52,6 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 - **Flags:** `fedreg <query> --type rule|proposed|notice|presidential --agency <slug> --from YYYY-MM-DD --to YYYY-MM-DD --page --per-page`.
 - **Traps & rules:** Results are relevance-ranked across ~20 rows per page (`total_matches` carries the real corpus count, not `len(results)`). HTTP 404 is treated as 0 results and explained in `VerifiedAbsence.caveats`. Excludes underlying public comment dockets on `regulations.gov`.
 
-### `oscn` (Oklahoma State Courts Network; `counts: true`)
-- **Flags:** `oscn --county tulsa --lname Smith --fname Jane --year 2020`, `oscn --case CF-2013-00001 --county tulsa`, `--list-counties`.
-- **Traps & rules:** Browser/Cloudflare-gated HTML portal; strict session budget (8/30min). Covers Oklahoma district courts hosted on OSCN only.
-
 ---
 
 ## Corporate Filings, Lobbying, Campaign Finance & Sanctions
@@ -59,6 +59,10 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 ### `sec` (SEC EDGAR EFTS & submissions; `counts: true` when quoted)
 - **Flags:** `sec '"Exact Phrase"' --forms 10-K,10-Q,8-K --entity <cik_or_name> --from YYYY-MM-DD --to YYYY-MM-DD`, `sec --company <name_or_ticker> --forms 8-K`, `sec --cik <cik>`.
 - **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). Direct `sec.gov` fetches require `PROVISO_CONTACT_EMAIL` / `PROVISO_SEC_UA` (default `bob@example.com` works out of the box, set your own real contact email for heavy usage). Excludes private companies and pre-2001 paper filings.
+
+### `gleif` (GLEIF Global LEI Index & Level 2 Hierarchy; `counts: true`)
+- **Flags:** `gleif CoreCivic --country US --exact --page 1`, `gleif --lei 5493001KJTIIGC8Y1R12`, `gleif --children 5493001KJTIIGC8Y1R12 --ultimate-children`, `--bic <BIC>`, `--isin <ISIN>`.
+- **Traps & rules:** Unquoted name queries use `filter[fulltext]`; pass `--exact` (or quote) for `filter[entity.legalName]`. LEIs are mandatory primarily for capital-markets/derivatives counterparties and optional for domestic operating LLCs — absence of an LEI does NOT mean corporate non-existence. `LAPSED` registration status only indicates missed annual renewal, not dissolution. Level 2 parent lookups capture accounting-consolidating parents and report exceptions (`NATURAL_PERSONS`, `NO_KNOWN_PERSON`).
 
 ### `lda` (U.S. Senate Lobbying Disclosure LD-1/LD-2; `counts: true`)
 - **Flags:** `lda --client "Purdue Pharma" --registrant "Firm" --year 2008 --bill "H.R. 2994" --limit`.
@@ -76,9 +80,9 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 - **Flags:** `nonprofit "Donors Trust" --state NE --page 1`, `nonprofit --ein 52-2166327 --year 2024`.
 - **Traps & rules:** Name searches are fuzzy and prone to multi-EIN collisions (`entity_caveat` lists distinct EINs). Verify by EIN with `nonprofit --ein`. Public 990s redact Schedule B donor lists and report grants made (Schedule I), not grants received.
 
-### `sanctions` (OFAC SDN + EU Consolidated Financial Sanctions; `counts: true`)
-- **Flags:** `sanctions "Intellexa" --list ofac|eu|all --exact --threshold 0.85 --refresh --cache-dir --limit`.
-- **Traps & rules:** Local bulk SQLite index (`PROVISO_SANCTIONS_CACHE` / `PROVISO_SANCTIONS_DIR`) with optional FTS5 trigram pre-filtering. Hits carry `exact_match` vs `possible_match` (Jaro-Winkler >= 0.85). Neither list expands OFAC's 50% ownership rule for unnamed subsidiaries, nor UK OFSI / UN sanctions directly.
+### `sanctions` (OFAC SDN + EU + UK FCDO + UN Consolidated Lists; `counts: true`)
+- **Flags:** `sanctions "Intellexa" --list ofac|eu|uk|un|all --exact --threshold 0.85 --refresh --cache-dir --limit` (comma-separated lists supported, e.g. `--list uk,un`).
+- **Traps & rules:** Local bulk SQLite index (`PROVISO_SANCTIONS_CACHE` / `PROVISO_SANCTIONS_DIR`) with optional FTS5 trigram pre-filtering across OFAC SDN, EU Consolidated Financial Sanctions, UK FCDO Sanctions List, and UN Security Council Consolidated List. Hits carry `exact_match` vs `possible_match` (Jaro-Winkler >= 0.85) and per-list `source_date` / `sha256` freshness metadata. Does not automatically expand OFAC's 50% ownership rule for unnamed subsidiaries (cross-reference with `gleif` / `icij`).
 
 ### `icij` (ICIJ Offshore Leaks Bulk SQLite; `counts: false`)
 - **Flags:** `icij <query> --type entity|officer|intermediary|all --jurisdiction <str> --dataset <str> --refresh --cache-dir --limit`.
@@ -158,7 +162,8 @@ proviso plugin enable federal-open-data
 proviso plugin enable vendor-docs
 ```
 
-- **`us-state-local` source pack (`driver: arcgis` / `socrata`):**
+- **`us-state-local` source pack (`driver: rest` / `arcgis` / `socrata`):**
+  - `oscn` (`oscn --county tulsa --lname Smith --fname Jane --year 2020`, `oscn --case CF-2013-00001 --county tulsa`, `--list-counties`; `counts: true`): Oklahoma State Courts Network district/appellate dockets (Cloudflare-gated HTML portal; strict 8/30min session budget; non-OSCN municipal/federal Oklahoma courts excluded).
   - `montana_cadastral`: Montana Statewide Cadastral Parcel Registry (`OwnerName` ArcGIS FeatureServer; unrecorded deeds/non-MT parcels excluded).
   - `nyc_contracts`: NYC Open Data City Record / procurement contracts Socrata dataset.
   - `chicago_contracts`: City of Chicago Department of Procurement Services contracts Socrata dataset.

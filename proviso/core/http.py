@@ -10,7 +10,6 @@ import contextlib
 import contextvars
 from dataclasses import dataclass, field
 import ipaddress
-import os
 from pathlib import Path
 import re
 import shutil

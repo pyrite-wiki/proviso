@@ -25,7 +25,7 @@ from bs4 import BeautifulSoup
 from ..core.archive import archive
 from ..core.http import fetch
 from ..core.limits import Limiter
-from ..core.results import AccessBlocker, Blocker, Coverage, Hit, RateLimited, Result
+from ..core.results import Blocker, Result
 from ..core.source import RecognizedEmpty, Unanswerable, run_source
 from ..core.store import Store, open_store
 
@@ -177,6 +177,7 @@ def search(query: str, *, active_only: bool = False, notice_type: str | None = N
                 "GSA eBuy-only task order RFQs not cross-posted to public SAM.gov",
                 "classified or national-security-exempt procurements",
                 "SAM.gov entity-registration detail pages (JS-only SPA; use `browser` tier)",
+                "federal debarment and suspension exclusions (use `proviso exclusions`)",
             ],
             caveats=([] if exact else [
                 "UNQUOTED query: SAM.gov matches keywords across notice text. "

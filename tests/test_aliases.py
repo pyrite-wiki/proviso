@@ -34,9 +34,15 @@ def test_every_proviso_variable_in_the_source_has_an_alias():
             continue
         found |= set(re.findall(r"PROVISO_[A-Z0-9_]+", py.read_text()))
     # PROVISO_DB / PROVISO_ARCHIVE: legacy names live in store.resolve_location.
-    # PROVISO_FEEDBACK / PROVISO_CONFIG_FILE are new in Proviso: evidence-search had no such variables.
+    # PROVISO_FEEDBACK / PROVISO_CONFIG_FILE / PROVISO_EXCLUSIONS_* are new in Proviso: evidence-search had no such variables.
     missing = found - set(ENV_ALIASES) - {
-        "PROVISO_DB", "PROVISO_ARCHIVE", "PROVISO_FEEDBACK", "PROVISO_CONFIG_FILE",
+        "PROVISO_DB",
+        "PROVISO_ARCHIVE",
+        "PROVISO_FEEDBACK",
+        "PROVISO_CONFIG_FILE",
+        "PROVISO_EXCLUSIONS_DIR",
+        "PROVISO_EXCLUSIONS_URL",
+        "PROVISO_SAFETY_CLASSIFIER",
     }
     assert not missing, f"no EVIDENCE_* alias decided for {sorted(missing)}"
 
@@ -88,7 +94,7 @@ def test_old_limits_variable_changes_policy_end_to_end(monkeypatch, capsys):
     monkeypatch.setenv("EVIDENCE_SEARCH_LIMITS", "courtlistener = 7/min")
     pol, origin = effective_policy("courtlistener")[:2]
     assert origin == "PROVISO_LIMITS"
-    assert [w for w in pol.windows][0][1] == 7
+    assert next(iter(pol.windows))[1] == 7
     assert "EVIDENCE_SEARCH_LIMITS is deprecated; use PROVISO_LIMITS" in capsys.readouterr().err
 
 
@@ -265,7 +271,7 @@ def test_default_beat_keyword_on_spec_from_manifest(capsys):
 
 def test_sdk_sourcespec_beat_keyword(capsys):
     from proviso.plugin_api import SourceSpec
-    base = dict(name="n", policy_name="n", summary="s", corpus="c")
+    base = {"name": "n", "policy_name": "n", "summary": "s", "corpus": "c"}
     spec = SourceSpec(**base, beat="oldpack")
     assert spec.pack == "oldpack"
     err = capsys.readouterr().err

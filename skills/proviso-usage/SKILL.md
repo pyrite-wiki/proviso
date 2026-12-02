@@ -1,6 +1,6 @@
 ---
 name: proviso-usage
-description: Operate proviso — the federated primary-record research client with typed outcomes (Hit / VerifiedAbsence / AccessBlocker / RateLimited / AwaitingHuman) over 27 built-in and 5 optional source-pack public, legal, regulatory, corporate, scholarly, and open-data sources. Use when research needs a court docket, federal contract/grant/solicitation, SEC/FEC/LDA/FARA/990 filing, sanctions check, verbatim page extraction via `extract` (instead of LLM paraphrase), or a defensible bounded negative (`VerifiedAbsence`).
+description: Operate proviso — the federated primary-record research client with typed outcomes (Hit / VerifiedAbsence / AccessBlocker / RateLimited / AwaitingHuman / Held) over 28 built-in and 6 optional source-pack public, legal, regulatory, corporate, scholarly, and open-data sources. Use when research needs a court docket, federal contract/grant/solicitation/exclusion, SEC/FEC/LDA/FARA/990/GLEIF filing, sanctions check, verbatim page extraction via `extract` (instead of LLM paraphrase), or a defensible bounded negative (`VerifiedAbsence`).
 ---
 
 # proviso-usage
@@ -22,6 +22,7 @@ An empty JSON array `[]` cannot distinguish "nothing exists" from "blocked, rate
 | `AccessBlocker` | `12` | **Blocked, not absent:** HTTP 403/404, Cloudflare, Turnstile, JS-only SPA, or wrong identifier format. Record the `mechanism` and claim nothing about existence. |
 | `RateLimited` | `13` | **Tooling-limited, not content-exhausted:** budget exhausted, shared HTTP 429 block, or incomplete coverage. Retry later; never report as absence. |
 | `AwaitingHuman` | `14` | Human challenge queued (`$CS gate ui`) with a `resume_token`. |
+| `Held` | `15` | **Safety quarantine:** hidden-text / adversarial capture held behind `SAFETY_REVIEW`; raw payload redacted. Human approves/rejects in `$CS gate ui` or `$CS gate review <token>` before releasing stripped text (`$CS extract <target> --resume-token <token>`). |
 
 Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local data, `70` internal failure) indicate a tool error, never an empirical negative.
 
@@ -29,9 +30,9 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 
 1. **Read `ASKED` (or `asked` in JSON):** Exact-phrase semantics depend on quoting (`"..."`) on `courtlistener` and `sec`, and are unsupported (`FUZZY`) on sources like `web`, `fedreg`, `nonprofit`, `crossref`, `gdelt`. A `VerifiedAbsence` on `"Mercer"` does not exclude `"Merser"`.
 2. **Know which sources produce real counts:**
-   - **Real countable totals (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `nonprofit`, `epa`, `openfda`, `cfpb`, `brokers`, `socrata`, `arcgis`; plus `courtlistener` and `sec` **only when quoted**.
+   - **Real countable totals (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `exclusions`, `gleif`, `nonprofit`, `epa`, `openfda`, `cfpb`, `brokers`, `socrata`, `arcgis`; plus `courtlistener` and `sec` **only when quoted**.
    - **Uncountable / fuzzy (`counts: false`):** `icij`, `crossref`, `web`, `news`, `gdelt`, `wayback` (truncated CDX cap), plus optional `docs`. Cite `total_matches` only when the source reports it cleanly; when trimmed by `--limit` without a corpus total, the CLI prints `N of M fetched (trimmed by --limit; corpus total not reported)`.
-3. **Read coverage & entity caveats:** Inspect `coverage` (`queried` / `responsive` / `errored`) and `entity_caveat` warnings (`usaspending`, `fec`, `nonprofit`, `sec`, `sanctions` `possible_match` vs `exact_match`).
+3. **Read coverage & entity caveats:** Inspect `coverage` (`queried` / `responsive` / `errored`) and `entity_caveat` warnings (`usaspending`, `fec`, `nonprofit`, `sec`, `sanctions` / `exclusions` `possible_match` vs `exact_match`).
 
 ## Core CLI & MCP Workflows
 
@@ -39,7 +40,7 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 
 - **Health & config check:** `$CS doctor` (keys, extraction binaries `pdftotext`/`tesseract`, SQLite DB size, contact email config, plugin errors).
 - **SEC & polite-pool identity:** `$CS config set contact-email <email>` (persists `0600` `~/.proviso/config.json` without creating `store.db`).
-- **Local bulk indexes (`fara`, `sanctions`, `icij`, `brokers`, `fec`):** `$CS bulk status` (read-only) and `$CS bulk warm` (pre-warms `fara`, `sanctions`, `icij`; `investigate` skips cold bulk indexes safely as `ColdBulkSkipped` unless warmed or passed `--include-cold-bulk`).
+- **Local bulk indexes (`fara`, `sanctions`, `icij`, `brokers`, `fec`, `exclusions`):** `$CS bulk status` (read-only) and `$CS bulk warm` (pre-warms `fara`, `sanctions`, `icij`, `exclusions`; `investigate` skips cold bulk indexes safely as `ColdBulkSkipped` unless warmed or passed `--include-cold-bulk`).
 - **Maintenance:** `$CS store prune --calls-older-than 7d --vacuum` to reclaim old ledger timestamps and cache space.
 - **Inspect sources & options before querying:**
   - `$CS sources --brief` (compact table of active sources)
@@ -48,7 +49,7 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 - **Optional source packs (`us-state-local`, `federal-open-data`, `vendor-docs`):** These are opt-in to keep the default CLI/MCP tool list focused:
   ```bash
   $CS plugin list --available              # inspect optional source packs (enabled/disabled)
-  $CS plugin enable us-state-local        # enable montana_cadastral, nyc_contracts, chicago_contracts
+  $CS plugin enable us-state-local        # enable oscn, montana_cadastral, nyc_contracts, chicago_contracts
   $CS plugin enable vendor-docs           # enable llms.txt vendor docs index (docs)
   $CS plugin disable us-state-local       # disable when no longer needed
   ```
@@ -63,6 +64,8 @@ $CS investigate "CoreCivic" --include-cold-bulk               # include cold bul
 $CS usaspending "Booz Allen Hamilton" --count                 # real federal contract total
 $CS usaspending "GEO Group" --agency ICE --sum                # obligated dollar sum across pages
 $CS samgov "detention" --active-only                          # pre-award solicitations, RFIs, J&As
+$CS exclusions "Acme Corp"                                    # SAM.gov Federal Debarment & Suspension registry
+$CS gleif "CoreCivic" --exact                                 # GLEIF Global LEI & parent hierarchy
 $CS courtlistener '"CoreCivic"' --type r                      # quoted phrase for real docket count
 $CS courtlistener "Purdue Pharma" --exact                     # auto-quote multi-word phrase on CourtListener
 $CS courtlistener --docket dcd:1:26-cv-01352                  # full docket entries + Last Updated bound
@@ -73,7 +76,7 @@ $CS fedreg "immigration detention" --type rule                # Federal Register
 $CS lda --client "Purdue Pharma" --year 2008                  # Senate LD-1/LD-2 filings (1999-present)
 $CS fec --committee "Purdue" --cycles 2006,2008               # bulk SQLite FEC committees & PAC transfers
 $CS nonprofit --ein 52-2166327 --year 2024                    # ProPublica IRS Form 990 filings
-$CS sanctions "Intellexa" --exact                             # OFAC SDN + EU Consolidated bulk index
+$CS sanctions "Intellexa" --exact                             # OFAC SDN + EU + UK FCDO + UN bulk index
 $CS fara --country "El Salvador"                              # DOJ FARA foreign principals & registrants
 $CS socrata "Vendor" --domain data.cityofnewyork.us --dataset abcd-1234
 $CS arcgis "Holdings LLC" --layer-url https://.../FeatureServer/0 --field OwnerName
@@ -81,7 +84,7 @@ $CS record <record_id> --fields title,award_amount            # inspect cached f
 $CS --json web "query" | jq '.results[].url'
 ```
 
-See [references/sources.md](references/sources.md) for per-source syntax, traps, and caveats across all 27 built-in sources and 5 optional source-pack sources.
+See [references/sources.md](references/sources.md) for per-source syntax, traps, and caveats across all 28 built-in sources and 6 optional source-pack sources.
 
 ### 3. Rate Limits & Global Flags
 

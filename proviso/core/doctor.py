@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import platform
 import re
 import shutil
@@ -46,6 +45,7 @@ _BULK_SOURCES = (
     ("sanctions", ("PROVISO_SANCTIONS_CACHE", "PROVISO_SANCTIONS_DIR")),
     ("icij", ("PROVISO_ICIJ_DIR",)),
     ("brokers", ("PROVISO_BROKERS_DIR",)),
+    ("exclusions", ("PROVISO_EXCLUSIONS_DIR",)),
 )
 
 

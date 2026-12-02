@@ -95,6 +95,16 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "type": "alias for notice_type",
         "page": "int page number (default: 1)",
     },
+    "exclusions": {
+        "uei": "12-char SAM Unique Entity ID for exact exclusion lookup",
+        "cage": "5-char CAGE/NCAGE code filter",
+        "agency": "excluding agency code (e.g. GSA, DOD, HHS)",
+        "classification": "firm | individual | vessel | special",
+        "include_inactive": "bool — include terminated/expired historical exclusions",
+        "exact": "bool — exact normalized name/alias match only (disable fuzzy scoring)",
+        "live_api": "bool — query SAM.gov v4 Exclusions API directly using SAM_API_KEY",
+        "refresh": "bool — force re-download of GSA Public V2 exclusions extract",
+    },
     "nonprofit": {
         "ein": "9-digit EIN for exact IRS Form 990 lookup",
         "year": "int tax year filter for ein lookup",
@@ -115,11 +125,22 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "page": "int page number (default: 1)",
     },
     "sanctions": {
-        "list_choice": "all | ofac | eu (alias: list)",
+        "list_choice": "all | ofac | eu | uk | un (or comma-separated, alias: list)",
         "list": "alias for list_choice",
         "exact": "bool — exact normalized name/alias match only",
         "threshold": "float similarity threshold for possible_match (default: 0.85)",
-        "refresh": "bool — force re-download of bulk CSVs",
+        "refresh": "bool — force re-download of bulk CSVs/XMLs",
+    },
+    "gleif": {
+        "lei": "20-char ISO 17442 LEI for direct Level 1 + Level 2 hierarchy lookup",
+        "parents": "bool — include Level 2 direct/ultimate parent lookups with --lei (default: True)",
+        "children": "20-char LEI to list direct/ultimate consolidated subsidiaries",
+        "ultimate_children": "bool — with --children, query /ultimate-children instead of /direct-children",
+        "bic": "exact BIC/SWIFT code filter",
+        "isin": "exact ISIN securities code filter",
+        "country": "2-letter ISO 3166 legal-address country filter (e.g. US, GB)",
+        "exact": "bool — use exact filter[entity.legalName] instead of fulltext search",
+        "page": "int page number (default: 1)",
     },
     "fara": {
         "principal": "foreign principal name filter",
@@ -215,12 +236,12 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
 PACK_DESCRIPTIONS: dict[str, str] = {
     "discovery": "General web, news RSS/artlist, web archives, and scholarly literature",
     "vendor-docs": "Optional llms.txt vendor documentation indexes (e.g. Claude Code, Claude API)",
-    "federal-procurement": "U.S. federal contracts, IDVs, modifications, and SAM.gov pre-award notices",
+    "federal-procurement": "U.S. federal contracts, IDVs, modifications, SAM.gov pre-award notices, and contractor exclusions",
     "federal-open-data": "Federal open-data catalogs, CKAN portals, and cross-agency dataset indices",
-    "corporate-finance": "SEC filings, IRS Form 990 nonprofits, sanctions screening, and offshore leaks",
+    "corporate-finance": "SEC filings, GLEIF LEI corporate hierarchies, IRS Form 990 nonprofits, sanctions screening, and offshore leaks",
     "politics-influence": "FEC campaign finance, Senate lobbying, DOJ FARA, and executive disclosures",
-    "courts-legal": "Federal/state court dockets and Federal Register rules, notices, and executive orders",
-    "us-state-local": "State/municipal Socrata & ArcGIS portals, cadastral parcels, and data-broker registries",
+    "courts-legal": "Federal court dockets and Federal Register rules, notices, and executive orders",
+    "us-state-local": "State court dockets, Socrata & ArcGIS portals, cadastral parcels, and data-broker registries",
     "environment-health": "EPA ECHO environmental compliance and FDA medical-device/drug recalls",
     "consumer-cyber": "CFPB consumer complaints, CISA KEV advisories, and Certificate Transparency logs",
 }
@@ -235,8 +256,10 @@ SOURCE_PACKS: dict[str, str] = {
     "openalex": "discovery",
     "usaspending": "federal-procurement",
     "samgov": "federal-procurement",
+    "exclusions": "federal-procurement",
     "datagov_catalog": "federal-open-data",
     "sec": "corporate-finance",
+    "gleif": "corporate-finance",
     "nonprofit": "corporate-finance",
     "sanctions": "corporate-finance",
     "icij": "corporate-finance",
@@ -246,7 +269,7 @@ SOURCE_PACKS: dict[str, str] = {
     "propublica": "politics-influence",
     "courtlistener": "courts-legal",
     "fedreg": "courts-legal",
-    "oscn": "courts-legal",
+    "oscn": "us-state-local",
     "socrata": "us-state-local",
     "arcgis": "us-state-local",
     "brokers": "us-state-local",
@@ -374,44 +397,6 @@ def build_builtin_specs(
             run=_r._run_web,
             conformance_probes=(
                 _P("web.search", "probe", options={"provider": "brave"}, env={"BRAVE_API_KEY": "conformance-test-key"}),
-            ),
-        ),
-        _spec(
-            name="oscn",
-            policy_name="oscn",
-            summary="Oklahoma State Courts Network (OSCN) dockets and party search",
-            cli_help="Oklahoma State Courts Network",
-            corpus="OSCN dockets for the requested Oklahoma county/court and year filter.",
-            not_searched=(
-                "non-OSCN Oklahoma municipal courts",
-                "sealed or expunged records",
-                "federal courts in Oklahoma (N.D./E.D./W.D. Okla. — use `courtlistener`)",
-            ),
-            caveats=(
-                "Party search matches the indexed spelling only; check maiden names or spelling variants separately.",
-            ),
-            exact_match_supported=True,
-            counts=True,
-            tier=5,
-            query_arg=_Q("query", "none"),
-            limit_default=None,
-            trim_emit_limit=False,
-            args=(
-                _A(
-                    "--county",
-                    aliases=("court",),
-                    help="Oklahoma county lowercased, no spaces (caddo, oklahoma, tulsa, rogermills) or an appellate db (oksc/okca/okcr). --list-counties to see all 77.",
-                    option_help="Oklahoma county name (e.g. oklahoma, tulsa, caddo; default: oklahoma)",
-                ),
-                _A("--lname", option_help="party last name (falls back to query when omitted)"),
-                _A("--fname", option_help="party first name"),
-                _A("--year", type=int, option_help="4-digit filing year"),
-                _A("--case", option_help="exact case number lookup (e.g. CJ-2024-123)"),
-                _A("--list-counties", action="store_true", cli_only=True, help="print valid db= values"),
-            ),
-            run=_r._run_oscn,
-            conformance_probes=(
-                _P("oscn.search", "", options={"county": "caddo", "lname": "Probe"}),
             ),
         ),
         _spec(
@@ -836,6 +821,7 @@ def build_builtin_specs(
                 "awarded contracts and task orders (use `usaspending`)",
                 "classified or national-security-exempt procurements",
                 "SAM.gov entity-registration details (JS-only SPA; use `browser` tier)",
+                "federal debarment and suspension exclusions (use `proviso exclusions`)",
             ),
             caveats=(
                 "Quote phrases for exact matching; unquoted queries match keywords across notice text.",
@@ -883,6 +869,75 @@ def build_builtin_specs(
             ),
             run=_r._run_samgov,
             conformance_probes=(_P("samgov.search", "probe"),),
+        ),
+        _spec(
+            name="exclusions",
+            policy_name="exclusions",
+            summary="SAM.gov federal contractor & individual exclusions (debarments and suspensions)",
+            cli_help="SAM.gov Federal Exclusions (debarments & suspensions)",
+            corpus=(
+                "U.S. GSA SAM.gov Federal Exclusions "
+                "(debarments, suspensions, and ineligibility actions under FAR 9.4 and 2 CFR Part 180)."
+            ),
+            not_searched=(
+                "Historical/expired exclusions terminated prior to this snapshot (unless --include-inactive or archival extract is queried)",
+                "State-level and municipal contractor debarment lists",
+                "HHS OIG LEIE healthcare exclusions not cross-posted to SAM.gov, agency OIG investigative referrals without formal debarment, and responsibility/FAPIIS administrative agreements",
+                "OFAC SDN / EU / UK / UN financial sanctions unless separately designated in SAM.gov (use `proviso sanctions`)",
+            ),
+            caveats=(
+                "SAM.gov public exclusion extracts omit SSN/TINs on individuals and may lag same-day agency entries; verify city/state, excluding agency, and dates before attributing.",
+            ),
+            exact_match_supported=True,
+            counts=True,
+            requires_key="SAM_API_KEY (optional; only needed for --live-api when bulk index is not used)",
+            tier=3,
+            driver="bulk",
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="contractor, organization, or individual name (or use --uei / --cage / --agency)",
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--uei", metavar="UEI", help="exact 12-character SAM Unique Entity ID lookup"),
+                _A("--cage", metavar="CAGE", help="exact 5-character CAGE/NCAGE code filter"),
+                _A("--agency", metavar="CODE", help="excluding agency code (e.g. GSA, DOD, HHS)"),
+                _A(
+                    "--classification",
+                    choices=("firm", "individual", "vessel", "special"),
+                    help="filter classification (firm | individual | vessel | special)",
+                ),
+                _A(
+                    "--include-inactive",
+                    dest="include_inactive",
+                    aliases=("include_inactive",),
+                    action="store_true",
+                    help="include terminated/expired historical exclusions",
+                    option_help="bool — include terminated/expired historical exclusions",
+                ),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="exact normalized name/alias match only (disable fuzzy scoring)",
+                    option_help="bool — exact normalized name/alias match only",
+                ),
+                _A(
+                    "--live-api",
+                    dest="live_api",
+                    aliases=("live_api",),
+                    action="store_true",
+                    help="query SAM.gov Entity Management Exclusions v4 API using SAM_API_KEY",
+                    option_help="bool — query SAM.gov v4 Exclusions API directly using SAM_API_KEY",
+                ),
+                _A("--refresh", action="store_true", help="force re-download of GSA Public V2 exclusions extract"),
+                _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
+            ),
+            run=_r._run_exclusions,
+            conformance_probes=(
+                _P("exclusions.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/exclusions"}),
+            ),
         ),
         _spec(
             name="nonprofit",
@@ -980,15 +1035,92 @@ def build_builtin_specs(
             ),
         ),
         _spec(
+            name="gleif",
+            policy_name="gleif",
+            summary="GLEIF Global LEI Index — legal entity identity, local registry IDs, and parent/subsidiary ownership",
+            cli_help="GLEIF Global LEI Index & corporate ownership hierarchy",
+            corpus=(
+                "Global Legal Entity Identifier Foundation (GLEIF) Global LEI Index "
+                "(Level 1 entity registration & Level 2 parent/subsidiary ownership relationships)."
+            ),
+            not_searched=(
+                "Domestic operating LLCs, private holding companies, trusts, and shell entities that have never applied for an LEI (LEIs are primarily mandatory for capital-markets/derivatives counterparties and optional for most private companies)",
+                "Non-consolidating beneficial owners, minority shareholders (<50% / non-accounting-consolidated), and natural-person owners (GLEIF Level 2 records accounting-consolidation parents only, reporting NATURAL_PERSONS as an exception)",
+                "Natural persons / individuals (except sole proprietors acting as commercial counterparties with an issued LEI)",
+            ),
+            caveats=(
+                "Absence of an LEI is NOT evidence that a corporation does not exist — check state/national corporate registries and SEC/nonprofit filings.",
+                "LAPSED registration_status means annual LEI renewal lapsed; the underlying legal entity may still be active.",
+            ),
+            exact_match_supported=None,
+            counts=True,
+            tier=1,
+            driver="rest",
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="entity name, quoted exact legal name, or 20-char LEI (or use --lei / --children / --bic / --isin)",
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A(
+                    "--lei",
+                    metavar="LEI",
+                    help="20-char ISO 17442 LEI for direct Level 1 + Level 2 parent hierarchy lookup",
+                    option_help="20-char ISO 17442 LEI for direct Level 1 + Level 2 hierarchy lookup",
+                ),
+                _A(
+                    "--parents",
+                    action="store_true",
+                    default=None,
+                    help="include Level 2 direct/ultimate parent lookup (default for --lei)",
+                    option_help="bool — include Level 2 direct/ultimate parent lookups with --lei (default: True)",
+                ),
+                _A(
+                    "--children",
+                    metavar="LEI",
+                    help="20-char LEI to list direct/ultimate consolidated subsidiaries",
+                    option_help="20-char LEI to list direct/ultimate consolidated subsidiaries",
+                ),
+                _A(
+                    "--ultimate-children",
+                    dest="ultimate_children",
+                    aliases=("ultimate_children",),
+                    action="store_true",
+                    help="with --children: list ultimate rather than direct consolidated subsidiaries",
+                    option_help="bool — with --children, query /ultimate-children instead of /direct-children",
+                ),
+                _A("--bic", help="exact BIC/SWIFT institution code filter"),
+                _A("--isin", help="exact ISIN securities identifier filter"),
+                _A(
+                    "--country",
+                    help="2-letter ISO 3166 legal-address country filter (e.g. US, GB)",
+                    option_help="2-letter ISO 3166 legal-address country filter (e.g. US, GB)",
+                ),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="use exact filter[entity.legalName] instead of fulltext search",
+                ),
+                _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
+            ),
+            run=_r._run_gleif,
+            conformance_probes=(
+                _P("gleif.search", "Probe Corp"),
+                _P("gleif.hierarchy", "", options={"lei": "549300PROBESUB000139"}),
+            ),
+        ),
+        _spec(
             name="sanctions",
             policy_name="sanctions",
-            summary="U.S. Treasury OFAC SDN and EU Consolidated Financial Sanctions bulk index",
-            cli_help="OFAC SDN and EU Consolidated sanctions screening",
-            corpus="U.S. Treasury OFAC Specially Designated Nationals (SDN) list and EU Financial Sanctions Consolidated list (indexed locally in SQLite).",
+            summary="U.S. OFAC SDN, EU Consolidated, UK FCDO, and UN Security Council sanctions bulk index",
+            cli_help="OFAC, EU, UK FCDO, and UN Security Council sanctions screening",
+            corpus="U.S. OFAC SDN, EU Financial Sanctions Consolidated, UK FCDO Sanctions List, and UN Security Council Consolidated lists (indexed locally in SQLite).",
             not_searched=(
-                "OFAC Consolidated Non-SDN lists (SSI, CAPTA, NS-MBS) unless included in SDN",
-                "UK OFSI, UN Security Council, or national autonomous sanctions lists outside OFAC and EU",
-                "Entities blocked by operation of law under OFAC's '50 Percent Rule' (owned >=50% by a blocked person) that are not explicitly named on the SDN list",
+                "OFAC Consolidated Non-SDN lists (SSI, CAPTA, NS-MBS) and BIS/DDTC export-control lists unless in SDN",
+                "National autonomous sanctions lists outside OFAC, EU, UK, and UN (e.g. Canada, Australia, Switzerland)",
+                "Entities blocked by operation of law under OFAC/UK/EU '50 Percent Rule' / ownership-and-control rules that are not explicitly named on the lists",
             ),
             caveats=(
                 "Transliteration across Cyrillic/Arabic/CJK scripts can vary; fuzzy matches (`possible_match`, Jaro-Winkler >= 0.85) are leads that must be verified against DOB, passport/tax ID, and address.",
@@ -1005,9 +1137,8 @@ def build_builtin_specs(
                     "--list",
                     dest="list_choice",
                     aliases=("list",),
-                    choices=("all", "ofac", "eu"),
                     default="all",
-                    option_help="all | ofac | eu",
+                    option_help="all | ofac | eu | uk | un (or comma-separated, e.g. ofac,uk)",
                 ),
                 _A(
                     "--exact",
@@ -1022,7 +1153,7 @@ def build_builtin_specs(
                     help="similarity threshold for possible_match (default 0.85)",
                     option_help="float similarity threshold for possible_match (default: 0.85)",
                 ),
-                _A("--refresh", action="store_true", help="force re-download of bulk sanctions CSVs"),
+                _A("--refresh", action="store_true", help="force re-download of bulk sanctions feeds"),
                 _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
             ),
             run=_r._run_sanctions,
@@ -1517,13 +1648,68 @@ def build_optional_python_specs(
     probe_cls: Any = None,
 ) -> list[Any]:
     """Optional Python source-pack sources disabled until enabled via `plugin enable`."""
-    extra_kw: dict[str, Any] = {}
-    if query_arg_cls is not None:
-        extra_kw["query_arg"] = query_arg_cls("query", "optional_empty")
-    if probe_cls is not None:
-        extra_kw["conformance_probes"] = (probe_cls(label="docs.search", query="probe"),)
+    from . import builtin_runners as _r
+
+    def _A(*flags: str, **kw: Any) -> Any:
+        return arg_cls(flags=flags, **kw)
+
+    def _Q(name: str = "query", mode: str = "optional_empty", help: str = "") -> Any:
+        return query_arg_cls(name=name, mode=mode, help=help) if query_arg_cls is not None else None
+
+    def _P(label: str, query: str = "probe", *, options: dict[str, Any] | None = None, env: dict[str, str] | None = None) -> Any:
+        if probe_cls is None:
+            return None
+        return probe_cls(label=label, query=query, options=options or {}, env=env or {})
+
+    def _spec(**kw: Any) -> Any:
+        if query_arg_cls is None:
+            kw.pop("query_arg", None)
+        if probe_cls is None:
+            kw.pop("conformance_probes", None)
+        return spec_cls(**kw)
+
     return [
-        spec_cls(
+        _spec(
+            name="oscn",
+            policy_name="oscn",
+            summary="Oklahoma State Courts Network (OSCN) dockets and party search",
+            cli_help="Oklahoma State Courts Network",
+            corpus="OSCN dockets for the requested Oklahoma county/court and year filter.",
+            not_searched=(
+                "non-OSCN Oklahoma municipal courts",
+                "sealed or expunged records",
+                "federal courts in Oklahoma (N.D./E.D./W.D. Okla. — use `courtlistener`)",
+            ),
+            caveats=(
+                "Party search matches the indexed spelling only; check maiden names or spelling variants separately.",
+            ),
+            exact_match_supported=True,
+            counts=True,
+            tier=5,
+            origin="builtin-optional:us-state-local/oscn",
+            pack="us-state-local",
+            query_arg=_Q("query", "none"),
+            limit_default=None,
+            trim_emit_limit=False,
+            args=(
+                _A(
+                    "--county",
+                    aliases=("court",),
+                    help="Oklahoma county lowercased, no spaces (caddo, oklahoma, tulsa, rogermills) or an appellate db (oksc/okca/okcr). --list-counties to see all 77.",
+                    option_help="Oklahoma county name (e.g. oklahoma, tulsa, caddo; default: oklahoma)",
+                ),
+                _A("--lname", option_help="party last name (falls back to query when omitted)"),
+                _A("--fname", option_help="party first name"),
+                _A("--year", type=int, option_help="4-digit filing year"),
+                _A("--case", option_help="exact case number lookup (e.g. CJ-2024-123)"),
+                _A("--list-counties", action="store_true", cli_only=True, help="print valid db= values"),
+            ),
+            run=_r._run_oscn,
+            conformance_probes=(
+                _P("oscn.search", "", options={"county": "caddo", "lname": "Probe"}),
+            ),
+        ),
+        _spec(
             name="docs",
             policy_name="docs",
             summary="Optional vendor documentation via llms.txt indexes (claude-code, claude-api)",
@@ -1541,12 +1727,13 @@ def build_optional_python_specs(
             driver="llms_txt",
             origin="builtin-optional:vendor-docs/docs",
             pack="vendor-docs",
+            query_arg=_Q("query", "optional_empty"),
             limit_default=20,
             args=(
-                arg_cls(flags=("--site",), default="claude-code", help="documentation site key"),
-                arg_cls(flags=("--fetch-top",), default=0, type=int, help="also fetch N page bodies"),
+                _A("--site", default="claude-code", help="documentation site key"),
+                _A("--fetch-top", default=0, type=int, help="also fetch N page bodies"),
             ),
             run=_run_docs,
-            **extra_kw,
+            conformance_probes=(_P("docs.search", "probe"),),
         ),
     ]

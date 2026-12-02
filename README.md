@@ -36,8 +36,8 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 ## Who Uses Proviso
 
-- **Due Diligence & Compliance:** Screen counterparties, officers, PACs, lobbying ties, and sanctions lists across `sec`, `sanctions` (OFAC + EU), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
-- **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `oscn`, `fedreg`, `usaspending`, `samgov`, and `nonprofit`.
+- **Due Diligence & Compliance:** Screen counterparties, corporate LEI hierarchies, debarments, PACs, lobbying ties, and sanctions lists across `sec`, `gleif`, `exclusions` (SAM.gov Exclusions), `sanctions` (OFAC + EU + UK + UN), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
+- **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `fedreg`, `usaspending`, `samgov`, `nonprofit`, and opt-in `oscn` (`us-state-local`).
 - **Academic & Regulatory Research:** Cross-check retracted literature, grants, environmental citations, and safety recalls via `openalex`, `crossref`, `epa`, `openfda`, and `cfpb`.
 - **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
 
@@ -116,19 +116,20 @@ Shell callers branch directly on exit code without parsing output:
 | `AccessBlocker` | `12` | Blocked (403, Cloudflare, Turnstile, JS-only SPA, bad option/ID) — **never an absence** |
 | `RateLimited` | `13` | Shared budget, spacing, 429 block, or dirty coverage — retry later |
 | `AwaitingHuman` | `14` | Public-records gate queued with `resume_token` (`proviso gate ui`) |
+| `Held` | `15` | Retrieved & hashed, quarantined by safety check (`proviso gate ui` / `proviso gate review`) |
 | Tool error | `< 10` | `1` exception, `2` usage error, `3` no local record, `70` internal error |
 
 ---
 
 ## CLI Cheat Sheet & Sources
 
-**27 built-in sources** ship enabled by default, spanning procurement, courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+**28 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
 
 | Domain | Built-in Sources |
 | --- | --- |
-| **Contracts & Ethics** | `usaspending`, `samgov`, `propublica` |
-| **Courts & Rulemaking** | `courtlistener`, `oscn`, `fedreg` |
-| **Corporate, Lobbying & Finance** | `sec`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
+| **Contracts & Ethics** | `usaspending`, `samgov`, `exclusions`, `propublica` |
+| **Courts & Rulemaking** | `courtlistener`, `fedreg` |
+| **Corporate, Lobbying & Finance** | `sec`, `gleif`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
 | **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
 | **Web, News & Scholarly** | `web` (keyless Mwmbl + Brave/Serper/Tavily/SearXNG), `news`, `gdelt`, `crossref`, `openalex`, `wayback` |
 | **Open Data Drivers** | `socrata`, `arcgis` |
@@ -136,10 +137,12 @@ Shell callers branch directly on exit code without parsing output:
 ```bash
 proviso sources --brief
 proviso sources usaspending
-proviso oscn --county caddo --lname Mercer --year 2013
+PROVISO_ENABLED_PACKS=us-state-local proviso oscn --county caddo --lname Mercer --year 2013
 proviso samgov "detention" --active-only
+proviso exclusions "Acme Corp" --include-inactive
 proviso lda --client "Purdue Pharma" --year 2008
 proviso fec --committee "Purdue" --cycles 2006,2008
+proviso gleif "CoreCivic" --country US
 proviso nonprofit --ein 52-2166327 --year 2024
 proviso sanctions "Intellexa" --exact
 proviso fara --country "El Salvador"
@@ -166,7 +169,7 @@ proviso store prune --calls-older-than 7d --vacuum
 
 ### Opt-In Source Packs & Custom Plugins
 
-Five optional curated sources (`us-state-local`: `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
+Six optional curated sources (`us-state-local`: `oscn`, `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
 
 ```bash
 proviso plugin list --available
@@ -182,7 +185,7 @@ proviso plugin check --all-optional
 
 - **Polite Contact Email (`PROVISO_CONTACT_EMAIL`):** Sent in `User-Agent` / `mailto=` headers to SEC EDGAR, Crossref, and OpenAlex (defaults to `bob@example.com`; set your own email for heavy runs, or override SEC specifically with `PROVISO_SEC_UA`).
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `COURTLISTENER_TOKEN` (higher RECAP limits), `SOCRATA_APP_TOKEN`.
-- **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `icij`, and `brokers` download official bulk CSV/ZIP feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
+- **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
 - **Optional Browser Escalation:** `pip install 'proviso[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
 

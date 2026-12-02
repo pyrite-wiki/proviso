@@ -8,7 +8,6 @@ warns if pointed somewhere git would track.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import stat

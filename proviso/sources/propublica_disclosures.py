@@ -49,7 +49,7 @@ def _rows_and_echo(body: str):
     """Resolve the SvelteKit payload into (rows, echoed_query)."""
     try:
         data = json.loads(body)
-        arr = [n for n in data["nodes"] if isinstance(n, dict) and n.get("type") == "data"][0]["data"]
+        arr = next(n for n in data["nodes"] if isinstance(n, dict) and n.get("type") == "data")["data"]
         top = arr[0]
         has_result = "result" in top
         rows, echoed = (_deref(arr, top["result"]) if has_result else None,

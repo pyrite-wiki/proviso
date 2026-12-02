@@ -11,7 +11,7 @@ from proviso import plugin_api
 from proviso.core import conformance
 from proviso.core import http as core_http
 from proviso.core import registry
-from proviso.core.http import DEFAULT_TRANSPORT, HttpTransport, Transport, use_transport
+from proviso.core.http import DEFAULT_TRANSPORT, HttpTransport, Transport
 from proviso.core.limits import Limiter
 from proviso.core.results import Hit, Result
 from proviso.core.source import RecognizedEmpty, run_source

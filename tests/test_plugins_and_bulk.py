@@ -477,7 +477,7 @@ def test_spec_bounds_and_legacy_searxng_spec_alias():
 def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monkeypatch, capsys):
     """#10: inspect_bulk_status is strictly read-only and accurately checks all 5 bulk schemas."""
     from proviso.cli import main
-    from proviso.core import bulk as core_bulk, doctor
+    from proviso.core import bulk as core_bulk
     from proviso.sources import brokers, fara, fec, icij, sanctions
 
     db_path = tmp_path / "ro_test.db"
@@ -513,7 +513,7 @@ def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monk
     br_ok = core_bulk.inspect_bulk_status("brokers")
     assert br_ok["bulk_ready"] is True and br_ok["bulk_indexed_at"] is not None
 
-    # 2. sanctions: requires both ofac and eu with entity_count > 0
+    # 2. sanctions: requires all 4 lists (ofac, eu, uk, un) with entity_count > 0
     sc_dir = tmp_path / "bulk_ro" / "sanctions"
     monkeypatch.setenv("PROVISO_SANCTIONS_DIR", str(sc_dir))
     sc_conn = sanctions.conn_for(sc_dir)
@@ -522,6 +522,12 @@ def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monk
     assert core_bulk.inspect_bulk_status("sanctions")["bulk_ready"] is False
     e_ent, e_ali = sanctions.parse_eu_csv("Entity_LogicalId;NameAlias_WholeName;Entity_SubjectType\n2;BETA CORP;enterprise\n")
     sanctions.index_sanctions_data(sc_conn, "eu", e_ent, e_ali)
+    u_ent, u_ali = sanctions.parse_uk_csv("Unique ID,Designation Type,Name 6\nUK1,Entity,GAMMA LTD\n")
+    sanctions.index_sanctions_data(sc_conn, "uk", u_ent, u_ali)
+    n_ent, n_ali = sanctions.parse_un_xml(
+        b"<CONSOLIDATED_LIST><ENTITIES><ENTITY><DATAID>1</DATAID><FIRST_NAME>DELTA ORG</FIRST_NAME></ENTITY></ENTITIES></CONSOLIDATED_LIST>"
+    )
+    sanctions.index_sanctions_data(sc_conn, "un", n_ent, n_ali)
     sc_conn.close()
     assert core_bulk.inspect_bulk_status("sanctions")["bulk_ready"] is True
 
@@ -568,6 +574,8 @@ def test_cli_bulk_warm_stderr_progress_and_default_targets(tmp_path, monkeypatch
     icij_json = json.dumps({"nodes": [{"node_id": "1", "node_type": "entity", "name": "ORION LTD"}], "relationships": []}).encode()
     ofac_csv = '1,"ALPHA SANCTION","Entity","SDN"\n'
     eu_csv = "Entity_LogicalId;NameAlias_WholeName;Entity_SubjectType\n10;BETA EU;enterprise\n"
+    uk_csv = "Unique ID,Designation Type,Name 6\nUK1,Entity,GAMMA UK\n"
+    un_xml = "<CONSOLIDATED_LIST><ENTITIES><ENTITY><DATAID>1</DATAID><FIRST_NAME>DELTA UN</FIRST_NAME></ENTITY></ENTITIES></CONSOLIDATED_LIST>"
 
     monkeypatch.setattr(fara, "fetch", lambda url, **kw: (fara_csv, None))
     monkeypatch.setattr(icij, "fetch", lambda url, **kw: (icij_json, None))
@@ -576,7 +584,16 @@ def test_cli_bulk_warm_stderr_progress_and_default_targets(tmp_path, monkeypatch
         dest.parent.mkdir(parents=True, exist_ok=True)
         if progress_cb:
             progress_cb(f"[{source}] downloading {dest.name}...")
-        dest.write_text(ofac_csv if "sdn" in url.lower() else eu_csv, encoding="utf-8")
+        low = url.lower()
+        if "sdn" in low:
+            body = ofac_csv
+        elif "uk-sanctions-list" in low:
+            body = uk_csv
+        elif "consolidated.xml" in low:
+            body = un_xml
+        else:
+            body = eu_csv
+        dest.write_text(body, encoding="utf-8")
         return dest, None
 
     monkeypatch.setattr(sanctions, "download_bulk_file", _fake_dl)

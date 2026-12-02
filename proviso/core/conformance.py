@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -168,6 +167,50 @@ _POS_HTTP_FIXTURES: dict[str, str] = {
             "reportDate": ["2026-06-30"], "primaryDocument": ["probe.htm"],
         }},
     }),
+    "gleif.search": json.dumps({
+        "meta": {"pagination": {"total": 1, "perPage": 25, "currentPage": 1}},
+        "data": [{
+            "id": "549300PROBESUB000139",
+            "attributes": {
+                "lei": "549300PROBESUB000139",
+                "entity": {
+                    "legalName": {"name": "Probe Corp"},
+                    "jurisdiction": "US-DE",
+                    "category": "GENERAL",
+                    "status": "ACTIVE",
+                    "registeredAs": "5550123",
+                    "registeredAt": {"id": "RA000602"},
+                    "legalAddress": {"addressLines": ["100 Probe Way"], "city": "Nashville", "region": "US-TN", "country": "US", "postalCode": "37215"},
+                    "headquartersAddress": {"addressLines": ["100 Probe Way"], "city": "Nashville", "region": "US-TN", "country": "US", "postalCode": "37215"},
+                },
+                "registration": {"status": "ISSUED"},
+                "bic": ["PROBEUS1"],
+            },
+        }],
+    }),
+    "gleif.hierarchy": json.dumps({
+        "data": {
+            "id": "549300PROBESUB000139",
+            "attributes": {
+                "lei": "549300PROBESUB000139",
+                "entity": {
+                    "legalName": {"name": "Probe Subsidiary Corp"},
+                    "jurisdiction": "US-DE",
+                    "category": "GENERAL",
+                    "status": "ACTIVE",
+                    "registeredAs": "5550123",
+                    "registeredAt": {"id": "RA000602"},
+                    "legalAddress": {"city": "Nashville", "country": "US"},
+                },
+                "registration": {"status": "ISSUED"},
+                "bic": [],
+            },
+            "relationships": {
+                "direct-parent": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/549300PROBESUB000139/direct-parent"}},
+                "ultimate-parent": {"links": {"related": "https://api.gleif.org/api/v1/lei-records/549300PROBESUB000139/ultimate-parent"}},
+            },
+        }
+    }),
     "wayback.search": json.dumps([
         ["timestamp", "original", "mimetype", "statuscode", "digest", "length"],
         ["20260312140000", "https://example.gov/contract", "text/html", "200", "SHA1AAA111", "4200"],
@@ -274,6 +317,7 @@ _EMPTY_HTTP_FIXTURES: dict[str, str] = {
     "nonprofit.search": '{"total_results": 0, "organizations": []}',
     "sec.fulltext": '{"hits": {"total": {"value": 0}, "hits": []}}',
     "sec.submissions": '{"name": "ACME CORP", "filings": {"recent": {"accessionNumber": []}}}',
+    "gleif.search": '{"data": [], "meta": {"pagination": {"total": 0}}}',
     "wayback.search": '[["timestamp","original","mimetype","statuscode","digest","length"]]',
     "openalex.search": '{"meta": {"count": 0}, "results": []}',
     "socrata.query": '[{"count": "0"}]',
@@ -347,7 +391,9 @@ def iter_fetch_modules() -> list[object]:
     import sys
     from ..sources import courtlistener as cl_src
     from ..sources import samgov as sg_src
+    from ..sources import exclusions as excl_src
     from ..sources import sec as sec_src
+    from ..sources import gleif as gleif_src
     from ..sources import fara as fara_src
     from ..sources import icij as icij_src
     from ..sources import brokers as brok_src
@@ -359,7 +405,7 @@ def iter_fetch_modules() -> list[object]:
     from ..engines import web as web_src
 
     targets: list[object] = [
-        core_http, cl_src, sg_src, sec_src, sx_src, web_src,
+        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, sx_src, web_src,
         fara_src, icij_src, brok_src, soc_src, wb_src, crt_src, epa_src,
     ]
     for mod_name, mod in list(sys.modules.items()):
@@ -385,94 +431,6 @@ def patch_fetch_targets(fn_replace: Callable) -> list[tuple[object, str, object]
         if mod is not None and mod_name.startswith("proviso.") and hasattr(mod, "post_json"):
             saved.append((mod, "post_json", getattr(mod, "post_json")))
             setattr(mod, "post_json", _post_adapter)
-    return saved
-
-
-def _patch_fetches(fn_replace: Callable, *, mode: str, tmp_root: Path,
-                   sub_dir: str = "sub") -> list[tuple[object, str, object]]:
-    """Temporarily replace `fetch` (and custom transport hooks) across loaded modules."""
-    from ..sources import fec as fec_src
-    from ..sources import sanctions as sn_src
-    from ..sources import usaspending as us_src
-
-    saved = patch_fetch_targets(fn_replace)
-
-    saved.append((us_src, "_post", us_src._post))
-    saved.append((fec_src, "_download", fec_src._download))
-    saved.append((sn_src, "download_bulk_file", sn_src.download_bulk_file))
-
-    work = tmp_root / sub_dir
-    work.mkdir(parents=True, exist_ok=True)
-
-    if mode == "dead":
-        us_src._post = lambda p, pl: (None, ("http", "conformance dead network"))
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            None, AccessBlocker(query=f"{base}{cycle}", mechanism=Blocker.SERVER_ERROR,
-                                url="u", detail="conformance dead network"))
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            None, AccessBlocker(query="q", mechanism=Blocker.SERVER_ERROR,
-                                url=url, detail="conformance dead network"))
-    elif mode == "malformed":
-        us_src._post = lambda p, pl: ({"unexpected": "shape"}, None)
-        gz = work / "malformed_fec.zip"
-        with zipfile.ZipFile(gz, "w") as zf:
-            zf.writestr("itpas2.txt", "bad|row\n")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (gz, None)
-        gcsv = work / "malformed_sanctions.csv"
-        gcsv.write_text("{}")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (gcsv, None)
-    elif mode == "positive":
-        us_src._post = lambda p, pl: (
-            {"results": ({g: 1 if g == "contracts" else 0 for g in us_src.AWARD_GROUPS}
-                         if "count" in p else
-                         [{"Award ID": "CONT_AWD_0001", "Recipient Name": "Probe LLC",
-                           "Award Amount": 150000.0, "Description": "Probe service",
-                           "generated_internal_id": "CONT_AWD_0001"}]),
-             "page_metadata": {"hasNext": False}},
-            None,
-        )
-        pz = work / "pos_pas2.zip"
-        oz = work / "pos_oth.zip"
-        with zipfile.ZipFile(pz, "w") as zf:
-            zf.writestr(
-                "itpas2.txt",
-                "C00000001|N|YE|P2008|28930167488|24K|CCM|PROBE RECIPIENT|WASHINGTON|DC|20001|||12032007|5000|C00000002|H0MI08042|SB23.4889|318083|||4022020081084957002\n",
-            )
-        with zipfile.ZipFile(oz, "w") as zf:
-            zf.writestr("itoth.txt", "")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            (pz if base == "pas2" else oz), None
-        )
-        p_ofac = work / "pos_ofac.csv"
-        p_ofac.write_text('36,"PROBE ENTITY",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n')
-        p_eu = work / "pos_eu.csv"
-        p_eu.write_text("Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;PROBE ENTITY EU;UKRAINE\n")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            (p_ofac if "SDN.CSV" in url else p_eu), None
-        )
-    elif mode == "empty":
-        us_src._post = lambda p, pl: (
-            {"results": ({g: 0 for g in us_src.AWARD_GROUPS} if "count" in p else []),
-             "page_metadata": {"hasNext": False}},
-            None,
-        )
-        ez_pas = work / "empty_pas2.zip"
-        ez_oth = work / "empty_oth.zip"
-        with zipfile.ZipFile(ez_pas, "w") as zf:
-            zf.writestr("itpas2.txt", "")
-        with zipfile.ZipFile(ez_oth, "w") as zf:
-            zf.writestr("itoth.txt", "")
-        fec_src._download = lambda base, cycle, cache_dir, timeout=180.0: (
-            (ez_pas if base == "pas2" else ez_oth), None
-        )
-        e_ofac = work / "empty_ofac.csv"
-        e_ofac.write_text('36,"AEROCARIBBEAN AIRLINES",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n')
-        e_eu = work / "empty_eu.csv"
-        e_eu.write_text("Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;IVANOV IVAN;UKRAINE\n")
-        sn_src.download_bulk_file = lambda url, dest, **kw: (
-            (e_ofac if "SDN.CSV" in url else e_eu), None
-        )
-
     return saved
 
 
@@ -631,6 +589,9 @@ def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
                 out = spec.run("INC", limit=2, store=s_live, limiter=L_live, use_cache=False)
             elif spec.name == "datagov_catalog":
                 out = spec.run("climate", limit=2, store=s_live, limiter=L_live, use_cache=False)
+            elif spec.name == "gleif":
+                from ..sources import gleif
+                out = gleif.search("CoreCivic", exact=True, limit=2, store=s_live, limiter=L_live, use_cache=False)
             elif spec.canary_query and spec.run is not None:
                 out = spec.run(spec.canary_query, limit=2, store=s_live, limiter=L_live, use_cache=False)
             else:
@@ -705,6 +666,43 @@ class _FixtureTransport:
         self.work_dir = work_dir
 
     def get(self, url: str, *, source: str, query: str = "", **kw):
+        if self.label == "exclusions.search" and "listfiles" in url:
+            return json.dumps({
+                "_embedded": {
+                    "customS3ObjectSummaryList": [
+                        {"key": "Exclusions/Public V2/SAM_Exclusions_Public_Extract_V2_26336.ZIP"}
+                    ]
+                }
+            }), None
+        if self.label == "gleif.hierarchy":
+            if not self.positive:
+                return None, AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[source], errored={source: "404"}),
+                    mechanism=Blocker.NOT_FOUND,
+                    url=url,
+                    detail="conformance test: HTTP 404 LEI record not found",
+                )
+            if url.endswith("/direct-parent"):
+                return json.dumps({
+                    "data": {
+                        "id": "549300PROBEDIR000153",
+                        "attributes": {
+                            "lei": "549300PROBEDIR000153",
+                            "entity": {"legalName": {"name": "Probe Direct Parent Corp"}, "jurisdiction": "US-DE", "status": "ACTIVE"},
+                        },
+                    }
+                }), None
+            if url.endswith("/ultimate-parent"):
+                return json.dumps({
+                    "data": {
+                        "id": "549300PROBEULT000187",
+                        "attributes": {
+                            "lei": "549300PROBEULT000187",
+                            "entity": {"legalName": {"name": "Probe Ultimate Holdings Inc"}, "jurisdiction": "US-DE", "status": "ACTIVE"},
+                        },
+                    }
+                }), None
         return _fixture_body(self.spec, self.label, positive=self.positive, url=url), None
 
     def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
@@ -743,6 +741,26 @@ class _FixtureTransport:
                 zf.writestr(entry, content)
             return dest, None
 
+        if "fileextractservices" in url or "exclusions" in dest.name.lower() or self.label == "exclusions.search":
+            csv_header = (
+                "Classification,Name,Prefix,First,Middle,Last,Suffix,Address 1,Address 2,"
+                "City,State/Province,Country,Zip Code,Unique Entity ID,DUNS,CAGE,SAM Number,"
+                "Excluding Agency,Exclusion Program,Exclusion Type,CT Code,Active Date,"
+                "Termination Date,Record Status,Cross-Reference,Additional Comments\n"
+            )
+            if self.positive:
+                csv_rows = (
+                    'Firm,Probe Entity LLC,,,,,,,,Washington,DC,USA,20001,VG1HDQR1Y1P5,,4ZVJ2,S4MR3Q101,GSA,Reciprocal,Ineligible (Proceedings Completed),01,01/15/2025,Indefinite,Active,"AKA: Probe Holdings",\n'
+                    'Individual,,Ms.,Jane,A,Doe,,,,Reston,VA,USA,20190,,,,S4MR3Q102,DOD,NonProcurement,Prohibition/Restriction,02,02/01/2025,Indefinite,Active,,\n'
+                )
+            else:
+                csv_rows = (
+                    'Firm,Unrelated Debarred Corp,,,,,,,,Boston,MA,USA,02101,ZZ99AA88BB77,,9ABC1,S4MR3Q999,GSA,Reciprocal,Ineligible (Proceedings Completed),01,01/15/2025,Indefinite,Active,,\n'
+                )
+            with zipfile.ZipFile(dest, "w") as zf:
+                zf.writestr("SAM_Exclusions_Public_Extract_V2.CSV", csv_header + csv_rows)
+            return dest, None
+
         if "offshoreleaks" in url or dest.name.endswith(".zip"):
             ent_name = "Probe Entity Ltd" if self.positive else "Unrelated Offshore Ltd"
             with zipfile.ZipFile(dest, "w") as zf:
@@ -761,6 +779,34 @@ class _FixtureTransport:
                 else '36,"AEROCARIBBEAN AIRLINES",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n'
             )
             dest.write_text(row, encoding="utf-8")
+            return dest, None
+
+        if "UK-Sanctions-List" in url or dest.name.startswith("uk"):
+            uk_row = (
+                "Report Date: 2026-11-30\n"
+                "Unique ID,OFSI Group ID,Designation Type,Regime Name,Name 6,Name 1,Name 2,Other Information\n"
+                + (
+                    "UK0001,10001,Entity,Russia,PROBE ENTITY UK,,,Conformance fixture\n"
+                    if self.positive
+                    else "UK0001,10001,Entity,Russia,UNRELATED UK CORP,,,Conformance fixture\n"
+                )
+            )
+            dest.write_text(uk_row, encoding="utf-8")
+            return dest, None
+
+        if "consolidated.xml" in url or dest.name.startswith("un"):
+            ent_name = "PROBE ENTITY UN" if self.positive else "UNRELATED UN ORG"
+            un_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<CONSOLIDATED_LIST dateGenerated="2026-11-30T00:00:00Z">'
+                "<INDIVIDUALS/><ENTITIES><ENTITY>"
+                "<DATAID>UN001</DATAID>"
+                f"<FIRST_NAME>{ent_name}</FIRST_NAME>"
+                "<UN_LIST_TYPE>Al-Qaida</UN_LIST_TYPE>"
+                "<COMMENTS1>Conformance fixture</COMMENTS1>"
+                "</ENTITY></ENTITIES></CONSOLIDATED_LIST>"
+            )
+            dest.write_text(un_xml, encoding="utf-8")
             return dest, None
 
         eu_row = (
@@ -862,7 +908,7 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
                     errors.append(f"{label}: returned VerifiedAbsence on unexpected '{{}}' payload")
 
             # Clear any bulk subdirs written during malformed check before running positive/empty
-            for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
+            for sub in ("fara", "icij", "brokers", "sanctions", "fec", "exclusions"):
                 sub_dir = tmp_root / sub
                 if sub_dir.exists():
                     shutil.rmtree(sub_dir, ignore_errors=True)
@@ -877,7 +923,7 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
                     positive_ok = False
                     errors.append(f"{label}: positive fixture did not yield a non-empty Hit (got {type(out4).__name__}: {getattr(out4, 'detail', '')})")
 
-            for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
+            for sub in ("fara", "icij", "brokers", "sanctions", "fec", "exclusions"):
                 sub_dir = tmp_root / sub
                 if sub_dir.exists():
                     shutil.rmtree(sub_dir, ignore_errors=True)

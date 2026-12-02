@@ -11,23 +11,9 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from .env import warn_once
+from .env import as_bool as _as_bool, warn_once
 from .http import using_placeholder_sec_ua
 from .results import AccessBlocker, Blocker, Coverage, Outcome
-
-
-def _as_bool(v: Any, default: bool = False) -> bool:
-    if v is None:
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("false", "0", "no", "off", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-    return bool(v)
 
 
 def _cache_dir_opt(raw_cd: Any) -> Path | None:
@@ -594,16 +580,16 @@ def _run_sanctions(
 ) -> Outcome:
     from ..sources import sanctions
 
-    lc = str(list_choice or "all").strip().lower()
-    if lc not in ("all", "ofac", "eu"):
+    try:
+        lists = sanctions.parse_list_selection(list_choice)
+    except ValueError as exc:
         return AccessBlocker(
             query=query,
             coverage=Coverage(queried=["sanctions"], errored={"sanctions": "bad-option"}),
             mechanism=Blocker.WRONG_ID_TYPE,
             url="",
-            detail=f"Unknown sanctions list_choice {lc!r}; expected 'all', 'ofac', or 'eu'",
+            detail=str(exc),
         )
-    lists = ("ofac", "eu") if lc == "all" else (lc,)
     with _transport_ctx(transport):
         return sanctions.search(
             query,
@@ -1008,5 +994,108 @@ def _run_gdelt(
             limit=cap,
             store=store,
             limiter=limiter,
+            use_cache=use_cache,
+        )
+
+
+def _run_gleif(
+    query: str = "",
+    *,
+    lei: str | None = None,
+    parents: bool | None = None,
+    children: str | None = None,
+    ultimate_children: bool = False,
+    bic: str | None = None,
+    isin: str | None = None,
+    country: str | None = None,
+    exact: bool = False,
+    page: int = 1,
+    limit: int = 25,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import gleif
+
+    cap = max(1, int(limit or 25))
+    pg = max(1, int(page or 1))
+    with _transport_ctx(transport):
+        if children:
+            return gleif.children(
+                str(children),
+                ultimate=_as_bool(ultimate_children, False),
+                page=pg,
+                limit=cap,
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        if lei:
+            return gleif.hierarchy(
+                str(lei),
+                include_parents=(True if parents is None else _as_bool(parents, True)),
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        if _as_bool(parents, False) and gleif.is_valid_lei(query):
+            return gleif.hierarchy(
+                query,
+                include_parents=True,
+                store=store,
+                limiter=limiter,
+                use_cache=use_cache,
+            )
+        return gleif.search(
+            query,
+            exact=_as_bool(exact, False),
+            bic=bic,
+            isin=isin,
+            country=country,
+            page=pg,
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )
+
+
+def _run_exclusions(
+    query: str = "",
+    *,
+    uei: str | None = None,
+    cage: str | None = None,
+    agency: str | None = None,
+    classification: str | None = None,
+    include_inactive: bool = False,
+    exact: bool = False,
+    live_api: bool = False,
+    refresh: bool = False,
+    cache_dir: str | Path | None = None,
+    limit: int = 25,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import exclusions
+
+    cap = max(1, int(limit or 25))
+    with _transport_ctx(transport):
+        return exclusions.search(
+            query,
+            uei=uei,
+            cage=cage,
+            agency=agency,
+            classification=classification,
+            include_inactive=_as_bool(include_inactive, False),
+            exact_only=_as_bool(exact, False),
+            live_api=_as_bool(live_api, False),
+            refresh=_as_bool(refresh, False),
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            cache_dir=_cache_dir_opt(cache_dir),
             use_cache=use_cache,
         )

@@ -20,7 +20,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .gates import cancel, list_gates, resolve_gate_parser, resume
+from .gates import cancel, list_gates, resolve_gate_parser, review_safety_gate
 from .results import AccessBlocker, Hit
 from .source import ingest_captured_body
 from .store import Store, open_store
@@ -52,19 +52,31 @@ def _describe(job: dict) -> dict:
     lname = (bits.get("lname") or [""])[0]
     year = ((bits.get("FiledDateL") or [""])[0].split("/") or [""])[-1]
 
-    if county and lname:
+    if gate == "safety-review":
+        seeking = f"Safety quarantine review: {p.get('reason') or q or url or 'suspect capture'}"
+    elif county and lname:
         seeking = (f"Every {county.title()} County case filed against a party named "
                    f"{lname.title()}" + (f" in {year}." if year else "."))
     else:
         seeking = f"Results for {q}." if q else "The records behind this search."
 
     age_s = max(0, time.time() - job.get("created_at", time.time()))
-    return {
+    out = {
         "token": job["token"], "url": url, "query": q, "source": job.get("source", ""),
         "gate": gate, "capture": capture, "seeking": seeking,
         "county": county.title(), "lname": lname.title(), "year": year,
         "age_s": age_s, "age": _age(age_s), "requested_by": req_by,
+        "capture_id": str(p.get("capture_id") or ""),
     }
+    if gate == "safety-review":
+        out["reason"] = p.get("reason") or ""
+        out["archive_ref"] = p.get("archive_ref") or {}
+        out["raw_sha256"] = p.get("raw_sha256") or ""
+        out["extracted_sha256"] = p.get("extracted_sha256") or ""
+        out["mechanical_checks"] = p.get("mechanical_checks") or {}
+        out["classifier_trace"] = p.get("classifier_trace")
+        out["extracted_preview"] = p.get("extracted_preview") or ""
+    return out
 
 
 def _age(s: float) -> str:
@@ -86,9 +98,9 @@ def collect(store: Store) -> list[dict]:
     gates = [_describe(j) for j in list_gates(store)]
     gates.sort(key=lambda g: -g["age_s"])
 
-    merged: dict[str, dict] = {}
+    merged: dict[tuple[str, str, str], dict] = {}
     for g in gates:
-        k = g["url"]
+        k = (g["url"], g["gate"], g.get("capture_id") or "")
         if k in merged:
             merged[k]["also"].append(g["token"])
         else:
@@ -175,7 +187,7 @@ def _handler(db_path=None):
             host = urlparse(f"//{self.headers.get('Host') or ''}").hostname or ""
             if host not in _LOOPBACK:
                 return False
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return False
             origin = self.headers.get("Origin")
@@ -204,7 +216,7 @@ def _handler(db_path=None):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if path not in ("/resume", "/cancel"):
+            if path not in ("/resume", "/cancel", "/review"):
                 return self._send(404, "not found", "text/plain")
             if not self._local_only():
                 return self._send(403, json.dumps(
@@ -239,6 +251,25 @@ def _handler(db_path=None):
                 extra = f" Dismissed {len(cleared)} gates." if len(cleared) > 1 else " Gate dismissed."
                 return self._send(200, json.dumps({
                     "ok": True, "cancelled": cleared, "message": extra.strip(),
+                }), "application/json")
+
+            if path == "/review":
+                verdict = str(data.get("verdict") or "").strip().lower()
+                note = str(data.get("note") or "")
+                res_obj, err = review_safety_gate(store, token, verdict=verdict, note=note)
+                if err:
+                    status = 400 if "invalid safety verdict" in err else 404
+                    return self._send(status, json.dumps({"ok": False, "message": err}), "application/json")
+                assert res_obj is not None
+                msg = (
+                    f"Approved capture ({res_obj['capture_id'] or token}); stripped text cleared."
+                    if res_obj["verdict"] == "approve"
+                    else f"Rejected capture ({res_obj['capture_id'] or token}) as adversarial."
+                )
+                return self._send(200, json.dumps({
+                    "ok": True,
+                    "message": msg,
+                    **res_obj,
                 }), "application/json")
 
             body = data.get("body") or ""

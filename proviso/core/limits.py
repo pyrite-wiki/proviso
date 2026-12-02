@@ -5,7 +5,6 @@ in production. Discovering them at runtime costs a worker's dispatch cycle.
 """
 from __future__ import annotations
 
-import os
 import random
 import re
 import time
@@ -120,6 +119,11 @@ POLICIES: dict[str, Policy] = {
         note="Keyless JSON API for contract opportunities and public attachments. "
              "Entity-registration detail pages are JS-only SPAs (use browser tier).",
     ),
+    # SAM.gov Federal Exclusions bulk V2 extract + optional live v4 API (#21).
+    "exclusions": Policy(
+        windows=[(60, 10), (3600, 120)], min_interval_s=1.0, index_origin="own-index",
+        note="SAM.gov Federal Exclusions bulk V2 CSV/ZIP extract + optional live v4 API (SAM_API_KEY via X-Api-Key header).",
+    ),
     # ProPublica Nonprofit Explorer v2 API (projects.propublica.org/nonprofits/api/v2) (#4).
     "nonprofit": Policy(
         windows=[(60, 20)], min_interval_s=0.5,
@@ -133,11 +137,17 @@ POLICIES: dict[str, Policy] = {
         note="Keyless JSON (EFTS full-text from 2001 + company submissions by CIK). "
              "Honours SEC's 10 req/s ceiling and declared User-Agent.",
     ),
-    # Sanctions bulk CSVs (OFAC SDN + EU Consolidated financial sanctions) (#3).
+    # GLEIF Global LEI Index (api.gleif.org/api/v1). Public limit 60 req/min;
+    # paced at 45/min to respect GLEIF Terms of Use (#23).
+    "gleif": Policy(
+        windows=[(60, 45), (3600, 1000)], min_interval_s=0.25,
+        note="Keyless GLEIF JSON:API v1 (60 req/min public limit; paced at 45/min).",
+    ),
+    # Sanctions bulk CSVs/XMLs (OFAC SDN, EU Consolidated, UK FCDO, UN SC) (#3, #22).
     "sanctions": Policy(
-        windows=[(60, 10)], min_interval_s=1.0, index_origin="own-index",
-        note="Open bulk CSV downloads (OFAC SDN + EU Consolidated) indexed locally "
-             "in SQLite with alias grouping and exact/fuzzy transliteration matching.",
+        windows=[(60, 15)], min_interval_s=1.0, index_origin="own-index",
+        note="Open bulk downloads (OFAC SDN, EU Consolidated, UK FCDO Sanctions List, "
+             "and UN Security Council Consolidated XML) indexed locally in SQLite.",
     ),
     # U.S. DOJ Foreign Agents Registration Act (efile.fara.gov/bulk + /api/v1).
     # FARA API throttles at 5 req / 10s (HTTP 429).
@@ -248,10 +258,15 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("lda.senate.gov", "", "lda"),
     ("fec.gov", "/files/bulk-downloads/", "fec"),
     ("api.open.fec.gov", "", "fec"),
+    ("api.sam.gov", "/entity-information/", "exclusions"),
+    ("sam.gov", "/api/prod/fileextractservices/", "exclusions"),
     ("sam.gov", "/api/", "samgov"),
     ("sec.gov", "", "sec"),
+    ("api.gleif.org", "", "gleif"),
     ("sanctionslistservice.ofac.treas.gov", "", "sanctions"),
     ("webgate.ec.europa.eu", "", "sanctions"),
+    ("sanctionslist.fcdo.gov.uk", "", "sanctions"),
+    ("scsanctions.un.org", "", "sanctions"),
     ("efile.fara.gov", "", "fara"),
     ("fara.gov", "", "fara"),
     ("api.openalex.org", "", "openalex"),

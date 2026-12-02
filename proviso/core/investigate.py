@@ -13,21 +13,20 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
 import inspect
-from pathlib import Path
 import re
 from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
 from . import extract as _extract
-from .builtin_specs import SOURCE_OPTIONS
-from .env import RequestCancelled, cancel_event_var, check_cancelled
+from .env import RequestCancelled, as_bool as _as_bool, check_cancelled, env_get
 from .limits import Limiter
-from .registry import get_spec, include_optional_plugins
+from .registry import disabled_optional_plugin, get_spec
 from .results import (
     AccessBlocker,
     AwaitingHuman,
     Blocker,
     Coverage,
+    Held,
     Hit,
     Outcome,
     RateLimited,
@@ -39,6 +38,7 @@ DEFAULT_SOURCES: tuple[str, ...] = (
     "usaspending",
     "samgov",
     "sec",
+    "gleif",
     "nonprofit",
     "lda",
     "fara",
@@ -51,6 +51,7 @@ DEFAULT_SOURCES: tuple[str, ...] = (
 _EIN_RE = re.compile(_extract.IDENTIFIERS["ein"])
 _CIK_URL_RE = re.compile(r"(?:CIK=|/edgar/browse/\?CIK=)(\d{4,10})", re.I)
 _UEI_RE = re.compile(_extract.IDENTIFIERS["uei"])
+_LEI_RE = re.compile(_extract.IDENTIFIERS["lei"])
 _AWARD_RE = re.compile(_extract.IDENTIFIERS["federal_award"])
 _DOCKET_RE = re.compile(_extract.IDENTIFIERS["docket"])
 _DOMAIN_SUFFIX_GOV = (".gov", ".mil", "sec.gov", "courtlistener.com", "usaspending.gov",
@@ -133,20 +134,6 @@ def _opt(ex: dict[str, Any], primary: str, *aliases: str, default: Any = None) -
         if key in ex and ex[key] is not None:
             return ex[key]
     return default
-
-
-def _as_bool(v: Any, default: bool = False) -> bool:
-    if v is None:
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("false", "0", "no", "off", ""):
-            return False
-        if s in ("true", "1", "yes", "on"):
-            return True
-    return bool(v)
 
 
 def _unknown_opts_error(
@@ -319,6 +306,21 @@ def _run_single_source_with_store(
             transport=transport,
             label=source_name,
         )
+    disabled = disabled_optional_plugin(source_name)
+    if disabled is not None:
+        pack = disabled["pack"]
+        return AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source_name], errored={source_name: "pack-disabled"}),
+            mechanism=Blocker.WRONG_ID_TYPE,
+            url="",
+            detail=(
+                f"Source {source_name!r} belongs to the optional {pack!r} pack, which is currently disabled. "
+                f"Enable it via `proviso plugin enable {pack}`, MCP "
+                f"`proviso_pack_manage(pack={pack!r}, enable=True)`, or set "
+                f"PROVISO_ENABLED_PACKS={pack}."
+            ),
+        )
     return AccessBlocker(
         query=query,
         coverage=Coverage(queried=[source_name], errored={source_name: "unknown-source"}),
@@ -358,6 +360,7 @@ def extract_pivots(
         "cik": [],
         "ein": [],
         "uei": [],
+        "lei": [],
         "award_ids": [],
         "fara_reg_numbers": [],
         "dockets": [],
@@ -387,6 +390,11 @@ def extract_pivots(
             for ukey in ("uei", "recipient_uei"):
                 if meta.get(ukey):
                     _add_unique(pivots["uei"], str(meta[ukey]).upper())
+            # LEI (ISO 17442 verified)
+            if meta.get("lei"):
+                lei_cand = str(meta["lei"]).strip().upper()
+                if _extract.is_valid_lei(lei_cand):
+                    _add_unique(pivots["lei"], lei_cand)
             # Awards / PIIDs
             for akey in ("award_id", "piid"):
                 if meta.get(akey):
@@ -421,6 +429,10 @@ def extract_pivots(
                     _add_unique(pivots["uei"], tok)
             for m in _DOCKET_RE.finditer(blob):
                 _add_unique(pivots["dockets"], m.group(0))
+            for m in _LEI_RE.finditer(blob):
+                lei_tok = m.group(0).upper()
+                if _extract.is_valid_lei(lei_tok):
+                    _add_unique(pivots["lei"], lei_tok)
 
     return pivots
 
@@ -577,7 +589,7 @@ def run_investigation(
 
         pivots = extract_pivots(outcomes, seed_domain=clean_domain or None)
 
-        from ..sources import crtsh, nonprofit, sec
+        from ..sources import crtsh, exclusions, gleif, nonprofit, sec
 
         pivot_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = []
         for ein in pivots["ein"][:3]:
@@ -594,6 +606,34 @@ def run_investigation(
                     cik, limit=limit, store=s, limiter=l, use_cache=use_cache
                 ),
             ))
+        if pivots["uei"] and (
+            inspect_bulk_status("exclusions")["bulk_ready"]
+            or bool((env_get("SAM_API_KEY") or "").strip())
+        ):
+            for uei in pivots["uei"][:3]:
+                if exclusions.is_valid_uei(uei):
+                    pivot_tasks.append((
+                        f"exclusions:uei:{uei}",
+                        lambda s, l, uei=uei: exclusions.by_uei(
+                            uei, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    ))
+        already_hierarchy_leis: set[str] = set()
+        for out in outcomes.values():
+            if not isinstance(out, Hit):
+                continue
+            for res in out.results:
+                meta = res.meta or {}
+                if meta.get("hierarchy_resolved") and meta.get("lei"):
+                    already_hierarchy_leis.add(str(meta["lei"]).strip().upper())
+        for lei in pivots["lei"][:2]:
+            if lei not in already_hierarchy_leis:
+                pivot_tasks.append((
+                    f"gleif:hierarchy:{lei}",
+                    lambda s, l, lei=lei: gleif.hierarchy(
+                        lei, store=s, limiter=l, use_cache=use_cache
+                    ),
+                ))
         already_domains = {clean_domain} if "crtsh" in outcomes and clean_domain else set()
         for dom in pivots["domains"][:2]:
             if dom not in already_domains:
@@ -624,9 +664,9 @@ def run_investigation(
     hit_sources = [k for k, o in all_outcomes.items() if isinstance(o, Hit)]
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
     incomplete_sources: dict[str, dict[str, str]] = {
-        k: {"type": type(o).__name__, "detail": getattr(o, "detail", "")}
+        k: {"type": type(o).__name__, "detail": getattr(o, "detail", "") or getattr(o, "reason", "")}
         for k, o in all_outcomes.items()
-        if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman))
+        if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman, Held))
     }
     for src in skipped_cold_bulk:
         incomplete_sources[src] = {
