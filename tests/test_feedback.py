@@ -163,3 +163,65 @@ def test_usage_skill_points_at_the_protocol(rel):
     text = (ROOT / rel).read_text()
     assert "FEEDBACK.local.md" in text and "docs/feedback.md" in text
     assert "PROVISO_FEEDBACK" in text and "feedback" in text.lower()
+
+
+def test_mcp_feedback_appends_0600_warns_git_and_never_creates_store(cwd, tmp_path, monkeypatch, capsys):
+    """#11: MCP proviso_feedback writes 0600 notes, warns if git-tracked without stdout leak, and never opens store.db."""
+    from proviso import mcp_server
+
+    db = tmp_path / "mcp-no-store.db"
+    monkeypatch.setenv("PROVISO_DB", str(db))
+
+    r1 = mcp_server.call_mcp_tool(
+        "proviso_feedback",
+        {"text": "EDGAR 403 on default UA", "severity": "high"},
+    )
+    assert r1["isError"] is False
+    p1 = json.loads(r1["content"][0]["text"])
+    fb_file = cwd / "FEEDBACK.local.md"
+    assert Path(p1["path"]) == fb_file
+    assert p1["created"] is True
+    assert p1["severity"] == "high"
+    assert stat.S_IMODE(fb_file.stat().st_mode) == 0o600
+    assert "EDGAR 403 on default UA" in fb_file.read_text()
+    assert not db.exists()
+    assert capsys.readouterr().out == ""
+
+    # Git-tracked feedback location warns inside payload without polluting stdout
+    if shutil.which("git") is not None:
+        repo = tmp_path / "grepo"
+        repo.mkdir()
+        _git("init", "-q", cwd=repo)
+        monkeypatch.setenv(fb.ENV, str(repo / "notes.md"))
+        r2 = mcp_server.call_mcp_tool("proviso_feedback", {"text": "tracked note"})
+        assert r2["isError"] is False
+        p2 = json.loads(r2["content"][0]["text"])
+        assert p2["tracked"] is True and "warning" in p2
+        assert capsys.readouterr().out == ""
+
+    # Validation errors return isError=True
+    for bad_args in ({"text": "   "}, {"text": "ok", "severity": "fatal"}):
+        bad = mcp_server.call_mcp_tool("proviso_feedback", bad_args)
+        assert bad["isError"] is True
+
+
+def test_mcp_feedback_falls_back_when_cwd_unwritable(tmp_path, monkeypatch):
+    """#11: when CWD is unwritable (e.g. GUI MCP cwd='/') and PROVISO_FEEDBACK is unset, fall back to ~/.proviso."""
+    from proviso import mcp_server
+
+    monkeypatch.delenv(fb.ENV, raising=False)
+    fallback_expected = Path.home() / ".proviso" / fb.DEFAULT_NAME
+    orig_append = fb.append_entry
+
+    def _fail_cwd(text, severity=None, path=None):
+        if path is None:
+            raise PermissionError("read-only root '/'")
+        return orig_append(text, severity, path=path)
+
+    monkeypatch.setattr(fb, "append_entry", _fail_cwd)
+    res = mcp_server.call_mcp_tool("proviso_feedback", {"text": "gui host fallback"})
+    assert res["isError"] is False
+    data = json.loads(res["content"][0]["text"])
+    assert Path(data["path"]) == fallback_expected
+    assert "gui host fallback" in fallback_expected.read_text()
+    assert stat.S_IMODE(fallback_expected.stat().st_mode) == 0o600

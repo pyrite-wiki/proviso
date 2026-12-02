@@ -23,6 +23,7 @@ from .core import archive as _archive
 from .core.archive import default_archive_path
 from .core import doctor as _doctor
 from .core import extract as _extract
+from .core import feedback as _feedback
 from .core import gates as _gates
 from .core import http as _http
 from .core import investigate as _investigate
@@ -31,9 +32,11 @@ from .core.limits import Limiter, POLICIES
 from .core.registry import (
     all_specs,
     available_optional_plugins,
+    enabled_packs,
     get_spec,
     include_optional_plugins,
     known_packs,
+    set_pack_enabled,
 )
 from .core.results import Hit
 from .core.store import Store, db_location
@@ -248,6 +251,52 @@ def list_mcp_tools() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+            },
+        },
+        {
+            "name": "proviso_feedback",
+            "description": (
+                "Append a private, owner-only (0600) timestamped usability friction note to "
+                "FEEDBACK.local.md (or $PROVISO_FEEDBACK) without opening store.db."
+            ),
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "What you tried, what happened, and what you expected (keep local/private; redact before public GitHub issues).",
+                    },
+                    "severity": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "default": "medium",
+                        "description": "Friction severity: low (papercut), medium (cost time), high (blocked task or risked wrong conclusion).",
+                    },
+                },
+            },
+        },
+        {
+            "name": "proviso_pack_manage",
+            "description": (
+                "Enable or disable an opt-in shipped source pack (e.g. 'us-state-local', 'federal-open-data', "
+                "'vendor-docs', or 'all'), persisting to enabled-packs.json and refreshing active sources immediately."
+            ),
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "required": ["pack", "enable"],
+                "properties": {
+                    "pack": {
+                        "type": "string",
+                        "description": "Optional source pack slug (e.g. 'us-state-local', 'federal-open-data', 'vendor-docs', or 'all').",
+                    },
+                    "enable": {
+                        "type": "boolean",
+                        "description": "True to enable the pack, False to disable it.",
+                    },
+                },
             },
         },
     ]
@@ -547,6 +596,89 @@ def _tool_doctor(*, store: Store | None = None) -> dict[str, Any]:
     return _text_result(_doctor.collect_diagnostics(store=store))
 
 
+def _tool_feedback(args: dict[str, Any]) -> dict[str, Any]:
+    text = str(args.get("text") or "").strip()
+    severity = args.get("severity", "medium")
+    if severity is not None and (not isinstance(severity, str) or severity not in _feedback.SEVERITIES):
+        return _text_result(
+            {"error": f"severity must be one of {', '.join(_feedback.SEVERITIES)}"},
+            is_error=True,
+        )
+    try:
+        explicit = (os.environ.get(_feedback.ENV) or "").strip()
+        try:
+            res = _feedback.append_entry(text, severity)
+        except OSError:
+            if explicit:
+                raise
+            fallback_path = Path.home() / ".proviso" / _feedback.DEFAULT_NAME
+            res = _feedback.append_entry(text, severity, path=fallback_path)
+    except (ValueError, OSError) as e:
+        return _text_result({"error": str(e)}, is_error=True)
+    payload: dict[str, Any] = {
+        "path": res["path"],
+        "created": res["created"],
+        "severity": severity,
+        "tracked": res["tracked"],
+    }
+    if res["tracked"]:
+        payload["warning"] = (
+            f"{res['path']} is inside a git checkout and not gitignored; "
+            "raw notes may name your task and local paths. Add it to .gitignore or set PROVISO_FEEDBACK."
+        )
+    return _text_result(payload)
+
+
+def _tool_pack_manage(args: dict[str, Any]) -> dict[str, Any]:
+    pack = str(args.get("pack") or "").strip().lower()
+    enable = args.get("enable")
+    if not isinstance(enable, bool):
+        return _text_result(
+            {"error": f"'enable' must be a JSON boolean (true or false), got {enable!r}"},
+            is_error=True,
+        )
+    try:
+        persisted_packs = set_pack_enabled(pack, enable)
+    except ValueError as e:
+        return _text_result({"error": str(e)}, is_error=True)
+
+    effective = sorted(enabled_packs())
+    opt_rows = available_optional_plugins()
+    warn_msg = None
+    if not enable and (
+        pack in effective
+        or "all" in effective
+        or "*" in effective
+        or (pack == "all" and bool(effective))
+    ):
+        warn_msg = (
+            "enabled-packs.json was updated on disk, but PROVISO_ENABLED_PACKS "
+            "in the process environment keeps the pack active for this process."
+        )
+    out: dict[str, Any] = {
+        "action": "enable" if enable else "disable",
+        "pack": pack,
+        "persisted_enabled_packs": persisted_packs,
+        "effective_enabled_packs": effective,
+        "active_sources": [s.name for s in all_specs()],
+        "optional_plugins": opt_rows,
+    }
+    if warn_msg:
+        out["warning"] = warn_msg
+    return _text_result(out)
+
+
+_NO_STORE_TOOLS: frozenset[str] = frozenset({
+    "proviso_sources",
+    "proviso_archive_verify",
+    "proviso_doctor",
+    "proviso_gate_list",
+    "proviso_gate_get",
+    "proviso_feedback",
+    "proviso_pack_manage",
+})
+
+
 def call_mcp_tool(
     name: str,
     arguments: dict[str, Any] | None = None,
@@ -557,16 +689,18 @@ def call_mcp_tool(
     """Execute one named MCP tool synchronously against core proviso modules."""
     args = dict(arguments or {})
 
-    readonly_no_store = {
+    no_store_handlers = {
         "proviso_sources": lambda: _tool_sources(args),
         "proviso_archive_verify": lambda: _tool_archive_verify(args),
         "proviso_doctor": lambda: _tool_doctor(store=store),
         "proviso_gate_list": lambda: _tool_gate_list(args, store=store),
         "proviso_gate_get": lambda: _tool_gate_get(args, store=store),
+        "proviso_feedback": lambda: _tool_feedback(args),
+        "proviso_pack_manage": lambda: _tool_pack_manage(args),
     }
-    if name in readonly_no_store:
+    if name in no_store_handlers:
         try:
-            return readonly_no_store[name]()
+            return no_store_handlers[name]()
         except Exception as e:
             return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
 
@@ -627,7 +761,7 @@ def handle_jsonrpc_message(
             "id": msg_id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": True}},
                 "serverInfo": {"name": "proviso", "version": __version__},
             },
         }
@@ -663,11 +797,18 @@ def serve_stdio(
     reader = in_stream or sys.stdin
     writer = out_stream or sys.stdout
     owns_store = store is None
-    store = store or Store()
-    if limiter is None:
-        limiter = Limiter(store)
-        limiter.wait_for_spacing = True
-        limiter.wait_max_s = 5.0
+    active_store = store
+    active_limiter = limiter
+
+    def _ensure_session_store() -> tuple[Store, Limiter]:
+        nonlocal active_store, active_limiter
+        if active_store is None:
+            active_store = Store()
+        if active_limiter is None:
+            active_limiter = Limiter(active_store)
+            active_limiter.wait_for_spacing = True
+            active_limiter.wait_max_s = 5.0
+        return active_store, active_limiter
 
     try:
         for line in reader:
@@ -686,14 +827,30 @@ def serve_stdio(
                 writer.flush()
                 continue
 
-            resp = handle_jsonrpc_message(msg, store=store, limiter=limiter)
+            call_store = active_store
+            call_limiter = active_limiter
+            method = str(msg.get("method") or "")
+            tool_name = str((msg.get("params") or {}).get("name") or "") if method == "tools/call" else ""
+            if method == "tools/call" and tool_name not in _NO_STORE_TOOLS:
+                call_store, call_limiter = _ensure_session_store()
+
+            resp = handle_jsonrpc_message(msg, store=call_store, limiter=call_limiter)
             if resp is not None:
                 writer.write(json.dumps(resp, default=str) + "\n")
                 writer.flush()
+                if (
+                    method == "tools/call"
+                    and tool_name == "proviso_pack_manage"
+                    and isinstance(resp.get("result"), dict)
+                    and not resp["result"].get("isError")
+                ):
+                    notif = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+                    writer.write(json.dumps(notif) + "\n")
+                    writer.flush()
         return 0
     finally:
-        if owns_store:
-            store.close()
+        if owns_store and active_store is not None:
+            active_store.close()
 
 
 def main() -> int:

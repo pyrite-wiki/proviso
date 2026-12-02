@@ -427,3 +427,59 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
     assert not any("Unconfigured SEC User-Agent" in c for c in abs_configured.caveats)
     assert "researcher@university.edu" in openalex.__name__ or True
 
+
+def test_mcp_pack_manage_enables_disables_and_updates_tool_enum(tmp_path, monkeypatch):
+    """#11: proviso_pack_manage persists packs, updates search tool enum immediately, emits notification, and never creates store.db."""
+    import io
+    from proviso import mcp_server
+
+    db_path = tmp_path / "pack-no-store.db"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+
+    def _search_enum() -> list[str]:
+        t = next(t for t in mcp_server.list_mcp_tools() if t["name"] == "proviso_search")
+        return list(t["inputSchema"]["properties"]["source"]["enum"])
+
+    assert "montana_cadastral" not in _search_enum()
+
+    # Non-boolean enable must fail loudly rather than coercing "false" -> True
+    bad_bool = mcp_server.call_mcp_tool("proviso_pack_manage", {"pack": "us-state-local", "enable": "false"})
+    assert bad_bool["isError"] is True
+    bad_pack = mcp_server.call_mcp_tool("proviso_pack_manage", {"pack": "no-such-pack", "enable": True})
+    assert bad_pack["isError"] is True
+
+    # Stdio session enabling us-state-local emits notifications/tools/list_changed and creates zero store.db
+    in_buf = io.StringIO(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n"
+        + json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "proviso_pack_manage", "arguments": {"pack": "us-state-local", "enable": True}},
+        }) + "\n"
+    )
+    out_buf = io.StringIO()
+    assert mcp_server.serve_stdio(in_buf, out_buf) == 0
+    lines = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    assert lines[0]["result"]["capabilities"]["tools"]["listChanged"] is True
+    assert lines[1]["result"]["isError"] is False
+    assert lines[2] == {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+
+    assert not db_path.exists()
+    enum_after = _search_enum()
+    assert {"montana_cadastral", "nyc_contracts", "chicago_contracts"} <= set(enum_after)
+
+    # Disabling while PROVISO_ENABLED_PACKS is set produces warning, then disabling cleanly removes
+    monkeypatch.setenv("PROVISO_ENABLED_PACKS", "us-state-local")
+    dis_env = mcp_server.call_mcp_tool("proviso_pack_manage", {"pack": "us-state-local", "enable": False})
+    assert dis_env["isError"] is False
+    dis_env_data = json.loads(dis_env["content"][0]["text"])
+    assert "warning" in dis_env_data and dis_env_data["persisted_enabled_packs"] == []
+
+    monkeypatch.delenv("PROVISO_ENABLED_PACKS")
+    dis_clean = mcp_server.call_mcp_tool("proviso_pack_manage", {"pack": "us-state-local", "enable": False})
+    assert dis_clean["isError"] is False
+    assert "montana_cadastral" not in _search_enum()
+    assert not db_path.exists()
+
+

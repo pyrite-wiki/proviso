@@ -278,6 +278,8 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
         "proviso_gate_cancel",
         "proviso_archive_verify",
         "proviso_doctor",
+        "proviso_feedback",
+        "proviso_pack_manage",
     } == tool_names
 
     # 3. tools/call on proviso_sources, proviso_extract, proviso_limits, proviso
