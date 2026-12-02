@@ -213,8 +213,8 @@ POLICIES: dict[str, Policy] = {
     ),
     # Public package registries (PyPI, npm, crates.io) slopsquatting guard (#37).
     "packages": Policy(
-        windows=[(60, 60)], min_interval_s=0.35,
-        note="Public package existence lookups across PyPI, npm, and crates.io (<=1 req/s per host bucket).",
+        windows=[(60, 90), (3600, 2400)], min_interval_s=0.0,
+        note="Dispatch bucket for PyPI/npm/crates.io lookups (per-registry host buckets enforce 1.0s spacing).",
     ),
     "packages_pypi": Policy(
         windows=[(60, 45), (3600, 1200)], min_interval_s=1.0,
@@ -312,6 +312,11 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("api.search.brave.com", "", "web"),
     ("google.serper.dev", "", "web"),
     ("api.tavily.com", "", "web"),
+    ("pypi.org", "", "packages_pypi"),
+    ("registry.npmjs.org", "", "packages_npm"),
+    ("crates.io", "", "packages_crates"),
+    ("api.osv.dev", "", "osv"),
+    ("api.first.org", "", "epss"),
 ]
 
 

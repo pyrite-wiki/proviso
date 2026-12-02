@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 
+import pytest
+
 from proviso import mcp_server
 from proviso.cli import EXIT_ACCESS_BLOCKER, EXIT_HIT, EXIT_VERIFIED_ABSENCE, main
 from proviso.core import conformance, limits, registry
@@ -211,3 +213,36 @@ def test_packages_all_registries_cli_mcp_and_conformance(tmp_path, monkeypatch, 
     assert "packages" in {s.name for s in registry.all_specs()}
     chk = conformance.check_source("packages")
     assert chk["passed"] is True, chk["errors"]
+
+
+@pytest.mark.real_spacing
+def test_packages_registry_all_real_spacing_no_self_throttle(tmp_path):
+    """Multi-registry sweep across PyPI/npm/crates uses per-host spacing without self-throttling on `packages`."""
+    pypi_hit = json.dumps({
+        "info": {"name": "requests", "version": "2.32.3", "summary": "HTTP for Humans"},
+        "releases": {"2.32.3": [{"upload_time_iso_8601": "2011-02-14T00:00:00Z"}]},
+    })
+    npm_hit = json.dumps({
+        "name": "requests",
+        "dist-tags": {"latest": "1.0.0"},
+        "versions": {"1.0.0": {}},
+        "time": {"created": "2015-01-01T00:00:00Z"},
+    })
+    crates_hit = json.dumps({
+        "crate": {"id": "requests", "name": "requests", "newest_version": "0.1.0", "created_at": "2020-01-01T00:00:00Z", "num_versions": 1},
+        "versions": [],
+    })
+    tr = _PkgTransport({
+        "https://pypi.org/pypi/requests/json": (pypi_hit, None),
+        "https://registry.npmjs.org/requests": (npm_hit, None),
+        "https://crates.io/api/v1/crates/requests": (crates_hit, None),
+    })
+    with Store(tmp_path / "real_spacing.db") as st, use_transport(tr):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        out = packages.search("requests", registry="all", store=st, limiter=lim, use_cache=False)
+
+    assert isinstance(out, Hit)
+    assert out.coverage.responsive == ["packages:pypi", "packages:npm", "packages:crates"]
+    assert out.coverage.rate_limited == []
+    assert [r.meta["registry"] for r in out.results] == ["pypi", "npm", "crates"]

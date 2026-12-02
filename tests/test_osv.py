@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import time
+
+import pytest
 
 from proviso import mcp_server
 from proviso.cli import EXIT_ACCESS_BLOCKER, EXIT_HIT, EXIT_VERIFIED_ABSENCE, main
@@ -314,3 +317,73 @@ def test_investigate_cve_and_ghsa_pivots_and_conformance(tmp_path, monkeypatch):
     chk = conformance.check_source("osv")
     assert chk["passed"] is True, chk["errors"]
     assert chk["entry_points"] == ["osv.search", "osv.by_id"]
+
+
+@pytest.mark.real_spacing
+def test_osv_real_spacing_hydration_and_withdrawn_filtering(tmp_path):
+    """Hydration waits out sub-second spacing cleanly, and withdrawn advisories are excluded from coord/lockfile searches."""
+    mode = {"withdrawn_only": False}
+
+    def _get(url: str, *, query: str):
+        if "api.first.org" in url:
+            return json.dumps({
+                "status": "OK",
+                "total": 1,
+                "data": [{"cve": "CVE-2019-10906", "epss": "0.42150", "percentile": "0.97400", "date": "2026-12-01"}],
+            }), None
+        if "GHSA-wdrn-0000-0001" in url:
+            return json.dumps({
+                "id": "GHSA-wdrn-0000-0001",
+                "summary": "Withdrawn advisory",
+                "withdrawn": "2025-02-01T00:00:00Z",
+            }), None
+        return "{}", None
+
+    def _post(url: str, payload: dict, *, query: str):
+        if url.endswith("/v1/querybatch"):
+            if mode["withdrawn_only"]:
+                return json.dumps({"results": [{"vulns": [{"id": "GHSA-wdrn-0000-0001", "modified": "2025-02-01T00:00:00Z"}]}]}), None
+            return json.dumps({"results": [{"vulns": [{"id": "GHSA-462w-v97r-4m45", "modified": "2024-09-24T21:03:59Z"}]}]}), None
+        if mode["withdrawn_only"]:
+            return json.dumps({
+                "vulns": [{
+                    "id": "GHSA-wdrn-0000-0001",
+                    "summary": "Withdrawn advisory",
+                    "withdrawn": "2025-02-01T00:00:00Z",
+                }]
+            }), None
+        return json.dumps({
+            "vulns": [{
+                "id": "GHSA-462w-v97r-4m45",
+                "summary": "Jinja2 sandbox escape via string formatting",
+                "aliases": ["CVE-2019-10906"],
+            }]
+        }), None
+
+    req = tmp_path / "requirements.txt"
+    req.write_text("Jinja2==2.4.1\n", encoding="utf-8")
+
+    with Store(tmp_path / "osv_spacing.db") as st, use_transport(_OsvTransport(get_handler=_get, post_handler=_post)):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+
+        hit = osv.search("jinja2@2.4.1", ecosystem="PyPI", store=st, limiter=lim, use_cache=False)
+        assert isinstance(hit, Hit)
+        assert hit.results[0].meta["aliases"] == ["CVE-2019-10906"]
+        assert hit.results[0].meta["epss"]["score"] == 0.4215
+
+        mode["withdrawn_only"] = True
+        time.sleep(0.25)
+        coord_miss = osv.search("jinja2@2.4.1", ecosystem="PyPI", store=st, limiter=lim, use_cache=False)
+        assert isinstance(coord_miss, VerifiedAbsence)
+        assert any("withdrawn" in c.lower() for c in coord_miss.caveats)
+
+        time.sleep(0.25)
+        lock_miss = osv.query_lockfile(req, store=st, limiter=lim, use_cache=False)
+        assert isinstance(lock_miss, VerifiedAbsence)
+        assert any("withdrawn" in c.lower() for c in lock_miss.caveats)
+
+        time.sleep(0.25)
+        direct_hit = osv.by_id("GHSA-wdrn-0000-0001", store=st, limiter=lim, use_cache=False)
+        assert isinstance(direct_hit, Hit)
+        assert "Withdrawn advisory" in direct_hit.results[0].meta["entity_caveat"]

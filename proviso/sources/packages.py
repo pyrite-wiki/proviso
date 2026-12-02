@@ -659,7 +659,7 @@ def _search_one_registry(
             and err is not None
             and "safety cap" in str(getattr(err, "detail", "")).lower()
         ):
-            ok2, retry2, why2 = limiter.reserve(bucket)
+            ok2, retry2, why2 = limiter.reserve(bucket, wait_spacing=True)
             if not ok2:
                 return None, RateLimited(
                     query=query,

@@ -367,7 +367,7 @@ def fetch_epss(
                 body = cached[0] if isinstance(cached[0], str) else json.dumps(cached[0])
 
         if body is None:
-            ok, _wait, _why = limiter.reserve("epss")
+            ok, _wait, _why = limiter.reserve("epss", wait_spacing=(start > 0))
             if not ok:
                 any_error = True
                 continue
@@ -478,7 +478,7 @@ def _vuln_to_result(
 
     caveats: list[str] = []
     if withdrawn:
-        caveats.append(f"Withdrawn advisory ({withdrawn}); excluded from coordinate query results.")
+        caveats.append(f"Withdrawn advisory ({withdrawn}); retained because queried directly by ID.")
     if cves and best_epss is None:
         caveats.append(
             f"EPSS score for {', '.join(cves[:2])} is unscored/unavailable (FIRST total:0 does not negate CVE validity)."
@@ -563,7 +563,7 @@ def _hydrate_advisories(
         token: str | None = None
         for _ in range(_MAX_BATCH_PAGES):
             if limiter is not None:
-                ok, _w, _r = limiter.reserve(SOURCE)
+                ok, _w, _r = limiter.reserve(SOURCE, wait_spacing=True)
                 if not ok:
                     break
             pl = dict(coord_query)
@@ -588,7 +588,7 @@ def _hydrate_advisories(
             if not vid or vid in by_id:
                 continue
             if limiter is not None:
-                ok, _w, _r = limiter.reserve(SOURCE)
+                ok, _w, _r = limiter.reserve(SOURCE, wait_spacing=True)
                 if not ok:
                     break
             body, err = get_fn(
@@ -720,7 +720,7 @@ def query_lockfile(
 
         for chunk_start in range(0, len(coords), _BATCH_CHUNK_SIZE):
             chunk = coords[chunk_start : chunk_start + _BATCH_CHUNK_SIZE]
-            allowed, wait_s, reason = active_limiter.reserve(SOURCE)
+            allowed, wait_s, reason = active_limiter.reserve(SOURCE, wait_spacing=(chunk_start > 0))
             if not allowed:
                 return RateLimited(
                     query=label,
@@ -796,8 +796,28 @@ def query_lockfile(
         hydrated = _hydrate_advisories(stubs_unique, query_label=label, limiter=active_limiter)
         hyd_by_id = {str(v.get("id")): v for v in hydrated if v.get("id")}
 
+        active_matches = [
+            (pkg_meta, stub)
+            for pkg_meta, stub in all_matches
+            if not str(hyd_by_id.get(str(stub["id"]), stub).get("withdrawn") or "").strip()
+        ]
+        withdrawn_count = len(all_matches) - len(active_matches)
+        if withdrawn_count > 0:
+            caveats.append(f"Excluded {withdrawn_count} withdrawn OSV advisory(ies).")
+
+        if not active_matches:
+            return verified_absence(
+                label,
+                cov,
+                f"OSV batch check across {len(coords)} pinned dependencies in {p.name}",
+                probes=probes,
+                not_searched=list(NOT_SEARCHED),
+                caveats=caveats,
+            )
+
         cve_candidates: list[str] = []
-        for v in hyd_by_id.values():
+        for _, stub in active_matches[:cap]:
+            v = hyd_by_id.get(str(stub["id"]), stub)
             vid = str(v.get("id") or "")
             if _CVE_RE.fullmatch(vid):
                 cve_candidates.append(vid)
@@ -811,7 +831,7 @@ def query_lockfile(
         )
 
         results: list[Result] = []
-        for pkg_meta, stub in all_matches[:cap]:
+        for pkg_meta, stub in active_matches[:cap]:
             full_v = hyd_by_id.get(str(stub["id"]), stub)
             res = _vuln_to_result(
                 full_v,
@@ -821,8 +841,12 @@ def query_lockfile(
                 context_pkg=pkg_meta,
                 store=active_store,
             )
-            res.meta["total_matches"] = len(all_matches)
+            res.meta["total_matches"] = len(active_matches)
             results.append(res)
+        if withdrawn_count > 0 and results:
+            prev_cav = str(results[0].meta.get("entity_caveat") or "").strip()
+            w_msg = f"Excluded {withdrawn_count} withdrawn OSV advisory(ies)."
+            results[0].meta["entity_caveat"] = f"{prev_cav} {w_msg}".strip() if prev_cav else w_msg
 
         return Hit(query=label, coverage=cov, results=results, probes=probes)
 
@@ -875,12 +899,23 @@ def search(
 
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
+        search_caveats = list(STANDING_CAVEATS)
 
         def _coord_post_transport(req_url: str, *, source: str, query: str = "", headers: dict | None = None):
             all_stubs: list[dict[str, Any]] = []
             page_token: str | None = None
             has_more = False
             for page_idx in range(_MAX_BATCH_PAGES):
+                if page_idx > 0:
+                    ok_p, p_retry, p_why = active_limiter.reserve(SOURCE, wait_spacing=True)
+                    if not ok_p:
+                        return None, RateLimited(
+                            query=query,
+                            coverage=Coverage(queried=[source], rate_limited=[source]),
+                            source=source,
+                            retry_after_s=math.ceil(p_retry) if p_retry else None,
+                            detail=p_why,
+                        )
                 one_q = dict(q_payload)
                 if page_token:
                     one_q["page_token"] = page_token
@@ -892,6 +927,8 @@ def search(
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                     max_bytes=OSV_MAX_BODY_BYTES,
                 )
+                if page_idx > 0 and err is None:
+                    active_limiter.note_outcome(SOURCE, None)
                 if err is not None:
                     return None, err
                 try:
@@ -937,13 +974,20 @@ def search(
                 return RecognizedEmpty("osv querybatch: results[0] has 0 vulnerabilities")
 
             full_vulns = _hydrate_advisories(
-                stubs[:cap],
+                stubs,
                 coord_query=q_payload,
                 query_label=asked_str,
                 limiter=active_limiter,
             )
+            active_vulns = [v for v in full_vulns if not str(v.get("withdrawn") or "").strip()]
+            withdrawn_count = len(full_vulns) - len(active_vulns)
+            if withdrawn_count > 0:
+                search_caveats.append(f"Excluded {withdrawn_count} withdrawn OSV advisory(ies).")
+            if not active_vulns:
+                return RecognizedEmpty(f"osv querybatch: all {withdrawn_count} advisory(ies) withdrawn")
+
             cve_ids: list[str] = []
-            for v in full_vulns:
+            for v in active_vulns[:cap]:
                 vid = str(v.get("id") or "")
                 if _CVE_RE.fullmatch(vid):
                     cve_ids.append(vid)
@@ -956,7 +1000,7 @@ def search(
                 else ({}, "disabled" if not epss else "none")
             )
             results: list[Result] = []
-            for v in full_vulns[:cap]:
+            for v in active_vulns[:cap]:
                 r = _vuln_to_result(
                     v,
                     query=asked_str,
@@ -965,11 +1009,16 @@ def search(
                     context_pkg=(canon_eco, norm_name, eff_ver or "*"),
                     store=active_store,
                 )
-                r.meta["total_matches"] = len(stubs)
+                r.meta["total_matches"] = len(active_vulns)
+                cav_extras: list[str] = []
+                if withdrawn_count > 0:
+                    cav_extras.append(f"Excluded {withdrawn_count} withdrawn OSV advisory(ies).")
                 if entry.get("truncated_pagination"):
+                    cav_extras.append(f"OSV pagination truncated after {_MAX_BATCH_PAGES} pages.")
+                if cav_extras:
                     prev_cav = str(r.meta.get("entity_caveat") or "").strip()
-                    msg = f"OSV pagination truncated after {_MAX_BATCH_PAGES} pages."
-                    r.meta["entity_caveat"] = f"{prev_cav} {msg}".strip() if prev_cav else msg
+                    joined = " ".join(cav_extras)
+                    r.meta["entity_caveat"] = f"{prev_cav} {joined}".strip() if prev_cav else joined
                 results.append(r)
             return results
 
@@ -993,6 +1042,6 @@ def search(
             exact_match_supported=True,
             corpus=CORPUS,
             not_searched=list(NOT_SEARCHED),
-            caveats=list(STANDING_CAVEATS),
+            caveats=search_caveats,
             transport=_coord_post_transport,
         )
