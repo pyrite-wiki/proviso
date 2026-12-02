@@ -59,10 +59,10 @@ def test_extract_refuses_a_negative_over_an_unrecognised_stub(serve, capsys):
 
 
 def test_extract_still_reports_a_bounded_negative_over_a_real_page(serve, capsys):
-    from proviso.cli import main
+    from proviso.cli import EXIT_VERIFIED_ABSENCE, main
     serve(200, "<html><body>" + "<p>The board approved the contract.</p>" * 40
                + "</body></html>")
-    assert main(["extract", "https://www.example.gov/x", "--grep", "Jane Doe"]) == 0
+    assert main(["extract", "https://www.example.gov/x", "--grep", "Jane Doe"]) == EXIT_VERIFIED_ABSENCE
     assert "IN THIS DOCUMENT ONLY" in capsys.readouterr().out
 
 

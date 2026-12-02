@@ -226,7 +226,7 @@ def test_grep_span_offsets_and_capture_triple_with_browser_screenshot_and_innert
         "--grep",
         "70CDCR26FR0000001",
     ])
-    assert rc == 0
+    assert rc == cli.EXIT_HIT
     out_j = json.loads(capsys.readouterr().out)
 
     mech = out_j["mechanical_checks"]

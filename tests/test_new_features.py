@@ -726,7 +726,7 @@ def test_cdp_render_backend_for_ungated_js_pages(monkeypatch, capsys):
     rc = main(["extract", "https://www.highergov.com/contract/70CDCR26FR0000001/",
                "--grep", "70CDCR26FR0000001"])
     out = capsys.readouterr().out
-    assert rc == 0
+    assert rc == cli.EXIT_HIT
     assert connected_urls == ["ws://127.0.0.1:9222/devtools/browser/obscura"]
     assert "rendered: cdp:ws://127.0.0.1:9222/devtools/browser/obscura" in out
     assert "70CDCR26FR0000001" in out
@@ -742,7 +742,7 @@ def test_cdp_render_backend_for_ungated_js_pages(monkeypatch, capsys):
     rc2 = main(["extract", "https://www.highergov.com/contract/70CDCR26FR0000002/",
                 "--grep", "70CDCR26FR0000001"])
     out2 = capsys.readouterr().out
-    assert rc2 == 0
+    assert rc2 == cli.EXIT_HIT
     assert "rendered: cdp:ws://127.0.0.1:9222/devtools/browser/obscura" in out2
     assert "70CDCR26FR0000001" in out2
 

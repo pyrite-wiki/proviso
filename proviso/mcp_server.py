@@ -470,8 +470,11 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                     if out_d.get(key_field) not in (None, ""):
                         entry[key_field] = out_d[key_field]
             compact_outcomes[src] = entry
+    summary_outcome, outcome_counts = _investigate.ensure_investigation_outcome(report)
     return {
+        "outcome": summary_outcome,
         "query": report.get("query"),
+        "outcome_counts": outcome_counts,
         "domain": report.get("domain"),
         "sources_queried": report.get("sources_queried"),
         "skipped_cold_bulk": report.get("skipped_cold_bulk") or [],
@@ -610,6 +613,15 @@ def _tool_investigate(
     )
     if bool(args.get("compact", True)):
         return _text_result(_compact_investigation_report(report))
+    summary_outcome, outcome_counts = _investigate.ensure_investigation_outcome(report)
+    if next(iter(report), None) != "outcome" or "outcome_counts" not in report:
+        rest = {k: v for k, v in report.items() if k not in ("outcome", "query", "outcome_counts")}
+        report = {
+            "outcome": summary_outcome,
+            "query": report.get("query"),
+            "outcome_counts": outcome_counts,
+            **rest,
+        }
     return _text_result(report)
 
 
@@ -671,10 +683,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
     out = res.get("outcome")
     if out is not None:
         return _text_result(out.to_dict())
-    out_payload = {"target": target, **res["payload"], "savings": res["stats"]}
-    if res.get("archived"):
-        out_payload["archived"] = res["archived"]
-    return _text_result(out_payload)
+    return _text_result(_extract.build_extract_json_payload(target, res))
 
 
 def _tool_record(args: dict[str, Any], *, store: Store) -> dict[str, Any]:

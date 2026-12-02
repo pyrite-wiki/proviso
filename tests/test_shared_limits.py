@@ -407,7 +407,7 @@ def _stub_fetch(monkeypatch, result):
 
 def test_extract_reserves_a_slot_in_the_hosts_bucket(monkeypatch, capsys):
     calls = _stub_fetch(monkeypatch, (PAGE, None))
-    assert main(["extract", "https://www.example.gov/report", "--text"]) == 0
+    assert main(["extract", "https://www.example.gov/report", "--text"]) == cli.EXIT_HIT
     assert len(calls) == 1
     assert Store().count_calls("host:example.gov", 60) == 1
 
@@ -430,7 +430,7 @@ def test_extract_of_an_oscn_page_is_charged_to_oscn_and_honours_its_session_cap(
     calls = _stub_fetch(monkeypatch, (PAGE, None))
     slept = _no_sleep(monkeypatch)
     url = "https://www.oscn.net/dockets/GetCaseInformation.aspx?db=caddo&number=CF-1"
-    assert main(["extract", url, "--text"]) == 0
+    assert main(["extract", url, "--text"]) == cli.EXIT_HIT
     s = Store()
     assert s.count_calls("oscn", 60) == 1
 
@@ -447,7 +447,7 @@ def test_extract_of_a_remote_pdf_reserves_once_via_single_binary_fetch(monkeypat
                                        else "%PDF-1.4 text"), None))
     monkeypatch.setattr(cli, "_read_pdf", lambda *a, **k: (
         "decoded text", {"source": "text", "chars": 12}, None))
-    assert main(["extract", "https://example.gov/a.pdf", "--text"]) == 0
+    assert main(["extract", "https://example.gov/a.pdf", "--text"]) == cli.EXIT_HIT
     assert len(calls) == 1
     assert Store().count_calls("host:example.gov", 60) == 1
 
@@ -461,7 +461,7 @@ def test_a_429_on_extract_stops_the_next_extract_of_that_host(monkeypatch, capsy
     assert slept == [], "90s does not fit the default wait, so it must not be started"
     # Another host is untouched.
     calls2 = _stub_fetch(monkeypatch, (PAGE, None))
-    assert main(["extract", "https://other.example.org/a", "--text"]) == 0 and len(calls2) == 1
+    assert main(["extract", "https://other.example.org/a", "--text"]) == cli.EXIT_HIT and len(calls2) == 1
 
 
 def test_a_walled_page_never_puts_extract_into_backoff(monkeypatch, capsys):

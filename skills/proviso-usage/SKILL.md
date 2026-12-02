@@ -119,6 +119,7 @@ $CS extract <url-or-file> --text --no-truncate  # disable terminal cap
 ```
 
 - **PDFs:** Reads embedded text layer verbatim when present (`PDF text layer`). If scanned without embedded text, falls back to OCR unless `--no-ocr` is set and marks output `source: OCR (...) -- NOT verbatim`. Verify OCR'd identifiers before citing.
+- **Typed outcomes & exit codes:** `extract` follows the same exit-code contract as search — a successful extraction exits `10` (`"outcome": "Hit"` first in JSON/MCP), a `--grep` that matches nothing in a read document exits `11` (`"outcome": "VerifiedAbsence"`, scoped to that document's `sha256`), and blocked/rate-limited/gated/quarantined extractions keep `12`/`13`/`14`/`15`. `investigate` likewise emits a top-level summary `outcome` first (`10`–`13`).
 - **Rate limits:** Remote `extract` and `browser` requests consume a slot in the target host/source bucket.
 
 ## Walls, 404s, Public-Records Browser Tier & Scope Limits

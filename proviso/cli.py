@@ -38,6 +38,7 @@ EXIT_BY_OUTCOME = {
     AwaitingHuman: EXIT_AWAITING_HUMAN,
     Held: EXIT_HELD,
 }
+EXIT_BY_OUTCOME_NAME = {cls.__name__: code for cls, code in EXIT_BY_OUTCOME.items()}
 
 
 def _asked_strings(outcome) -> list[str]:
@@ -1384,14 +1385,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             print(json.dumps(report, indent=2, default=str))
         else:
             print(_inv.format_investigation_report(report))
-        summ = report["summary"]
-        if summ["hit_sources"]:
-            return EXIT_HIT
-        if not summ["is_complete"]:
-            return EXIT_ACCESS_BLOCKER
-        if summ["verified_absence_sources"]:
-            return EXIT_VERIFIED_ABSENCE
-        return 0
+        summary_outcome, _ = _inv.ensure_investigation_outcome(report)
+        return EXIT_BY_OUTCOME_NAME.get(summary_outcome, EXIT_ACCESS_BLOCKER)
 
     if a.cmd == "plugin":
         from pathlib import Path as _PlugPath
@@ -1817,13 +1812,10 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         payload = res["payload"]
         _pdf_provenance = res["pdf_provenance"]
         _render_backend = res["render_backend"]
-        _archived = res.get("archived")
         _visible = res["visible"]
         stats = res["stats"]
         if a.json:
-            out_j = {"target": a.target, **payload, "savings": stats}
-            if _archived:
-                out_j["archived"] = _archived
+            out_j = _x.build_extract_json_payload(a.target, res)
             print(json.dumps(out_j, indent=2, default=str))
         else:
             print(f"== Extract == {a.target}")
@@ -1851,8 +1843,10 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             if "matches" in payload and not [m for m in payload["matches"]
                                              if m["pattern"] != "__truncated__"]:
                 pats = ", ".join(repr(x) for x in (a.grep or []))
+                sha = res.get("raw_sha256") or ""
+                sha_note = f" (sha256 {sha})" if sha else ""
                 print(f"  NO MATCHES for {pats} in {max(1, _visible // _x.CHARS_PER_TOKEN):,} tokens "
-                      "of visible text.\n  This is an absence IN THIS DOCUMENT ONLY -- the "
+                      f"of visible text{sha_note}.\n  This is an absence IN THIS DOCUMENT ONLY -- the "
                       "document was read, the terms are not in it.")
             for m in payload.get("matches", []):
                 if m["pattern"] == "__truncated__":
@@ -1876,7 +1870,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"\n[TRUNCATED for display: {total_chars:,} chars total, "
                           f"{omitted:,} not shown. Use --json or --max-chars 0 (--no-truncate) "
                           f"for the full text, or --max-chars N to raise this cap.]")
-        return 0
+        return EXIT_VERIFIED_ABSENCE if res.get("grep_absence") else EXIT_HIT
 
     if a.cmd == "record":
         from .core.records import (
