@@ -1073,3 +1073,43 @@ def _run_gleif(
             limiter=limiter,
             use_cache=use_cache,
         )
+
+
+def _run_exclusions(
+    query: str = "",
+    *,
+    uei: str | None = None,
+    cage: str | None = None,
+    agency: str | None = None,
+    classification: str | None = None,
+    include_inactive: bool = False,
+    exact: bool = False,
+    live_api: bool = False,
+    refresh: bool = False,
+    cache_dir: str | Path | None = None,
+    limit: int = 25,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import exclusions
+
+    cap = max(1, int(limit or 25))
+    with _transport_ctx(transport):
+        return exclusions.search(
+            query,
+            uei=uei,
+            cage=cage,
+            agency=agency,
+            classification=classification,
+            include_inactive=_as_bool(include_inactive, False),
+            exact_only=_as_bool(exact, False),
+            live_api=_as_bool(live_api, False),
+            refresh=_as_bool(refresh, False),
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            cache_dir=_cache_dir_opt(cache_dir),
+            use_cache=use_cache,
+        )

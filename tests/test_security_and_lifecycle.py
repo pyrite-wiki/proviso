@@ -46,7 +46,7 @@ def test_builtin_specs_split_and_reexported():
     assert registry.SOURCE_OPTIONS is builtin_specs.SOURCE_OPTIONS
     assert registry.PACK_DESCRIPTIONS is builtin_specs.PACK_DESCRIPTIONS
     assert registry.SOURCE_PACKS is builtin_specs.SOURCE_PACKS
-    assert len(registry.BUILTIN_SPECS) == 27
+    assert len(registry.BUILTIN_SPECS) == 28
     # Core extract and MCP server do not pull cli on module import.
     extract_src = Path(extract_mod.__file__).read_text()
     mcp_src = Path(mcp_server.__file__).read_text()

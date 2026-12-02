@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from . import extract as _extract
 from .builtin_specs import SOURCE_OPTIONS
-from .env import RequestCancelled, cancel_event_var, check_cancelled
+from .env import RequestCancelled, cancel_event_var, check_cancelled, env_get
 from .limits import Limiter
 from .registry import disabled_optional_plugin, get_spec, include_optional_plugins
 from .results import (
@@ -604,7 +604,7 @@ def run_investigation(
 
         pivots = extract_pivots(outcomes, seed_domain=clean_domain or None)
 
-        from ..sources import crtsh, gleif, nonprofit, sec
+        from ..sources import crtsh, exclusions, gleif, nonprofit, sec
 
         pivot_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = []
         for ein in pivots["ein"][:3]:
@@ -621,6 +621,18 @@ def run_investigation(
                     cik, limit=limit, store=s, limiter=l, use_cache=use_cache
                 ),
             ))
+        if pivots["uei"] and (
+            inspect_bulk_status("exclusions")["bulk_ready"]
+            or bool((env_get("SAM_API_KEY") or "").strip())
+        ):
+            for uei in pivots["uei"][:3]:
+                if exclusions.is_valid_uei(uei):
+                    pivot_tasks.append((
+                        f"exclusions:uei:{uei}",
+                        lambda s, l, uei=uei: exclusions.by_uei(
+                            uei, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    ))
         already_hierarchy_leis: set[str] = set()
         for out in outcomes.values():
             if not isinstance(out, Hit):

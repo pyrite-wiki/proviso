@@ -85,6 +85,12 @@ def _samgov(**kw):
     return samgov.search("anything", **kw)
 
 
+def _exclusions(**kw):
+    from proviso.sources import exclusions
+    cache_dir = pathlib.Path(tempfile.mkdtemp()) / "exclusions_cache"
+    return exclusions.search("anything", cache_dir=cache_dir, **kw)
+
+
 def _nonprofit(**kw):
     from proviso.sources import nonprofit
     return nonprofit.search("anything", **kw)
@@ -290,6 +296,7 @@ ENTRY_POINTS = [
     ("lda.search", _lda),
     ("fec.between", _fec),
     ("samgov.search", _samgov),
+    ("exclusions.search", _exclusions),
     ("nonprofit.search", _nonprofit),
     ("sec.fulltext", _sec_fulltext),
     ("sec.submissions", _sec_submissions),
@@ -363,6 +370,10 @@ def test_transport_failure_is_never_an_absence(label, call, monkeypatch):
     monkeypatch.setattr(sn_src, "download_bulk_file", lambda url, dest, **kw: (
         None, AccessBlocker(query="q", mechanism=Blocker.SERVER_ERROR,
                             url=url, detail="simulated transport failure")))
+    import proviso.sources.exclusions as excl_src
+    monkeypatch.setattr(excl_src, "download_bulk_file", lambda url, dest, **kw: (
+        None, AccessBlocker(query="q", mechanism=Blocker.SERVER_ERROR,
+                            url=url, detail="simulated transport failure")))
 
     out = call(use_cache=False)
     assert not isinstance(out, VerifiedAbsence), (
@@ -410,6 +421,9 @@ def test_malformed_success_payload_is_never_an_absence(label, call, monkeypatch)
     _gcsv = pathlib.Path(tempfile.mkdtemp()) / "garbage.csv"
     _gcsv.write_text("<!doctype html><html>not a sanctions csv</html>")
     monkeypatch.setattr(sn_src, "download_bulk_file",
+                        lambda url, dest, **kw: (_gcsv, None))
+    import proviso.sources.exclusions as excl_src
+    monkeypatch.setattr(excl_src, "download_bulk_file",
                         lambda url, dest, **kw: (_gcsv, None))
 
     try:
@@ -467,6 +481,9 @@ def test_wellformed_non_answer_is_never_an_absence(label, call, body, monkeypatc
     _gcsv.write_text(body)
     monkeypatch.setattr(sn_src, "download_bulk_file",
                         lambda url, dest, **kw: (_gcsv, None))
+    import proviso.sources.exclusions as excl_src
+    monkeypatch.setattr(excl_src, "download_bulk_file",
+                        lambda url, dest, **kw: (_gcsv, None))
 
     try:
         out = call(use_cache=False)
@@ -494,6 +511,7 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         "docs.search": "- [Hooks](https://code.claude.com/docs/hooks)\n",
         "lda.search": '{"count": 0, "next": null, "previous": null, "results": []}',
         "samgov.search": '{"_embedded": {"results": []}, "page": {"totalElements": 0}}',
+        "exclusions.search": '{"_embedded": {"customS3ObjectSummaryList": [{"key": "Exclusions/Public V2/SAM_Exclusions_Public_Extract_V2_26336.ZIP"}]}}',
         "nonprofit.search": '{"total_results": 0, "organizations": []}',
         "sec.fulltext": '{"hits": {"total": {"value": 0}, "hits": []}}',
         "sec.submissions": '{"name": "ACME CORP", "filings": {"recent": {"accessionNumber": []}}}',
@@ -583,6 +601,17 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         return _eu_csv, None
 
     monkeypatch.setattr(sn_src, "download_bulk_file", _sanc_dl)
+
+    import proviso.sources.exclusions as excl_src
+    _excl_zip = pathlib.Path(tempfile.mkdtemp()) / "SAM_Exclusions_Public_Extract_V2_26336.ZIP"
+    with zipfile.ZipFile(_excl_zip, "w") as _z:
+        _z.writestr(
+            "SAM_Exclusions_Public_Extract_V2.CSV",
+            "Classification,Name,First,Middle,Last,Unique Entity ID,CAGE,SAM Number,"
+            "Excluding Agency,Active Date,Termination Date,Record Status\n"
+            "Firm,UNRELATED DEBARRED LLC,,,,ZZ99AA88BB77,9ABC1,S4MR3Q999,GSA,01/15/2025,Indefinite,Active\n",
+        )
+    monkeypatch.setattr(excl_src, "download_bulk_file", lambda url, dest, **kw: (_excl_zip, None))
 
     out = call(use_cache=False)
     if label == "crossref.by_doi":

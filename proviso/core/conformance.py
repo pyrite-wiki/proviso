@@ -392,6 +392,7 @@ def iter_fetch_modules() -> list[object]:
     import sys
     from ..sources import courtlistener as cl_src
     from ..sources import samgov as sg_src
+    from ..sources import exclusions as excl_src
     from ..sources import sec as sec_src
     from ..sources import gleif as gleif_src
     from ..sources import fara as fara_src
@@ -405,7 +406,7 @@ def iter_fetch_modules() -> list[object]:
     from ..engines import web as web_src
 
     targets: list[object] = [
-        core_http, cl_src, sg_src, sec_src, gleif_src, sx_src, web_src,
+        core_http, cl_src, sg_src, excl_src, sec_src, gleif_src, sx_src, web_src,
         fara_src, icij_src, brok_src, soc_src, wb_src, crt_src, epa_src,
     ]
     for mod_name, mod in list(sys.modules.items()):
@@ -754,6 +755,14 @@ class _FixtureTransport:
         self.work_dir = work_dir
 
     def get(self, url: str, *, source: str, query: str = "", **kw):
+        if self.label == "exclusions.search" and "listfiles" in url:
+            return json.dumps({
+                "_embedded": {
+                    "customS3ObjectSummaryList": [
+                        {"key": "Exclusions/Public V2/SAM_Exclusions_Public_Extract_V2_26336.ZIP"}
+                    ]
+                }
+            }), None
         if self.label == "gleif.hierarchy":
             if not self.positive:
                 return None, AccessBlocker(
@@ -819,6 +828,26 @@ class _FixtureTransport:
             )
             with zipfile.ZipFile(dest, "w") as zf:
                 zf.writestr(entry, content)
+            return dest, None
+
+        if "fileextractservices" in url or "exclusions" in dest.name.lower() or self.label == "exclusions.search":
+            csv_header = (
+                "Classification,Name,Prefix,First,Middle,Last,Suffix,Address 1,Address 2,"
+                "City,State/Province,Country,Zip Code,Unique Entity ID,DUNS,CAGE,SAM Number,"
+                "Excluding Agency,Exclusion Program,Exclusion Type,CT Code,Active Date,"
+                "Termination Date,Record Status,Cross-Reference,Additional Comments\n"
+            )
+            if self.positive:
+                csv_rows = (
+                    'Firm,Probe Entity LLC,,,,,,,,Washington,DC,USA,20001,VG1HDQR1Y1P5,,4ZVJ2,S4MR3Q101,GSA,Reciprocal,Ineligible (Proceedings Completed),01,01/15/2025,Indefinite,Active,"AKA: Probe Holdings",\n'
+                    'Individual,,Ms.,Jane,A,Doe,,,,Reston,VA,USA,20190,,,,S4MR3Q102,DOD,NonProcurement,Prohibition/Restriction,02,02/01/2025,Indefinite,Active,,\n'
+                )
+            else:
+                csv_rows = (
+                    'Firm,Unrelated Debarred Corp,,,,,,,,Boston,MA,USA,02101,ZZ99AA88BB77,,9ABC1,S4MR3Q999,GSA,Reciprocal,Ineligible (Proceedings Completed),01,01/15/2025,Indefinite,Active,,\n'
+                )
+            with zipfile.ZipFile(dest, "w") as zf:
+                zf.writestr("SAM_Exclusions_Public_Extract_V2.CSV", csv_header + csv_rows)
             return dest, None
 
         if "offshoreleaks" in url or dest.name.endswith(".zip"):
@@ -968,7 +997,7 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
                     errors.append(f"{label}: returned VerifiedAbsence on unexpected '{{}}' payload")
 
             # Clear any bulk subdirs written during malformed check before running positive/empty
-            for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
+            for sub in ("fara", "icij", "brokers", "sanctions", "fec", "exclusions"):
                 sub_dir = tmp_root / sub
                 if sub_dir.exists():
                     shutil.rmtree(sub_dir, ignore_errors=True)
@@ -983,7 +1012,7 @@ def check_source(name: str, *, live: bool = False, include_optional: bool = Fals
                     positive_ok = False
                     errors.append(f"{label}: positive fixture did not yield a non-empty Hit (got {type(out4).__name__}: {getattr(out4, 'detail', '')})")
 
-            for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
+            for sub in ("fara", "icij", "brokers", "sanctions", "fec", "exclusions"):
                 sub_dir = tmp_root / sub
                 if sub_dir.exists():
                     shutil.rmtree(sub_dir, ignore_errors=True)

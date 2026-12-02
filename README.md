@@ -122,11 +122,11 @@ Shell callers branch directly on exit code without parsing output:
 
 ## CLI Cheat Sheet & Sources
 
-**27 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+**28 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
 
 | Domain | Built-in Sources |
 | --- | --- |
-| **Contracts & Ethics** | `usaspending`, `samgov`, `propublica` |
+| **Contracts & Ethics** | `usaspending`, `samgov`, `exclusions`, `propublica` |
 | **Courts & Rulemaking** | `courtlistener`, `fedreg` |
 | **Corporate, Lobbying & Finance** | `sec`, `gleif`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
 | **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
@@ -138,6 +138,7 @@ proviso sources --brief
 proviso sources usaspending
 PROVISO_ENABLED_PACKS=us-state-local proviso oscn --county caddo --lname Mercer --year 2013
 proviso samgov "detention" --active-only
+proviso exclusions "Acme Corp" --include-inactive
 proviso lda --client "Purdue Pharma" --year 2008
 proviso fec --committee "Purdue" --cycles 2006,2008
 proviso gleif "CoreCivic" --country US

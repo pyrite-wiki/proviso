@@ -280,6 +280,10 @@ def _cli_preflight(a: Any) -> int | None:
         if not any([a.query, a.lei, a.children, a.bic, a.isin]):
             print("gleif needs a query or one of --lei, --children, --bic, --isin", file=sys.stderr)
             return EXIT_USAGE
+    elif cmd == "exclusions":
+        if not any([a.query, a.uei, a.cage, a.agency, a.classification]):
+            print("exclusions needs a query or one of --uei, --cage, --agency, --classification", file=sys.stderr)
+            return EXIT_USAGE
     return None
 
 

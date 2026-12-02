@@ -1,9 +1,9 @@
 # proviso: Per-Source Reference & Known Traps
 
-Concise usage, epistemic limits, and real-world traps for all **27 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
+Concise usage, epistemic limits, and real-world traps for all **28 built-in sources** and **6 optional source-pack sources** (`plugin enable <pack>`).
 
 ## Contents
-- Federal Contracts & Solicitations (`usaspending`, `samgov`)
+- Federal Contracts, Solicitations & Exclusions (`usaspending`, `samgov`, `exclusions`)
 - Courts & Federal Rules (`courtlistener`, `fedreg`)
 - Corporate Finance, Nonprofits & Offshore Leaks (`sec`, `gleif`, `nonprofit`, `sanctions`, `icij`)
 - Politics, Lobbying & Influence (`fec`, `lda`, `fara`, `propublica`)
@@ -28,6 +28,10 @@ Concise usage, epistemic limits, and real-world traps for all **27 built-in sour
 ### `samgov` (SAM.gov pre-award solicitations & J&As; `counts: true`)
 - **Flags:** `samgov <query> --active-only --type p`, `samgov --detail <opp_id>`, `samgov --attachments <opp_id> --download`.
 - **Traps & rules:** Covers pre-award RFPs, RFIs, Sources Sought, and sole-source J&As missing from `usaspending`. Executed contract awards live on `usaspending`. Unquoted queries token-match across notice text; quote a solicitation number (PIID) before claiming absence. Entity-registration detail pages are JS SPAs and not covered here.
+
+### `exclusions` (SAM.gov Federal Debarment & Suspension Exclusions; `counts: true`)
+- **Flags:** `exclusions "Acme Corp" --include-inactive`, `exclusions --uei VG1HDQR1Y1P5`, `exclusions --cage 4ZVJ2 --exact`, `--agency GSA`, `--classification firm|individual|vessel|special`, `--live-api`, `--refresh`.
+- **Traps & rules:** Local bulk SQLite index (`PROVISO_EXCLUSIONS_DIR` or `~/.proviso/exclusions_bulk/`) of GSA Public Exclusions V2 extracts, with optional live v4 API fallback (`SAM_API_KEY` sent strictly via `X-Api-Key`). Public extracts omit SSN/TIN on `Individual` rows; verify middle name, city/state, and excluding agency. Excludes state debarment lists, HHS OIG LEIE, and OFAC/EU financial sanctions (`proviso sanctions`).
 
 ### `propublica` (ProPublica Federal Ethics Disclosures; `counts: true`)
 - **Flags:** `propublica <query> --limit`.

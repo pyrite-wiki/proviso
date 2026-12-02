@@ -95,6 +95,16 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "type": "alias for notice_type",
         "page": "int page number (default: 1)",
     },
+    "exclusions": {
+        "uei": "12-char SAM Unique Entity ID for exact exclusion lookup",
+        "cage": "5-char CAGE/NCAGE code filter",
+        "agency": "excluding agency code (e.g. GSA, DOD, HHS)",
+        "classification": "firm | individual | vessel | special",
+        "include_inactive": "bool — include terminated/expired historical exclusions",
+        "exact": "bool — exact normalized name/alias match only (disable fuzzy scoring)",
+        "live_api": "bool — query SAM.gov v4 Exclusions API directly using SAM_API_KEY",
+        "refresh": "bool — force re-download of GSA Public V2 exclusions extract",
+    },
     "nonprofit": {
         "ein": "9-digit EIN for exact IRS Form 990 lookup",
         "year": "int tax year filter for ein lookup",
@@ -226,7 +236,7 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
 PACK_DESCRIPTIONS: dict[str, str] = {
     "discovery": "General web, news RSS/artlist, web archives, and scholarly literature",
     "vendor-docs": "Optional llms.txt vendor documentation indexes (e.g. Claude Code, Claude API)",
-    "federal-procurement": "U.S. federal contracts, IDVs, modifications, and SAM.gov pre-award notices",
+    "federal-procurement": "U.S. federal contracts, IDVs, modifications, SAM.gov pre-award notices, and contractor exclusions",
     "federal-open-data": "Federal open-data catalogs, CKAN portals, and cross-agency dataset indices",
     "corporate-finance": "SEC filings, GLEIF LEI corporate hierarchies, IRS Form 990 nonprofits, sanctions screening, and offshore leaks",
     "politics-influence": "FEC campaign finance, Senate lobbying, DOJ FARA, and executive disclosures",
@@ -246,6 +256,7 @@ SOURCE_PACKS: dict[str, str] = {
     "openalex": "discovery",
     "usaspending": "federal-procurement",
     "samgov": "federal-procurement",
+    "exclusions": "federal-procurement",
     "datagov_catalog": "federal-open-data",
     "sec": "corporate-finance",
     "gleif": "corporate-finance",
@@ -810,6 +821,7 @@ def build_builtin_specs(
                 "awarded contracts and task orders (use `usaspending`)",
                 "classified or national-security-exempt procurements",
                 "SAM.gov entity-registration details (JS-only SPA; use `browser` tier)",
+                "federal debarment and suspension exclusions (use `proviso exclusions`)",
             ),
             caveats=(
                 "Quote phrases for exact matching; unquoted queries match keywords across notice text.",
@@ -857,6 +869,75 @@ def build_builtin_specs(
             ),
             run=_r._run_samgov,
             conformance_probes=(_P("samgov.search", "probe"),),
+        ),
+        _spec(
+            name="exclusions",
+            policy_name="exclusions",
+            summary="SAM.gov federal contractor & individual exclusions (debarments and suspensions)",
+            cli_help="SAM.gov Federal Exclusions (debarments & suspensions)",
+            corpus=(
+                "U.S. GSA SAM.gov Federal Exclusions "
+                "(debarments, suspensions, and ineligibility actions under FAR 9.4 and 2 CFR Part 180)."
+            ),
+            not_searched=(
+                "Historical/expired exclusions terminated prior to this snapshot (unless --include-inactive or archival extract is queried)",
+                "State-level and municipal contractor debarment lists",
+                "HHS OIG LEIE healthcare exclusions not cross-posted to SAM.gov, agency OIG investigative referrals without formal debarment, and responsibility/FAPIIS administrative agreements",
+                "OFAC SDN / EU / UK / UN financial sanctions unless separately designated in SAM.gov (use `proviso sanctions`)",
+            ),
+            caveats=(
+                "SAM.gov public exclusion extracts omit SSN/TINs on individuals and may lag same-day agency entries; verify city/state, excluding agency, and dates before attributing.",
+            ),
+            exact_match_supported=True,
+            counts=True,
+            requires_key="SAM_API_KEY (optional; only needed for --live-api when bulk index is not used)",
+            tier=3,
+            driver="bulk",
+            query_arg=_Q(
+                "query",
+                "optional_none",
+                help="contractor, organization, or individual name (or use --uei / --cage / --agency)",
+            ),
+            limit_default=25,
+            trim_emit_limit=True,
+            args=(
+                _A("--uei", metavar="UEI", help="exact 12-character SAM Unique Entity ID lookup"),
+                _A("--cage", metavar="CAGE", help="exact 5-character CAGE/NCAGE code filter"),
+                _A("--agency", metavar="CODE", help="excluding agency code (e.g. GSA, DOD, HHS)"),
+                _A(
+                    "--classification",
+                    choices=("firm", "individual", "vessel", "special"),
+                    help="filter classification (firm | individual | vessel | special)",
+                ),
+                _A(
+                    "--include-inactive",
+                    dest="include_inactive",
+                    aliases=("include_inactive",),
+                    action="store_true",
+                    help="include terminated/expired historical exclusions",
+                    option_help="bool — include terminated/expired historical exclusions",
+                ),
+                _A(
+                    "--exact",
+                    action="store_true",
+                    help="exact normalized name/alias match only (disable fuzzy scoring)",
+                    option_help="bool — exact normalized name/alias match only",
+                ),
+                _A(
+                    "--live-api",
+                    dest="live_api",
+                    aliases=("live_api",),
+                    action="store_true",
+                    help="query SAM.gov Entity Management Exclusions v4 API using SAM_API_KEY",
+                    option_help="bool — query SAM.gov v4 Exclusions API directly using SAM_API_KEY",
+                ),
+                _A("--refresh", action="store_true", help="force re-download of GSA Public V2 exclusions extract"),
+                _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
+            ),
+            run=_r._run_exclusions,
+            conformance_probes=(
+                _P("exclusions.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/exclusions"}),
+            ),
         ),
         _spec(
             name="nonprofit",

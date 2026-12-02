@@ -120,6 +120,11 @@ POLICIES: dict[str, Policy] = {
         note="Keyless JSON API for contract opportunities and public attachments. "
              "Entity-registration detail pages are JS-only SPAs (use browser tier).",
     ),
+    # SAM.gov Federal Exclusions bulk V2 extract + optional live v4 API (#21).
+    "exclusions": Policy(
+        windows=[(60, 10), (3600, 120)], min_interval_s=1.0, index_origin="own-index",
+        note="SAM.gov Federal Exclusions bulk V2 CSV/ZIP extract + optional live v4 API (SAM_API_KEY via X-Api-Key header).",
+    ),
     # ProPublica Nonprofit Explorer v2 API (projects.propublica.org/nonprofits/api/v2) (#4).
     "nonprofit": Policy(
         windows=[(60, 20)], min_interval_s=0.5,
@@ -254,6 +259,8 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("lda.senate.gov", "", "lda"),
     ("fec.gov", "/files/bulk-downloads/", "fec"),
     ("api.open.fec.gov", "", "fec"),
+    ("api.sam.gov", "/entity-information/", "exclusions"),
+    ("sam.gov", "/api/prod/fileextractservices/", "exclusions"),
     ("sam.gov", "/api/", "samgov"),
     ("sec.gov", "", "sec"),
     ("api.gleif.org", "", "gleif"),
