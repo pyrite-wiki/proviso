@@ -34,7 +34,8 @@ def test_every_proviso_variable_in_the_source_has_an_alias():
             continue
         found |= set(re.findall(r"PROVISO_[A-Z0-9_]+", py.read_text()))
     # PROVISO_DB / PROVISO_ARCHIVE: legacy names live in store.resolve_location.
-    # PROVISO_FEEDBACK / PROVISO_CONFIG_FILE / PROVISO_EXCLUSIONS_* are new in Proviso: evidence-search had no such variables.
+    # PROVISO_FEEDBACK / PROVISO_CONFIG_FILE / PROVISO_EXCLUSIONS_* / PROVISO_<SRC>_MAX_AGE_S
+    # are new in Proviso: evidence-search had no such variables.
     missing = found - set(ENV_ALIASES) - {
         "PROVISO_DB",
         "PROVISO_ARCHIVE",
@@ -43,6 +44,7 @@ def test_every_proviso_variable_in_the_source_has_an_alias():
         "PROVISO_EXCLUSIONS_DIR",
         "PROVISO_EXCLUSIONS_URL",
         "PROVISO_SAFETY_CLASSIFIER",
+        *(f"PROVISO_{src}_MAX_AGE_S" for src in ("SANCTIONS", "FARA", "ICIJ", "FEC", "BROKERS", "EXCLUSIONS")),
     }
     assert not missing, f"no EVIDENCE_* alias decided for {sorted(missing)}"
 

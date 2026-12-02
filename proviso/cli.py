@@ -1006,9 +1006,15 @@ def main(argv=None) -> int:
             print("== Local bulk source indexes ==\n")
             for src_name in _bulk.ALL_BULK_SOURCES:
                 st = statuses[src_name]
-                state = "WARM" if st["bulk_ready"] else "COLD"
+                state = ("STALE" if st.get("stale") else "WARM") if st["bulk_ready"] else "COLD"
                 sz = f", {st['index_bytes']} bytes" if st["index_db_exists"] else ""
-                print(f"  {src_name:<12} {state:<5} ({st['cache_dir']}{sz})")
+                extra = ""
+                if st.get("stale"):
+                    old_ds = sorted(k for k, d in st["datasets"].items() if isinstance(d, dict) and d.get("stale"))
+                    age = _bulk.fmt_duration(st["max_age_s"]) if st.get("max_age_s") else "?"
+                    extra = (f" -- older than max age {age}: {', '.join(old_ds)}; "
+                             "`proviso bulk warm` refreshes it")
+                print(f"  {src_name:<12} {state:<5} ({st['cache_dir']}{sz}){extra}")
         return 0
 
     if a.cmd == "sources":
@@ -1076,7 +1082,7 @@ def main(argv=None) -> int:
                 bulk_tag = ""
                 if s.driver == "bulk":
                     st = inspect_bulk_status(s.name)
-                    bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+                    bulk_tag = f" [bulk: {('stale' if st.get('stale') else 'warm') if st['bulk_ready'] else 'cold'}]"
                 print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth}{bulk_tag} — {s.summary}")
             return 0
         from .core.bulk import inspect_bulk_status
@@ -1089,7 +1095,7 @@ def main(argv=None) -> int:
             bulk_tag = ""
             if s.driver == "bulk":
                 st = inspect_bulk_status(s.name)
-                bulk_tag = f" [bulk: {'warm' if st['bulk_ready'] else 'cold'}]"
+                bulk_tag = f" [bulk: {('stale' if st.get('stale') else 'warm') if st['bulk_ready'] else 'cold'}]"
             print(f"{s.name:<15} [{s.policy_name}]{bulk_tag} — {s.summary}")
             print(f"  corpus:       {s.corpus}")
             print(f"  counts:       {cnt}   |   exact match: {exact}")

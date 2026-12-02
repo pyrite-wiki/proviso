@@ -582,6 +582,11 @@ COLD_BULK_DETAIL = (
     "local bulk index not yet warmed; run `proviso bulk warm` "
     "or pass --include-cold-bulk"
 )
+STALE_BULK_DETAIL = (
+    "local bulk index is stale (older than its max age{age}); querying it would first "
+    "re-download it inline. Run `proviso bulk warm` to refresh it, "
+    "or pass --include-cold-bulk"
+)
 
 
 def _needs_entity_phrase_exact(query: str) -> bool:
@@ -607,7 +612,7 @@ def run_investigation(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
-    from .bulk import inspect_bulk_status
+    from .bulk import fmt_duration, inspect_bulk_status
 
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
@@ -617,17 +622,24 @@ def run_investigation(
 
         active_sources: list[str] = []
         skipped_cold_bulk: list[str] = []
+        # A stale index is skipped like a cold one: the first query against it
+        # would trigger an inline refresh (a ~500 MB download for ICIJ) in the
+        # middle of the sweep (#48).
+        skip_detail: dict[str, str] = {}
         for src in requested:
             sp = get_spec(src)
-            if (
-                not include_cold_bulk
-                and sp is not None
-                and sp.driver == "bulk"
-                and not inspect_bulk_status(src)["bulk_ready"]
-            ):
-                skipped_cold_bulk.append(src)
-            else:
-                active_sources.append(src)
+            if not include_cold_bulk and sp is not None and sp.driver == "bulk":
+                st = inspect_bulk_status(src)
+                if not st["bulk_ready"]:
+                    skipped_cold_bulk.append(src)
+                    skip_detail[src] = COLD_BULK_DETAIL
+                    continue
+                if st.get("stale"):
+                    skipped_cold_bulk.append(src)
+                    age = f" of {fmt_duration(st['max_age_s'])}" if st.get("max_age_s") else ""
+                    skip_detail[src] = STALE_BULK_DETAIL.format(age=age)
+                    continue
+            active_sources.append(src)
 
         primary_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = [
             (
@@ -691,7 +703,7 @@ def run_investigation(
                 ),
             ))
         if pivots["uei"] and (
-            inspect_bulk_status("exclusions")["bulk_ready"]
+            (lambda st: st["bulk_ready"] and not st.get("stale"))(inspect_bulk_status("exclusions"))
             or bool((env_get("SAM_API_KEY") or "").strip())
         ):
             for uei in pivots["uei"][:3]:
@@ -781,7 +793,7 @@ def run_investigation(
     for src in skipped_cold_bulk:
         incomplete_sources[src] = {
             "type": "ColdBulkSkipped",
-            "detail": COLD_BULK_DETAIL,
+            "detail": skip_detail.get(src, COLD_BULK_DETAIL),
         }
 
     return {

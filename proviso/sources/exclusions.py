@@ -29,15 +29,26 @@ from urllib.parse import quote, urlencode, urlsplit
 import zipfile
 
 from ..core.bulk import (
+    SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
+    bulk_max_age_s,
     check_bulk_cache,
+    check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     download_bulk_file,
     finalize_bulk_query,
+    index_is_stale,
     inspect_bulk_status,
     mark_bulk_indexed,
     open_index_db,
+    raw_file_is_fresh,
+    refuse_snapshot,
     resolve_bulk_dir,
+    snapshot_id,
+    snapshot_regression_outcome,
+    stale_index_outcome,
 )
 from ..core.env import env_get
 from ..core.http import fetch
@@ -61,6 +72,15 @@ LISTFILES_URL = (
 )
 DOWNLOAD_BASE = "https://sam.gov/api/prod/fileextractservices/v1/api/download/Exclusions/Public%20V2/"
 V4_API = "https://api.sam.gov/entity-information/v4/exclusions"
+
+#: GSA publishes a fresh Public Exclusions extract daily; a week was the
+#: original refresh window and is kept (#48). Override with
+#: PROVISO_EXCLUSIONS_MAX_AGE_S.
+MAX_AGE_S = 7 * 86400
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
 
 _UEI_STRICT_RE = re.compile(r"^(?=[A-Z0-9]{12}$)(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{12}$")
 _CAGE_STRICT_RE = re.compile(r"^[A-Z0-9]{5}$")
@@ -500,19 +520,38 @@ def ensure_indexed(
     limiter: Limiter,
     *,
     force_refresh: bool = False,
-    max_age_s: float = 7 * 86400,
+    max_age_s: float | None = None,
     query: str = "",
     progress_cb=None,
 ) -> tuple[bool, Outcome | None]:
-    """Ensure local SAM.gov Exclusions SQLite index is warm and current."""
+    """Ensure local SAM.gov Exclusions SQLite index is warm and current.
+
+    If a refresh of a stale index fails, `err` is a non-absence naming the
+    stale snapshot; the old rows stay searchable for hits.
+    """
+    # `max_age_s=0` keeps its old meaning: always refresh.
+    max_age = float(max_age_s) if max_age_s is not None else current_max_age_s()
     with bulk_lock(cache_dir):
+        row = conn.execute(
+            "SELECT indexed_at, entity_count FROM exclusions_indexed_files WHERE dataset_key = ?",
+            (SOURCE,),
+        ).fetchone()
+        prev_rows = int(row[1] or 0) if row else 0
+        prev_ts = float(row[0]) if row and prev_rows > 0 else 0.0
+        if prev_rows > 0 and not force_refresh and not index_is_stale(prev_ts, max_age):
+            return True, None
+
+        def _fail(err):
+            if prev_rows > 0 and index_is_stale(prev_ts, max_age):
+                err = stale_index_outcome(query or SOURCE, SOURCE, "SAM.gov Exclusions extract",
+                                          prev_ts, err, max_age_s=max_age)
+            return False, err
+
         if not force_refresh:
-            row = conn.execute(
-                "SELECT indexed_at, entity_count FROM exclusions_indexed_files WHERE dataset_key = ?",
-                (SOURCE,),
-            ).fetchone()
-            if row and int(row[1] or 0) > 0 and (time.time() - float(row[0])) < max_age_s:
-                return True, None
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query or SOURCE, source=SOURCE,
+                                     url=LISTFILES_URL, dataset="SAM.gov Exclusions extract")
+            if cooled is not None:
+                return _fail(cooled)
 
         override_url = (env_get("PROVISO_EXCLUSIONS_URL") or "").strip()
         if override_url:
@@ -526,19 +565,19 @@ def ensure_indexed(
         else:
             fname, disc_err = _discover_latest_filename(limiter, query or "exclusions:listfiles")
             if disc_err is not None:
-                return False, disc_err
+                return _fail(disc_err)
             assert fname is not None
             dl_url = f"{DOWNLOAD_BASE}{quote(fname, safe='')}?privacy=Public"
 
         ok, wait_s, reason = limiter.reserve(SOURCE)
         if not ok:
-            return False, RateLimited(
+            return _fail(RateLimited(
                 query=query or fname,
                 coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE,
                 retry_after_s=int(wait_s) if wait_s else None,
                 detail=reason,
-            )
+            ))
 
         dest = cache_dir / "raw" / fname
         path, dl_err = download_bulk_file(
@@ -546,13 +585,15 @@ def ensure_indexed(
             dest,
             source=SOURCE,
             query=query or fname,
-            force=force_refresh,
+            # The listfiles name is dated, but PROVISO_EXCLUSIONS_URL is not:
+            # never re-index a stale snapshot from the file that went stale.
+            force=force_refresh or prev_rows > 0 or not raw_file_is_fresh(dest, max_age),
             max_bytes=250 * 1024 * 1024,
             progress_cb=progress_cb,
         )
         limiter.note_outcome(SOURCE, dl_err)
         if dl_err is not None:
-            return False, dl_err
+            return _fail(dl_err)
         assert path is not None
 
         try:
@@ -560,20 +601,42 @@ def ensure_indexed(
             digest = hashlib.sha256(raw_bytes).hexdigest()
             entities, aliases = parse_exclusions_payload(raw_bytes, filename=path.name)
         except Exception as exc:
-            return False, AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                 query=query or fname,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR,
                 url=dl_url,
                 detail=f"SAM.gov Exclusions extract shape invalid ({exc}) -- NOT an absence.",
-            )
+            ), Path(path), discard=dest))
+
+        try:
+            check_snapshot_regression("SAM.gov Exclusions extract", prev_rows, len(entities),
+                                      accept_shrink=force_refresh)
+        except SnapshotRegression as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         snapshot_regression_outcome(query or fname, SOURCE, dl_url, exc),
+                                         Path(path), discard=dest))
 
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexing {len(entities)} exclusion record(s)...")
         index_exclusions_data(conn, entities, aliases, sha256=digest, filename=path.name)
+        clear_refusal(conn, SOURCE)
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexed {len(entities)} exclusion record(s)")
         return True, None
+
+
+def _snapshot(conn: sqlite3.Connection) -> tuple[str, bool]:
+    """`(snapshot_id, fresh)` of the local exclusions index, for cache keys (#48)."""
+    row = conn.execute(
+        "SELECT indexed_at, entity_count FROM exclusions_indexed_files WHERE dataset_key = ?",
+        (SOURCE,),
+    ).fetchone()
+    if not row or not int(row[1] or 0):
+        return "none", False
+    return snapshot_id({SOURCE: f"{float(row[0]):.6f}"}), not index_is_stale(row[0], current_max_age_s())
 
 
 def _bulk_freshness_note(conn: sqlite3.Connection) -> list[str]:
@@ -952,21 +1015,23 @@ def search(
             "limit": cap,
         }
         searched = f"SAM.gov Exclusions local bulk SQLite index ({q_label})"
-        if not refresh:
-            cached = check_bulk_cache(
-                q_label,
-                source=SOURCE,
-                searched=searched,
-                store=active_store,
-                use_cache=use_cache,
-                cache_params=c_params,
-            )
-            if cached is not None:
-                return cached
-
         root = resolve_bulk_dir(SOURCE, cache_dir)
         conn = open_index_db(root, SCHEMA)
+        degraded = None
         try:
+            snap, fresh = _snapshot(conn)
+            if not refresh and fresh:
+                cached = check_bulk_cache(
+                    q_label,
+                    source=SOURCE,
+                    searched=searched,
+                    store=active_store,
+                    use_cache=use_cache,
+                    cache_params={**c_params, "snapshot": snap},
+                )
+                if cached is not None:
+                    return cached
+
             ok, err = ensure_indexed(
                 conn,
                 root,
@@ -976,7 +1041,10 @@ def search(
             )
             if not ok:
                 assert err is not None
-                return err
+                if _snapshot(conn)[0] == "none":
+                    return err
+                degraded = err
+            c_params["snapshot"] = _snapshot(conn)[0]
 
             conn.row_factory = sqlite3.Row
             where: list[str] = []
@@ -1130,7 +1198,8 @@ def search(
                 endpoint="local://exclusions_bulk/index.db",
                 searched=searched,
                 results=results,
-                probe_params={k: v for k, v in c_params.items() if v not in ("", False, None)},
+                probe_params={k: v for k, v in c_params.items()
+                              if k != "snapshot" and v not in ("", False, None)},
                 corpus=_CORPUS,
                 not_searched=_NOT_SEARCHED,
                 caveats=caveats,
@@ -1138,6 +1207,7 @@ def search(
                 use_cache=use_cache and not refresh,
                 exact_match_supported=True,
                 cache_params=c_params,
+                degraded=degraded,
             )
         finally:
             conn.close()

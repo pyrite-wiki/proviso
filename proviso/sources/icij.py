@@ -20,14 +20,26 @@ import sqlite3
 import zipfile
 
 from ..core.bulk import (
+    SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
+    bulk_max_age_s,
+    bulk_meta_snapshot,
     bulk_root,
     check_bulk_cache,
+    check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     download_bulk_file,
     finalize_bulk_query,
+    index_is_stale,
     mark_bulk_indexed,
     open_index_db,
+    raw_file_is_fresh,
+    refuse_snapshot,
+    snapshot_id,
+    snapshot_regression_outcome,
+    stale_index_outcome,
 )
 from ..core.http import fetch
 from ..core.limits import Limiter
@@ -39,6 +51,16 @@ _DEFAULT_HTTP_FETCH = fetch
 
 SOURCE = "icij"
 ICIJ_BULK_URL = "https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip"
+
+#: The Offshore Leaks database is a static release: ICIJ re-publishes
+#: `full-oldb.LATEST.zip` only when it adds a new leak, months or years apart.
+#: A 90-day ceiling still picks up a new tranche within a quarter without
+#: re-downloading ~500 MB weekly (#48). Override with PROVISO_ICIJ_MAX_AGE_S.
+MAX_AGE_S = 90 * 86400
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
 
 CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
     SOURCE,
@@ -208,8 +230,14 @@ def conn_for(cache_dir: Path | None = None) -> sqlite3.Connection:
     return open_index_db(cache_dir or bulk_root(SOURCE, "PROVISO_ICIJ_DIR"), SCHEMA)
 
 
-def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path) -> int:
-    """Stream-index an ICIJ Offshore Leaks ZIP directly into SQLite in 10k-row batches."""
+def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path, *,
+                        prev_rows: int = 0, accept_shrink: bool = True) -> int:
+    """Stream-index an ICIJ Offshore Leaks ZIP directly into SQLite in 10k-row batches.
+
+    With `accept_shrink=False`, a node count more than `SNAPSHOT_SHRINK_LIMIT`
+    below `prev_rows` raises `SnapshotRegression` before commit, so the
+    previous index survives intact.
+    """
     node_count = 0
     saw_recognized = False
     batch_size = 10000
@@ -290,6 +318,8 @@ def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path) -> int:
                         raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
             if not saw_recognized:
                 raise ValueError("ICIJ zip contained no recognizable node or relationship headers")
+            check_snapshot_regression("ICIJ Offshore Leaks nodes", prev_rows, node_count,
+                                      accept_shrink=accept_shrink)
     mark_bulk_indexed(conn, SOURCE, node_count)
     return node_count
 
@@ -321,33 +351,57 @@ def index_icij_data(conn: sqlite3.Connection, nodes: list[dict], rels: list[dict
 def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
                    force_refresh: bool = False, query: str = "icij",
                    progress_cb=None, transport=None):
-    """Ensure local ICIJ Offshore Leaks SQLite tables are populated. Returns `(ok, err)`."""
-    count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
-    if count_row and count_row[0] > 0 and not force_refresh:
+    """Ensure local ICIJ Offshore Leaks SQLite tables are populated and fresh. Returns `(ok, err)`.
+
+    Past `MAX_AGE_S` the release is re-fetched; if that fails, `err` is a
+    non-absence naming the stale snapshot and the old rows stay searchable.
+    """
+    max_age = current_max_age_s()
+
+    def _state() -> tuple[int, float]:
+        count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
+        meta = bulk_meta_snapshot(conn, [SOURCE]).get(SOURCE)
+        return (int(count_row[0]) if count_row else 0), (meta[0] if meta else 0.0)
+
+    n_rows, ts = _state()
+    if n_rows > 0 and not force_refresh and not index_is_stale(ts, max_age):
         return True, None
     with bulk_lock(cache_dir):
+        prev_rows, prev_ts = _state()
+        if prev_rows > 0 and not force_refresh and not index_is_stale(prev_ts, max_age):
+            return True, None
+
+        def _fail(err):
+            if prev_rows > 0 and index_is_stale(prev_ts, max_age):
+                err = stale_index_outcome(query, SOURCE, "ICIJ Offshore Leaks release",
+                                          prev_ts, err, max_age_s=max_age)
+            return False, err
+
         if not force_refresh:
-            count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
-            if count_row and count_row[0] > 0:
-                return True, None
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query, source=SOURCE,
+                                     url=ICIJ_BULK_URL, dataset="ICIJ Offshore Leaks release")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
-            return False, RateLimited(
+            return _fail(RateLimited(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE,
                 retry_after_s=int(retry) if retry else None,
                 detail=why,
-            )
+            ))
         if transport is not None or fetch is _DEFAULT_HTTP_FETCH:
             zip_dest = cache_dir / "full-oldb.LATEST.zip"
+            force_dl = force_refresh or prev_rows > 0 or not raw_file_is_fresh(zip_dest, max_age)
             if transport is not None:
                 dl_path, err = download_bulk_file(
                     ICIJ_BULK_URL,
                     zip_dest,
                     source=SOURCE,
                     query=query,
-                    force=force_refresh,
+                    force=force_dl,
                     max_bytes=500 * 1024 * 1024,
                     progress_cb=progress_cb,
                     transport=transport,
@@ -358,27 +412,35 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                     zip_dest,
                     source=SOURCE,
                     query=query,
-                    force=force_refresh,
+                    force=force_dl,
                     max_bytes=500 * 1024 * 1024,
                     progress_cb=progress_cb,
                 )
             limiter.note_outcome(SOURCE, err)
             if err:
-                return False, err
+                return _fail(err)
             try:
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] indexing ICIJ CSV archive...")
-                cnt = index_icij_zip_file(conn, dl_path)
+                cnt = index_icij_zip_file(conn, dl_path, prev_rows=prev_rows,
+                                          accept_shrink=force_refresh)
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] done ({cnt} nodes)")
+            except SnapshotRegression as exc:
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] {exc}")
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE,
+                    snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc),
+                    Path(dl_path), discard=zip_dest))
             except (ValueError, zipfile.BadZipFile) as e:
-                return False, AccessBlocker(
+                return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                     mechanism=Blocker.SERVER_ERROR,
                     url=ICIJ_BULK_URL,
                     detail=f"{e} -- NOT an absence.",
-                )
+                ), Path(dl_path), discard=zip_dest))
         else:
             if progress_cb:
                 progress_cb(f"[{SOURCE}] fetching {ICIJ_BULK_URL}...")
@@ -392,23 +454,40 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
             )
             limiter.note_outcome(SOURCE, err)
             if err:
-                return False, err
+                return _fail(err)
             try:
                 nodes, rels = parse_icij_payload(body or b"")
+                check_snapshot_regression("ICIJ Offshore Leaks nodes", prev_rows, len(nodes),
+                                          accept_shrink=force_refresh)
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] indexing {len(nodes)} ICIJ nodes...")
                 index_icij_data(conn, nodes, rels)
                 if progress_cb:
                     progress_cb(f"[{SOURCE}] done ({len(nodes)} nodes)")
+            except SnapshotRegression as exc:
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] {exc}")
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE,
+                    snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc), body))
             except ValueError as e:
-                return False, AccessBlocker(
+                return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                     mechanism=Blocker.SERVER_ERROR,
                     url=ICIJ_BULK_URL,
                     detail=f"{e} -- NOT an absence.",
-                )
+                ), body))
+        clear_refusal(conn, SOURCE)
     return True, None
+
+
+def _snapshot(conn: sqlite3.Connection) -> tuple[str, bool]:
+    """`(snapshot_id, fresh)` of the local ICIJ index, for cache keys (#48)."""
+    meta = bulk_meta_snapshot(conn, [SOURCE]).get(SOURCE)
+    if not meta:
+        return "none", False
+    return snapshot_id({SOURCE: f"{meta[0]:.6f}"}), not index_is_stale(meta[0], current_max_age_s())
 
 
 def search(query: str, *, node_type: str = "all", jurisdiction: str | None = None,
@@ -439,28 +518,35 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
             "limit": limit,
             "cache_dir": str(cache_dir or ""),
         }
-        if (
-            not refresh
-            and (cached := check_bulk_cache(
-                q_clean,
-                source=SOURCE,
-                searched=searched,
-                store=store,
-                use_cache=use_cache,
-                cache_params=cache_params,
-            )) is not None
-        ):
-            return cached
-
         root = cache_dir or bulk_root(SOURCE, "PROVISO_ICIJ_DIR")
         conn = conn_for(cache_dir)
         results: list[Result] = []
+        degraded = None
         try:
+            snap, fresh = _snapshot(conn)
+            if (
+                not refresh
+                and fresh
+                and (cached := check_bulk_cache(
+                    q_clean,
+                    source=SOURCE,
+                    searched=searched,
+                    store=store,
+                    use_cache=use_cache,
+                    cache_params={**cache_params, "snapshot": snap},
+                )) is not None
+            ):
+                return cached
+
             _ok, err = ensure_indexed(
                 conn, root, limiter, force_refresh=refresh, query=q_clean, transport=transport
             )
             if err is not None:
-                return err
+                count_row = conn.execute("SELECT COUNT(*) FROM icij_nodes").fetchone()
+                if not (count_row and count_row[0] > 0):
+                    return err
+                degraded = err
+            cache_params["snapshot"] = _snapshot(conn)[0]
 
             clauses = ["name_norm LIKE ?"]
             params: list[str] = [f"%{q_norm}%"]
@@ -556,4 +642,5 @@ def search(query: str, *, node_type: str = "all", jurisdiction: str | None = Non
             use_cache=use_cache,
             exact_match_supported=False,
             cache_params=cache_params,
+            degraded=degraded,
         )

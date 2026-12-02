@@ -41,7 +41,11 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from ..core.env import env_get
-from ..core.bulk import bulk_lock, bulk_root, download_bulk_file, file_sha256, open_index_db
+from ..core.bulk import (SnapshotRegression, bulk_lock, clear_refusal, cooloff_outcome,
+                         refuse_snapshot, bulk_max_age_s, bulk_root,
+                         check_snapshot_regression, download_bulk_file, file_sha256,
+                         index_is_stale, open_index_db, raw_file_is_fresh,
+                         snapshot_id, snapshot_regression_outcome, stale_index_outcome)
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta, replay_cached,
@@ -57,6 +61,15 @@ URLS = {
     "un": "https://scsanctions.un.org/resources/xml/en/consolidated.xml",
 }
 ALL_LISTS: tuple[str, ...] = ("ofac", "eu", "uk", "un")
+
+#: OFAC, the EU, the UK FCDO and the UN all amend their lists without notice,
+#: often several times a week, so a local snapshot older than a day cannot
+#: certify that a name is absent (#48). Override with PROVISO_SANCTIONS_MAX_AGE_S.
+MAX_AGE_S = 24 * 3600
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
 
 
 def parse_list_selection(value: str | list[str] | tuple[str, ...] | None = "all") -> tuple[str, ...]:
@@ -758,45 +771,71 @@ def index_sanctions_data(
 def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Path,
                         limiter: Limiter, force_refresh: bool = False,
                         progress_cb=None, transport=None):
-    """Ensure `list_name` ('ofac', 'eu', 'uk', or 'un') is indexed in SQLite."""
-    row = conn.execute(
-        "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
-        (list_name,),
-    ).fetchone()
-    if row and row[1] > 0 and not force_refresh:
+    """Ensure `list_name` ('ofac', 'eu', 'uk', or 'un') is indexed in SQLite and fresh.
+
+    Returns `(ok, indexed_at, err)`. When a refresh fails over an older
+    snapshot, `ok` is False, `indexed_at` is the old snapshot's time (so the
+    caller may still search it for hits) and `err` is a non-absence outcome.
+    """
+    max_age = current_max_age_s()
+
+    def _current():
+        return conn.execute(
+            "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
+            (list_name,),
+        ).fetchone()
+
+    row = _current()
+    if row and row[1] > 0 and not force_refresh and not index_is_stale(row[0], max_age):
         return True, row[0], None
 
     with bulk_lock(cache_dir):
+        row = _current()
+        if row and row[1] > 0 and not force_refresh and not index_is_stale(row[0], max_age):
+            return True, row[0], None
+        prev_rows = int(row[1]) if row else 0
+        prev_ts = float(row[0]) if row and prev_rows > 0 else 0.0
+        prev_stale = prev_rows > 0 and index_is_stale(prev_ts, max_age)
+
+        def _fail(err):
+            if prev_rows <= 0:
+                return False, 0.0, err
+            if prev_stale:
+                err = stale_index_outcome(list_name, SOURCE, f"{list_name.upper()} sanctions list",
+                                          prev_ts, err, max_age_s=max_age)
+            return False, prev_ts, err
+
+        url = URLS[list_name]
         if not force_refresh:
-            row = conn.execute(
-                "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
-                (list_name,),
-            ).fetchone()
-            if row and row[1] > 0:
-                return True, row[0], None
+            cooled = cooloff_outcome(conn, list_name, max_age, query=list_name, source=SOURCE,
+                                     url=url, dataset=f"{list_name.upper()} sanctions list")
+            if cooled is not None:
+                return _fail(cooled)
 
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
-            return False, 0.0, RateLimited(
+            return _fail(RateLimited(
                 query=list_name, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
+                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why))
 
-        url = URLS[list_name]
         ext = "xml" if list_name == "un" else "csv"
         dest = cache_dir / "raw" / f"{list_name}.{ext}"
+        # Re-indexing an existing snapshot must fetch a new file: the raw file on
+        # disk is the very snapshot that went stale.
+        force_dl = force_refresh or prev_rows > 0 or not raw_file_is_fresh(dest, max_age)
         if transport is not None:
             path, err = download_bulk_file(
-                url, dest, source=SOURCE, query=list_name, force=force_refresh,
+                url, dest, source=SOURCE, query=list_name, force=force_dl,
                 progress_cb=progress_cb, transport=transport,
             )
         else:
             path, err = download_bulk_file(
-                url, dest, source=SOURCE, query=list_name, force=force_refresh,
+                url, dest, source=SOURCE, query=list_name, force=force_dl,
                 progress_cb=progress_cb,
             )
         limiter.note_outcome(SOURCE, err)
         if err is not None:
-            return False, 0.0, err
+            return _fail(err)
 
         src_date = ""
         try:
@@ -815,18 +854,51 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                 else:
                     entities, aliases = parse_eu_csv(raw_text)
         except Exception as e:
-            return False, 0.0, AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name, AccessBlocker(
                 query=list_name, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
-                detail=f"payload shape changed on {list_name} sanctions feed ({e}) -- NOT an absence.")
+                detail=f"payload shape changed on {list_name} sanctions feed ({e}) -- NOT an absence."),
+                Path(path), discard=dest))
+
+        try:
+            check_snapshot_regression(f"{list_name.upper()} sanctions list", prev_rows,
+                                      len(entities), accept_shrink=force_refresh)
+        except SnapshotRegression as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name,
+                                         snapshot_regression_outcome(list_name, SOURCE, url, exc),
+                                         Path(path), discard=dest))
 
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexing {len(entities)} {list_name} entities...")
         index_sanctions_data(conn, list_name, entities, aliases, sha256=digest, source_date=src_date)
+        clear_refusal(conn, list_name)
         if progress_cb:
             progress_cb(f"[{SOURCE}] done ({list_name}: {len(entities)} entities)")
         now = time.time()
         return True, now, None
+
+
+def _list_snapshots(conn: sqlite3.Connection, lists) -> tuple[str, bool]:
+    """`(snapshot_id, all_fresh)` for `lists` from `sanctions_indexed_files`."""
+    max_age = current_max_age_s()
+    parts: dict[str, str] = {}
+    all_fresh = True
+    for lst in lists:
+        row = conn.execute(
+            "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
+            (lst,),
+        ).fetchone()
+        if not row or not row[1] or index_is_stale(row[0], max_age):
+            all_fresh = False
+        parts[lst] = f"{float(row[0]):.6f}" if row and row[1] else "none"
+    return snapshot_id(parts), all_fresh
+
+
+def _search_cache_key(q_norm: str, lists, exact_only: bool, threshold: float, snap: str) -> str:
+    return cache_key(SOURCE, q_norm, lists=",".join(lists), exact=exact_only,
+                     threshold=threshold, snapshot=snap)
 
 
 def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
@@ -858,20 +930,27 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                 mechanism=Blocker.WRONG_ID_TYPE, url="",
                 detail="Query contains no alphanumeric characters after normalization. NOT an absence.")
 
-        key = cache_key(SOURCE, q_norm, lists=",".join(req_lists), exact=exact_only, threshold=threshold)
-        if use_cache and not refresh:
-            entry = store.get_entry(key, with_meta=True)
-            if entry is not None:
-                replayed = replay_cached(query, entry[0], entry[1], source=SOURCE,
-                                         searched=f"sanctions ({','.join(req_lists)})",
-                                         index_origin="own-index", meta=entry[2])
-                if replayed is not None:
-                    return replayed
-
         conn = conn_for(cache_dir)
         try:
+            # The cache key names the snapshot each list was indexed from, so a
+            # re-index invalidates absences computed on the previous one (#48);
+            # a stale or missing list skips the cache entirely.
+            snap, all_fresh = _list_snapshots(conn, req_lists)
+            if use_cache and not refresh and all_fresh:
+                entry = store.get_entry(_search_cache_key(q_norm, req_lists, exact_only, threshold, snap),
+                                        with_meta=True)
+                if entry is not None:
+                    replayed = replay_cached(query, entry[0], entry[1], source=SOURCE,
+                                             searched=f"sanctions ({','.join(req_lists)})",
+                                             index_origin="own-index", meta=entry[2])
+                    if replayed is not None:
+                        return replayed
+
             indexed: dict[str, float] = {}
             failed: dict[str, object] = {}
+            # Lists whose refresh failed but whose older snapshot is still on
+            # disk: searched for hits, never allowed to certify an absence.
+            stale_lists: dict[str, float] = {}
             for lst in req_lists:
                 ok, ts, err = ensure_list_indexed(
                     lst, conn, cache_dir, limiter, force_refresh=refresh, transport=transport
@@ -880,9 +959,14 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                     indexed[lst] = ts
                 else:
                     failed[lst] = err
+                    if ts:
+                        stale_lists[lst] = ts
 
-            if not indexed:
+            if not indexed and not stale_lists:
                 return next(iter(failed.values()))
+            key = _search_cache_key(q_norm, req_lists, exact_only, threshold,
+                                    _list_snapshots(conn, req_lists)[0])
+            searched_lists: dict[str, float] = {**indexed, **stale_lists}
 
             errored = {f"{SOURCE}:{k}": type(e).__name__ for k, e in failed.items()
                        if not isinstance(e, RateLimited)}
@@ -895,7 +979,7 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                 indexes=["own-index"],
             )
 
-            placeholders = ",".join("?" * len(indexed))
+            placeholders = ",".join("?" * len(searched_lists))
             q_sorted = token_sort_key(q_norm)
 
             def _score_aliases(rows_to_score: list[tuple]) -> dict[tuple[str, str], tuple[str, float, str]]:
@@ -921,7 +1005,7 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                     f"SELECT list_name, entity_id, alias_name, norm_name, is_primary "
                     f"FROM sanctions_aliases WHERE list_name IN ({placeholders})"
                 )
-                alias_args: list[object] = list(indexed.keys())
+                alias_args: list[object] = list(searched_lists.keys())
                 if exact_only:
                     alias_sql += " AND length(norm_name) = ?"
                     alias_args.append(len(q_norm))
@@ -930,7 +1014,7 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
             # Fetch candidate aliases via FTS5 trigram pre-filter when eligible, else full scan.
             # If the FTS pre-filter yields zero scored matches, fall back to full scan to prevent false negatives.
             alias_rows = _fts_prefilter_aliases(
-                conn, list(indexed.keys()), q_norm, exact_only=exact_only, threshold=threshold,
+                conn, list(searched_lists.keys()), q_norm, exact_only=exact_only, threshold=threshold,
             )
             used_fts = alias_rows is not None
             if alias_rows is None:
@@ -944,12 +1028,12 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
             meta_by_list: dict[str, tuple[str, str]] = {}
             for r_ln, r_sha, r_dt in conn.execute(
                 f"SELECT list_name, sha256, source_date FROM sanctions_indexed_files WHERE list_name IN ({placeholders})",
-                list(indexed.keys()),
+                list(searched_lists.keys()),
             ).fetchall():
                 meta_by_list[str(r_ln).lower()] = (str(r_sha or ""), str(r_dt or ""))
 
             age_notes: list[str] = []
-            for k, ts in indexed.items():
+            for k, ts in searched_lists.items():
                 note = f"{k.upper()} indexed {int(max(0, now - ts) // 3600)}h ago"
                 r_sha, r_dt = meta_by_list.get(k, ("", ""))
                 bits: list[str] = []
@@ -985,11 +1069,16 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                       corpus=f"{k.upper()} consolidated sanctions list (indexed locally)",
                       result_count=sum(1 for (ln, _) in best_by_entity if ln == k),
                       exact_match_supported=True, at=now)
-                for k in indexed
+                for k in searched_lists
             ]
 
+            if not best_by_entity and stale_lists:
+                stale_err = failed[next(iter(stale_lists))]
+                stale_err.coverage = cov
+                return stale_err
+
             if not best_by_entity:
-                marker = f"sanctions_aliases ({','.join(indexed)}): 0 matches >= {1.0 if exact_only else threshold}"
+                marker = f"sanctions_aliases ({','.join(searched_lists)}): 0 matches >= {1.0 if exact_only else threshold}"
                 if use_cache and cov.is_clean:
                     try:
                         store.put(key, SOURCE, [], ttl_s=3600,
@@ -1062,6 +1151,10 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                                         "programme and remarks before attributing a designation."),
                     },
                 ))
+                if l_name in stale_lists:
+                    results[-1].meta["stale_index_caveat"] = (
+                        getattr(failed[l_name], "detail", "")
+                        or f"{l_name.upper()} list could not be refreshed")
         finally:
             conn.close()
 

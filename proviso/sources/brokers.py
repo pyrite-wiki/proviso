@@ -15,13 +15,24 @@ import re
 import sqlite3
 
 from ..core.bulk import (
+    SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
+    bulk_max_age_s,
+    bulk_meta_snapshot,
     bulk_root,
     check_bulk_cache,
+    check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     finalize_bulk_query,
+    index_is_stale,
     mark_bulk_indexed,
     open_index_db,
+    refuse_snapshot,
+    snapshot_id,
+    snapshot_regression_outcome,
+    stale_index_outcome,
 )
 from ..core.http import fetch
 from ..core.limits import Limiter
@@ -36,6 +47,17 @@ STATE_FEEDS = {
     "TX": "https://www.sos.state.tx.us/statdoc/data-brokers.csv",
     "OR": "https://dfr.oregon.gov/business/reg/Documents/data-brokers.csv",
 }
+
+#: State registries take new data-broker registrations year-round (most land
+#: around each state's January deadline). A month-old copy is the oldest that
+#: can still certify a broker is unregistered (#48). Override with
+#: PROVISO_BROKERS_MAX_AGE_S.
+MAX_AGE_S = 30 * 86400
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
+
 
 _LEGAL_SUFFIX_RE = re.compile(
     r"\b(?:inc|incorporated|llc|l\.l\.c|corp|corporation|ltd|limited|lp|llp|co|company)\b\.?",
@@ -184,40 +206,62 @@ def index_brokers(conn: sqlite3.Connection, rows: list[dict], *, state: str | No
 def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path,
                          limiter: Limiter, *, force_refresh: bool = False,
                          query: str = "brokers", progress_cb=None):
-    """Ensure one state's data-broker table is indexed. Returns `(ok, err)`."""
+    """Ensure one state's data-broker table is indexed and fresh. Returns `(ok, err)`.
+
+    Past `MAX_AGE_S` the registry is re-fetched; if that fails, `err` is a
+    non-absence naming the stale snapshot and the old rows stay searchable.
+    """
     if st_code not in STATE_FEEDS:
         return True, None
-    st_row = conn.execute(
-        "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
-        (st_code,),
-    ).fetchone()
-    if st_row and st_row[0] > 0 and not force_refresh:
+    max_age = current_max_age_s()
+
+    def _state() -> tuple[int, float]:
+        st_row = conn.execute(
+            "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
+            (st_code,),
+        ).fetchone()
+        meta = bulk_meta_snapshot(conn, [st_code]).get(st_code)
+        return (int(st_row[0]) if st_row else 0), (meta[0] if meta else 0.0)
+
+    n_rows, ts = _state()
+    if n_rows > 0 and not force_refresh and not index_is_stale(ts, max_age):
         return True, None
     with bulk_lock(cache_dir):
+        prev_rows, prev_ts = _state()
+        if prev_rows > 0 and not force_refresh and not index_is_stale(prev_ts, max_age):
+            return True, None
+
+        def _fail(err):
+            if prev_rows > 0 and index_is_stale(prev_ts, max_age):
+                err = stale_index_outcome(query, SOURCE, f"{st_code} data-broker registry",
+                                          prev_ts, err, max_age_s=max_age)
+            return False, err
+
         if not force_refresh:
-            st_row = conn.execute(
-                "SELECT COUNT(*) FROM data_brokers WHERE state = ?",
-                (st_code,),
-            ).fetchone()
-            if st_row and st_row[0] > 0:
-                return True, None
+            cooled = cooloff_outcome(conn, f"brokers:{st_code}", max_age, query=query, source=SOURCE,
+                                     url=STATE_FEEDS[st_code], dataset=f"{st_code} data-broker registry")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
-            return False, RateLimited(
+            return _fail(RateLimited(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE,
                 retry_after_s=int(retry) if retry else None,
                 detail=why,
-            )
+            ))
         if progress_cb:
             progress_cb(f"[{SOURCE}] fetching {st_code} registry ({STATE_FEEDS[st_code]})...")
         body, err = fetch(STATE_FEEDS[st_code], source=SOURCE, query=f"{st_code}:{query}", timeout=30.0)
         limiter.note_outcome(SOURCE, err)
         if err:
-            return False, err
+            return _fail(err)
         try:
             rows = parse_brokers_payload(body or "", default_state=st_code)
+            check_snapshot_regression(f"{st_code} data-broker registry", prev_rows, len(rows),
+                                      accept_shrink=force_refresh)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] indexing {len(rows)} {st_code} rows...")
             if rows:
@@ -226,14 +270,21 @@ def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path
                 with conn:
                     conn.execute("DELETE FROM data_brokers WHERE state = ?", (st_code,))
                 mark_bulk_indexed(conn, st_code, 0)
+        except SnapshotRegression as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, f"brokers:{st_code}",
+                                         snapshot_regression_outcome(query, SOURCE, STATE_FEEDS[st_code], exc),
+                                         body or ""))
         except ValueError as e:
-            return False, AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, f"brokers:{st_code}", AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                 mechanism=Blocker.SERVER_ERROR,
                 url=STATE_FEEDS[st_code],
                 detail=f"{e} -- NOT an absence.",
-            )
+            ), body or ""))
+        clear_refusal(conn, f"brokers:{st_code}")
     return True, None
 
 
@@ -241,17 +292,33 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                    states: tuple[str, ...] = tuple(STATE_FEEDS),
                    force_refresh: bool = False, query: str = "brokers",
                    progress_cb=None):
-    """Ensure all `states` data-broker tables are indexed. Returns `(ok, err)`."""
+    """Ensure all `states` data-broker tables are indexed. Returns `(ok, first_err)`.
+
+    Every state is attempted even after one fails, so a single unreachable
+    registry does not leave the others un-refreshed.
+    """
+    first_err = None
     for st_code in states:
         ok, err = ensure_state_indexed(
             st_code, conn, cache_dir, limiter,
             force_refresh=force_refresh, query=query, progress_cb=progress_cb,
         )
-        if not ok:
-            return False, err
+        if not ok and first_err is None:
+            first_err = err
+    if first_err is not None:
+        return False, first_err
     if progress_cb:
         progress_cb(f"[{SOURCE}] done ({', '.join(states)})")
     return True, None
+
+
+def _snapshot(conn: sqlite3.Connection, states) -> tuple[str, bool]:
+    """`(snapshot_id, all_fresh)` of the local registries for `states`, for cache keys (#48)."""
+    keys = [st for st in states if st in STATE_FEEDS]
+    meta = bulk_meta_snapshot(conn, keys)
+    max_age = current_max_age_s()
+    fresh = bool(keys) and all(k in meta and not index_is_stale(meta[k][0], max_age) for k in keys)
+    return snapshot_id({k: f"{meta[k][0]:.6f}" for k in keys if k in meta}), fresh
 
 
 def search(query: str, *, state: str = "all", exact_only: bool = False,
@@ -281,29 +348,41 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
             "limit": limit,
             "cache_dir": str(cache_dir or ""),
         }
-        if (
-            not refresh
-            and (cached := check_bulk_cache(
-                q_clean,
-                source=SOURCE,
-                searched=searched,
-                store=store,
-                use_cache=use_cache,
-                cache_params=cache_params,
-            )) is not None
-        ):
-            return cached
-
         root = cache_dir or bulk_root(SOURCE, "PROVISO_BROKERS_DIR")
         conn = conn_for(cache_dir)
+        degraded = None
         try:
             target_states = tuple(STATE_FEEDS) if st_filter == "ALL" else (st_filter,)
+            snap, fresh = _snapshot(conn, target_states)
+            if (
+                not refresh
+                and fresh
+                and (cached := check_bulk_cache(
+                    q_clean,
+                    source=SOURCE,
+                    searched=searched,
+                    store=store,
+                    use_cache=use_cache,
+                    cache_params={**cache_params, "snapshot": snap},
+                )) is not None
+            ):
+                return cached
+
             _ok, err = ensure_indexed(
                 conn, root, limiter,
                 states=target_states, force_refresh=refresh, query=q_clean,
             )
             if err is not None:
-                return err
+                # Degrade to a hits-only search only when every requested
+                # registry still holds an older snapshot to search.
+                for st in target_states:
+                    if st not in STATE_FEEDS:
+                        continue
+                    row = conn.execute("SELECT COUNT(*) FROM data_brokers WHERE state = ?", (st,)).fetchone()
+                    if not (row and row[0] > 0):
+                        return err
+                degraded = err
+            cache_params["snapshot"] = _snapshot(conn, target_states)[0]
 
             if exact_only:
                 clauses = ["(name_norm = ? OR dba_norm = ?)"]
@@ -378,4 +457,5 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
             use_cache=use_cache,
             exact_match_supported=True,
             cache_params=cache_params,
+            degraded=degraded,
         )

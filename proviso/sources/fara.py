@@ -31,13 +31,24 @@ import sqlite3
 import zipfile
 
 from ..core.bulk import (
+    SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
+    bulk_max_age_s,
+    bulk_meta_snapshot,
     bulk_root,
     check_bulk_cache,
+    check_snapshot_regression,
+    clear_refusal,
+    cooloff_outcome,
     finalize_bulk_query,
+    index_is_stale,
     mark_bulk_indexed,
     open_index_db,
+    refuse_snapshot,
+    snapshot_id,
+    snapshot_regression_outcome,
+    stale_index_outcome,
 )
 from ..core.http import fetch
 from ..core.limits import Limiter
@@ -49,6 +60,15 @@ from ..core.store import Store, open_store
 SOURCE = "fara"
 FARA_PRINCIPALS_URL = "https://efile.fara.gov/bulk/zip/FARA_All_ForeignPrincipals.csv.zip"
 FARA_REGISTRANTS_URL = "https://efile.fara.gov/bulk/zip/FARA_All_Registrants.csv.zip"
+
+#: DOJ regenerates the FARA bulk files daily and new registrations and
+#: terminations land weekly; past a week a local copy cannot certify that a
+#: principal is unregistered (#48). Override with PROVISO_FARA_MAX_AGE_S.
+MAX_AGE_S = 7 * 86400
+
+
+def current_max_age_s() -> float:
+    return bulk_max_age_s(SOURCE, MAX_AGE_S)
 
 CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
     SOURCE,
@@ -250,39 +270,58 @@ def index_fara_rows(conn: sqlite3.Connection, rows: list[dict]) -> int:
 def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
                    force_refresh: bool = False, query: str = "fara",
                    progress_cb=None):
-    """Ensure local DOJ FARA bulk table is populated. Returns `(ok, err_outcome)`."""
-    def _has_local() -> bool:
-        count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
-        if count_row and count_row[0] > 0:
-            return True
-        meta_row = conn.execute(
-            "SELECT 1 FROM bulk_indexed_meta WHERE dataset_key = ?",
-            (SOURCE,),
-        ).fetchone()
-        return bool(meta_row)
+    """Ensure local DOJ FARA bulk table is populated and fresh. Returns `(ok, err_outcome)`.
 
-    if _has_local() and not force_refresh:
+    Past `MAX_AGE_S` the table is re-fetched. If that fails, `err` is a
+    non-absence naming the stale snapshot; the old rows stay searchable.
+    """
+    max_age = current_max_age_s()
+
+    def _state() -> tuple[bool, int, float]:
+        count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
+        n_rows = int(count_row[0]) if count_row else 0
+        meta = bulk_meta_snapshot(conn, [SOURCE]).get(SOURCE)
+        return bool(n_rows or meta), n_rows, (meta[0] if meta else 0.0)
+
+    has_local, _n, ts = _state()
+    if has_local and not force_refresh and not index_is_stale(ts, max_age):
         return True, None
     with bulk_lock(cache_dir):
-        if not force_refresh and _has_local():
+        has_local, prev_rows, prev_ts = _state()
+        if has_local and not force_refresh and not index_is_stale(prev_ts, max_age):
             return True, None
+
+        def _fail(err):
+            if has_local and index_is_stale(prev_ts, max_age):
+                err = stale_index_outcome(query, SOURCE, "FARA foreign-principals table",
+                                          prev_ts, err, max_age_s=max_age)
+            return False, err
+
+        if not force_refresh:
+            cooled = cooloff_outcome(conn, SOURCE, max_age, query=query, source=SOURCE,
+                                     url=FARA_PRINCIPALS_URL, dataset="FARA foreign-principals table")
+            if cooled is not None:
+                return _fail(cooled)
+
         allowed, retry, why = limiter.reserve(SOURCE)
         if not allowed:
-            return False, RateLimited(
+            return _fail(RateLimited(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                 source=SOURCE,
                 retry_after_s=int(retry) if retry else None,
                 detail=why,
-            )
+            ))
         if progress_cb:
             progress_cb(f"[{SOURCE}] fetching {FARA_PRINCIPALS_URL}...")
         body, err = fetch(FARA_PRINCIPALS_URL, source=SOURCE, query=query, timeout=45.0)
         limiter.note_outcome(SOURCE, err)
         if err:
-            return False, err
+            return _fail(err)
         try:
             rows = parse_fara_payload(body or "")
+            check_snapshot_regression("FARA foreign-principals table", prev_rows, len(rows),
+                                      accept_shrink=force_refresh)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] indexing {len(rows)} FARA rows...")
             if rows:
@@ -291,15 +330,30 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                 mark_bulk_indexed(conn, SOURCE, 0)
             if progress_cb:
                 progress_cb(f"[{SOURCE}] done ({len(rows)} rows)")
+        except SnapshotRegression as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         snapshot_regression_outcome(query, SOURCE, FARA_PRINCIPALS_URL, exc),
+                                         body or ""))
         except ValueError as e:
-            return False, AccessBlocker(
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse-failed"}),
                 mechanism=Blocker.SERVER_ERROR,
                 url=FARA_PRINCIPALS_URL,
                 detail=f"{e} -- NOT an absence.",
-            )
+            ), body or ""))
+        clear_refusal(conn, SOURCE)
     return True, None
+
+
+def _snapshot(conn: sqlite3.Connection) -> tuple[str, bool]:
+    """`(snapshot_id, fresh)` of the local FARA index, for cache keys (#48)."""
+    meta = bulk_meta_snapshot(conn, [SOURCE]).get(SOURCE)
+    if not meta:
+        return "none", False
+    return snapshot_id({SOURCE: f"{meta[0]:.6f}"}), not index_is_stale(meta[0], current_max_age_s())
 
 
 def search(query: str = "", *, principal: str | None = None,
@@ -342,27 +396,34 @@ def search(query: str = "", *, principal: str | None = None,
             "limit": limit,
             "cache_dir": str(cache_dir or ""),
         }
-        if (
-            not refresh
-            and (cached := check_bulk_cache(
-                label,
-                source=SOURCE,
-                searched=searched,
-                store=store,
-                use_cache=use_cache,
-                cache_params=cache_params,
-            )) is not None
-        ):
-            return cached
-
         root = cache_dir or bulk_root(SOURCE, "PROVISO_FARA_DIR")
         conn = conn_for(cache_dir)
+        degraded = None
         try:
+            snap, fresh = _snapshot(conn)
+            if (
+                not refresh
+                and fresh
+                and (cached := check_bulk_cache(
+                    label,
+                    source=SOURCE,
+                    searched=searched,
+                    store=store,
+                    use_cache=use_cache,
+                    cache_params={**cache_params, "snapshot": snap},
+                )) is not None
+            ):
+                return cached
+
             _ok, err = ensure_indexed(
                 conn, root, limiter, force_refresh=refresh, query=label
             )
             if err is not None:
-                return err
+                count_row = conn.execute("SELECT COUNT(*) FROM fara_principals").fetchone()
+                if not (count_row and count_row[0] > 0):
+                    return err
+                degraded = err
+            cache_params["snapshot"] = _snapshot(conn)[0]
 
             clauses = []
             sql_params: list[str] = []
@@ -461,4 +522,5 @@ def search(query: str = "", *, principal: str | None = None,
             use_cache=use_cache,
             exact_match_supported=True,
             cache_params=cache_params,
+            degraded=degraded,
         )
