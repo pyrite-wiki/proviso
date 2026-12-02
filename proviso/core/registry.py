@@ -497,6 +497,11 @@ def validate_spec(spec: SourceSpec) -> list[str]:
         errors.append("missing `policy_name`")
     elif spec.policy_name not in POLICIES and spec.policy is None:
         errors.append(f"`policy_name` {spec.policy_name!r} is not in POLICIES and no `policy` was supplied")
+    if spec.driver == "rest" and isinstance(spec.manifest, dict):
+        if "empty_array_is_absence" in spec.manifest and not isinstance(
+            spec.manifest["empty_array_is_absence"], bool
+        ):
+            errors.append("`empty_array_is_absence` must be a boolean")
     return errors
 
 
@@ -591,8 +596,11 @@ def spec_from_manifest(raw: dict, *, origin: str = "manifest", default_pack: str
         raise ValueError("Socrata plugin manifest requires 'domain' and 'dataset_id'")
     if driver == "arcgis" and not raw.get("layer_url"):
         raise ValueError("ArcGIS plugin manifest requires 'layer_url'")
-    if driver == "rest" and not (raw.get("url_template") or raw.get("endpoint")):
-        raise ValueError("REST plugin manifest requires 'url_template' or 'endpoint'")
+    if driver == "rest":
+        if not (raw.get("url_template") or raw.get("endpoint")):
+            raise ValueError("REST plugin manifest requires 'url_template' or 'endpoint'")
+        if "empty_array_is_absence" in raw and not isinstance(raw["empty_array_is_absence"], bool):
+            raise ValueError("REST plugin manifest 'empty_array_is_absence' must be a boolean")
 
     policy_name = str(raw.get("policy_name") or name or driver).strip()
     pol = None

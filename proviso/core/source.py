@@ -168,8 +168,11 @@ def run_source(
     answers an empty docket with the words "Found No Records" in an otherwise
     normal page: that is a publishable negative, and distinguishing it from a
     parser that simply found no rows is the difference between a finding and a
-    silent failure. For an HTML source it is the positive marker; without it,
-    or a RecognizedEmpty from the parser, there is no route to an absence.
+    silent failure. `parse` always runs first so real rows are never overridden
+    by a stray sentinel phrase; `absent_when` is consulted only when `parse`
+    yields no rows or raises `ValueError`/`Unanswerable`. For an HTML source it
+    is the positive marker; without it, or a RecognizedEmpty from the parser,
+    there is no route to an absence.
 
     `archive_as(query)` returns a filename; the fetched bytes are archived with
     a SHA-256 on retrieval, never as an afterthought.
@@ -427,30 +430,36 @@ def _finalize_parsed_body(
             coverage=Coverage(queried=[source], errored={source: "query-not-applied"}),
             mechanism=Blocker.SERVER_ERROR, url=url, detail=refusal)
 
-    sentinel = bool(absent_when is not None and absent_when(body))
+    sentinel = False
     results: list = []
-    if not sentinel:
-        try:
-            results = parse(body)
-        except Unanswerable as e:
-            return AccessBlocker(
-                query=query,
-                coverage=Coverage(queried=eff_queried, errored={source: "not-an-answer"}),
-                mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
-        except ValueError as e:
-            return AccessBlocker(
-                query=query, coverage=Coverage(queried=eff_queried, errored={source: "parse"}),
-                mechanism=Blocker.SERVER_ERROR, url=url,
-                detail=f"payload shape changed ({e}) -- the source may have altered its format")
+    parse_error: tuple[str, str] | None = None
+    try:
+        results = parse(body)
+    except Unanswerable as e:
+        parse_error = ("not-an-answer", str(e))
+    except ValueError as e:
+        parse_error = (
+            "parse",
+            f"payload shape changed ({e}) -- the source may have altered its format",
+        )
 
-        if not results and not isinstance(results, RecognizedEmpty):
-            return AccessBlocker(
-                query=query,
-                coverage=Coverage(queried=eff_queried, errored={source: "unrecognised-response"}),
-                mechanism=Blocker.SERVER_ERROR, url=url,
-                detail=("the response yielded no rows and did not match this source's "
-                        "known zero-results shape. It may be an error page, a challenge "
-                        "served with a 200, or a changed format. NOT an absence."))
+    if parse_error is not None or not results:
+        sentinel = bool(absent_when is not None and absent_when(body))
+        if not sentinel:
+            if parse_error is not None:
+                err_code, detail = parse_error
+                return AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=eff_queried, errored={source: err_code}),
+                    mechanism=Blocker.SERVER_ERROR, url=url, detail=detail)
+            if not isinstance(results, RecognizedEmpty):
+                return AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=eff_queried, errored={source: "unrecognised-response"}),
+                    mechanism=Blocker.SERVER_ERROR, url=url,
+                    detail=("the response yielded no rows and did not match this source's "
+                            "known zero-results shape. It may be an error page, a challenge "
+                            "served with a 200, or a changed format. NOT an absence."))
 
     eff_archive = on_valid_capture() if on_valid_capture is not None else archive_rec
     if archive_as and on_valid_capture is None and isinstance(body, (str, bytes, bytearray)):

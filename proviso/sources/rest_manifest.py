@@ -85,6 +85,7 @@ def _parse_rest(
     source_name: str,
     rows_path: str = "results",
     total_path: str | None = None,
+    empty_array_is_absence: bool = False,
     url_field: str | None = None,
     item_url_template: str | None = None,
     title_fields: list[str] | None = None,
@@ -103,7 +104,12 @@ def _parse_rest(
                 f"REST source {source_name!r} expected root JSON array, got {type(data).__name__}"
             )
         if not data:
-            return RecognizedEmpty("root JSON array []")
+            if empty_array_is_absence is True:
+                return RecognizedEmpty("root JSON array []")
+            raise ValueError(
+                f"REST source {source_name!r} returned a bare [] in root-array mode without "
+                "empty_array_is_absence: true -- cannot tell empty from error; NOT an absence"
+            )
         rows = data
         total_matches = len(rows)
     else:
@@ -249,6 +255,7 @@ def query(
     static_params: dict[str, Any] | None = None,
     rows_path: str = "results",
     total_path: str | None = None,
+    empty_array_is_absence: bool = False,
     url_field: str | None = None,
     item_url_template: str | None = None,
     title_fields: list[str] | None = None,
@@ -363,6 +370,7 @@ def query(
                 source_name=source_name,
                 rows_path=rows_path,
                 total_path=total_path,
+                empty_array_is_absence=empty_array_is_absence,
                 url_field=url_field,
                 item_url_template=item_url_template,
                 title_fields=title_fields,
@@ -380,6 +388,7 @@ def query(
                 "body": cache_body,
                 "rows_path": rows_path,
                 "total_path": total_path or "",
+                "empty_array_is_absence": empty_array_is_absence is True,
                 "title_fields": ",".join(title_fields) if title_fields else "",
                 "snippet_fields": ",".join(snippet_fields) if snippet_fields else "",
                 "limit": cap,
@@ -405,6 +414,12 @@ def run_manifest(
 ):
     """Execute a declarative JSON REST manifest plugin."""
     q = (text_query or where or "").strip()
+    raw_empty_array = manifest.get("empty_array_is_absence", False)
+    if not isinstance(raw_empty_array, bool):
+        raise ValueError(
+            "REST manifest 'empty_array_is_absence' must be a boolean "
+            f"(got {type(raw_empty_array).__name__})"
+        )
     return query(
         q,
         source_name=str(manifest.get("name") or SOURCE),
@@ -417,6 +432,7 @@ def run_manifest(
         static_params=manifest.get("static_params"),
         rows_path=str(manifest.get("rows_path") if manifest.get("rows_path") is not None else "results"),
         total_path=manifest.get("total_path"),
+        empty_array_is_absence=raw_empty_array,
         url_field=manifest.get("url_field"),
         item_url_template=manifest.get("item_url_template"),
         title_fields=manifest.get("title_fields"),

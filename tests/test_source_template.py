@@ -132,11 +132,12 @@ def test_escalation_recovers_when_the_browser_passes(monkeypatch):
 def test_sentinel_absence_is_distinct_from_an_empty_parse(monkeypatch):
     """OSCN says 'Found No Records' in an otherwise normal page.
 
-    That is a publishable negative. A parser that merely found no rows might
-    instead mean the page shape changed, so the two must not be conflated.
+    That is a publishable negative when parsing yields no rows. A parser that
+    merely found no rows without a matching sentinel might instead mean the
+    page shape changed, so the two must not be conflated.
     """
     out = _run(monkeypatch, "<html>Found No Records</html>",
-               lambda b: [Result(url="u", title="never reached")],
+               lambda b: [],
                absent_when=lambda b: "Found No Records" in b)
     assert isinstance(out, VerifiedAbsence)
     assert out.coverage.is_clean

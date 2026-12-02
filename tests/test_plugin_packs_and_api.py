@@ -250,6 +250,7 @@ def test_rest_manifest_root_array_apikey_post_and_conformance(tmp_path, monkeypa
         "api_key_env": "TEST_MOCK_API_KEY",
         "api_key_header": "X-Api-Key",
         "rows_path": "$",
+        "empty_array_is_absence": True,
         "title_fields": ["nested.title"],
         "item_url_template": "https://api.example.org/items/{nested.id}",
         "summary": "Test POST root-array API with env key",

@@ -59,7 +59,14 @@ def _no_records(html: str) -> bool:
     links and without this sentence (a challenge page served with a 200, a
     redesign) is refused by run_source rather than read as "no filings".
     """
-    return "Found No Records" in html
+    if "Found No Records" not in html:
+        return False
+    # Guard against a results page that also mentions "Found No Records" in a
+    # banner, footer, or secondary search box: only treat the phrase as an
+    # absence when the page has no GetCaseInformation case links (the same
+    # pattern _parse_results relies on).
+    soup = BeautifulSoup(html, "html.parser")
+    return not any("GetCaseInformation" in a["href"] for a in soup.find_all("a", href=True))
 
 
 def _parse_results(html: str, county: str) -> list[Result]:
