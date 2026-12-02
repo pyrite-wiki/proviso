@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .env import env_get
+from .env import RequestCancelled, cancel_event_var, env_get
 from .store import Store
 
 
@@ -598,22 +598,35 @@ class Limiter:
         budget = max(self.wait_max_s, wait_s or 0.0)
         deadline = time.monotonic() + budget
         spacing_retries_left = 3 if (self.wait_for_spacing or wait_spacing) else 0
+        cancel_ev = cancel_event_var.get()
 
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise RequestCancelled("Request cancelled while waiting for rate limit")
             allowed, retry, why, kind = self._attempt(source, p, honor_backoff)
             if allowed:
                 return True, None, ""
             left = deadline - time.monotonic()
             if retry is not None and retry <= left and self._worth_waiting(kind):
                 jitter = random.uniform(0.0, min(2.0, 0.1 + 0.25 * retry))
-                time.sleep(min(left, retry + jitter))
+                delay = min(left, retry + jitter)
+                if cancel_ev is not None:
+                    if cancel_ev.wait(delay):
+                        raise RequestCancelled("Request cancelled while waiting for rate-limit window")
+                else:
+                    time.sleep(delay)
                 continue
             # Spacing retry with anti-herd jitter, bounded by MAX_SPACING_WAIT_S
             if (spacing_retries_left > 0 and kind == "spacing" and retry is not None
                     and retry <= self.MAX_SPACING_WAIT_S):
                 spacing_retries_left -= 1
                 jitter = random.uniform(0.0, min(0.2, 0.25 * retry))
-                time.sleep(min(self.MAX_SPACING_WAIT_S, retry + jitter))
+                delay = min(self.MAX_SPACING_WAIT_S, retry + jitter)
+                if cancel_ev is not None:
+                    if cancel_ev.wait(delay):
+                        raise RequestCancelled("Request cancelled while waiting for spacing")
+                else:
+                    time.sleep(delay)
                 continue
             return False, retry, why
 

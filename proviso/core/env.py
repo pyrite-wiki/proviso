@@ -15,8 +15,10 @@ JSON output uses the new names only; no alias is emitted there.
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import sys
+import threading
 
 #: The release that removes every alias in this module.
 REMOVAL_RELEASE = "0.3.0"
@@ -144,3 +146,19 @@ def fold_alias(new_value, old_value, new: str, old: str, kind: str):
         warn_once(f"{kind}:{old}", deprecated_name_warning(old, new, kind=kind))
         return old_value
     return new_value
+
+
+class RequestCancelled(BaseException):
+    """Raised when an in-flight MCP/agent request is cancelled cooperatively."""
+
+
+cancel_event_var: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "proviso_cancel_event", default=None
+)
+
+
+def check_cancelled() -> None:
+    """Raise RequestCancelled if the current context's cancel event is set."""
+    ev = cancel_event_var.get()
+    if ev is not None and ev.is_set():
+        raise RequestCancelled("Request cancelled")

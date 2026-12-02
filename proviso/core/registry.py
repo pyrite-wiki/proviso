@@ -333,11 +333,53 @@ def include_optional_plugins():
             load_plugins(force=True)
 
 
-def known_packs() -> dict[str, str]:
+def _optional_specs_map() -> dict[str, SourceSpec]:
+    """Build shipped optional Python & manifest SourceSpecs without mutating REGISTRY."""
+    opts: dict[str, SourceSpec] = {}
+    for opt_sp in build_optional_python_specs(SourceSpec, Arg):
+        if opt_sp.pack == "general" and opt_sp.name in SOURCE_PACKS:
+            opt_sp = replace(opt_sp, pack=SOURCE_PACKS[opt_sp.name])
+        if not validate_spec(opt_sp):
+            opts[opt_sp.name] = opt_sp
+    shipped_dir = _shipped_plugins_dir()
+    if shipped_dir.is_dir():
+        for mf in sorted(shipped_dir.rglob("*.json")):
+            if mf.name == "index.json" or mf.name.startswith("_"):
+                continue
+            rel = mf.relative_to(shipped_dir)
+            origin_key = f"builtin-manifest:{rel.as_posix()}"
+            try:
+                raw = json.loads(mf.read_text())
+                inferred_pack = rel.parts[0] if len(rel.parts) > 1 else "custom"
+                sp = spec_from_manifest(
+                    raw,
+                    origin=origin_key,
+                    default_pack=inferred_pack,
+                )
+                if not validate_spec(sp):
+                    opts[sp.name] = sp
+            except Exception:
+                continue
+    return opts
+
+
+def _merged_specs(*, include_optional: bool = False) -> dict[str, SourceSpec]:
+    """Return a thread-safe snapshot of registered specs without mutating REGISTRY."""
+    with _PLUGIN_LOCK:
+        load_plugins()
+        merged = dict(REGISTRY)
+    if include_optional:
+        for name, sp in _optional_specs_map().items():
+            if name not in merged:
+                merged[name] = sp
+    return merged
+
+
+def known_packs(*, include_optional: bool = False) -> dict[str, str]:
     """Return all canonical pack descriptions merged with any custom registered packs."""
-    load_plugins()
+    merged = _merged_specs(include_optional=include_optional)
     out = dict(PACK_DESCRIPTIONS)
-    for sp in REGISTRY.values():
+    for sp in merged.values():
         if sp.pack and sp.pack not in out:
             out[sp.pack] = f"Custom plugin pack ({sp.pack})"
     return out
@@ -387,13 +429,13 @@ def register(spec: SourceSpec, *, validate: bool = True) -> SourceSpec:
     return spec
 
 
-def get_spec(name: str) -> SourceSpec | None:
-    load_plugins()
-    if name in REGISTRY:
-        return REGISTRY[name]
-    if name == "searxng" and "web" in REGISTRY:
-        return REGISTRY["web"]
-    for s in REGISTRY.values():
+def get_spec(name: str, *, include_optional: bool = False) -> SourceSpec | None:
+    merged = _merged_specs(include_optional=include_optional)
+    if name in merged:
+        return merged[name]
+    if name == "searxng" and "web" in merged:
+        return merged["web"]
+    for s in merged.values():
         if s.policy_name == name:
             return s
     return None
@@ -417,8 +459,8 @@ def all_specs(pack: str | None = None, *, include_optional: bool = False,
               beat: str | None = None) -> list[SourceSpec]:
     """Registered specs, optionally filtered by `pack` (`beat=` is a deprecated alias)."""
     pack = fold_alias(pack, beat, "pack", "beat", "keyword")
-    load_plugins(include_optional=include_optional)
-    specs = [REGISTRY[k] for k in sorted(REGISTRY)]
+    merged = _merged_specs(include_optional=include_optional)
+    specs = [merged[k] for k in sorted(merged)]
     if pack:
         wanted = pack.strip().lower()
         specs = [s for s in specs if s.pack == wanted]

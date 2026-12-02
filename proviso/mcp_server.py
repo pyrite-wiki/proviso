@@ -9,15 +9,18 @@ Run as stdio server via `proviso mcp` or `proviso-mcp`.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, TextIO
+import threading
+from typing import Any, Callable, TextIO
 
-from .core.env import env_get, arg_get
+from .core.env import RequestCancelled, arg_get, cancel_event_var, env_get
 from . import __version__
 from .core import archive as _archive
 from .core.archive import default_archive_path
@@ -34,7 +37,6 @@ from .core.registry import (
     available_optional_plugins,
     enabled_packs,
     get_spec,
-    include_optional_plugins,
     known_packs,
     set_pack_enabled,
 )
@@ -448,13 +450,8 @@ def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
     include_optional = bool(args.get("include_optional", False))
     if arg_get(args, "list_packs", "list_beats", False):
         opt_rows = available_optional_plugins()
-        if include_optional:
-            with include_optional_plugins():
-                packs = known_packs()
-                counts = {b: len(all_specs(pack=b, include_optional=True)) for b in packs}
-        else:
-            packs = known_packs()
-            counts = {b: len(all_specs(pack=b)) for b in packs}
+        packs = known_packs(include_optional=include_optional)
+        counts = {b: len(all_specs(pack=b, include_optional=include_optional)) for b in packs}
         out_packs = []
         for b, desc in sorted(packs.items()):
             opt_for_pack = [r["name"] for r in opt_rows if r.get("pack") == b and not r.get("enabled")]
@@ -469,26 +466,21 @@ def _tool_sources(args: dict[str, Any]) -> dict[str, Any]:
             out_packs.append(item_b)
         return _text_result(out_packs)
 
-    def _inspect_sources() -> dict[str, Any]:
-        src = args.get("source")
-        pack = arg_get(args, "pack", "beat")
-        if src:
-            brief = bool(args.get("brief", False))
-            sp = get_spec(str(src))
-            if sp is None:
-                return _text_result({"error": f"Unknown source {src!r}"}, is_error=True)
-            return _text_result(sp.to_brief_dict() if brief else sp.to_dict())
-        brief = bool(args.get("brief", True))
-        if pack and str(pack).strip().lower() not in known_packs():
-            valid = ", ".join(sorted(known_packs()))
-            return _text_result({"error": f"Unknown pack {pack!r} (valid: {valid})"}, is_error=True)
-        specs = all_specs(pack=str(pack) if pack else None, include_optional=include_optional)
-        return _text_result([s.to_brief_dict() if brief else s.to_dict() for s in specs])
-
-    if include_optional:
-        with include_optional_plugins():
-            return _inspect_sources()
-    return _inspect_sources()
+    src = args.get("source")
+    pack = arg_get(args, "pack", "beat")
+    if src:
+        brief = bool(args.get("brief", False))
+        sp = get_spec(str(src), include_optional=include_optional)
+        if sp is None:
+            return _text_result({"error": f"Unknown source {src!r}"}, is_error=True)
+        return _text_result(sp.to_brief_dict() if brief else sp.to_dict())
+    brief = bool(args.get("brief", True))
+    valid_packs = known_packs(include_optional=include_optional)
+    if pack and str(pack).strip().lower() not in valid_packs:
+        valid = ", ".join(sorted(valid_packs))
+        return _text_result({"error": f"Unknown pack {pack!r} (valid: {valid})"}, is_error=True)
+    specs = all_specs(pack=str(pack) if pack else None, include_optional=include_optional)
+    return _text_result([s.to_brief_dict() if brief else s.to_dict() for s in specs])
 
 
 def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dict[str, Any]:
@@ -529,7 +521,13 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
     return _text_result(out.to_dict())
 
 
-def _tool_investigate(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dict[str, Any]:
+def _tool_investigate(
+    args: dict[str, Any],
+    *,
+    store: Store,
+    limiter: Limiter,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
     query = str(args.get("query") or "").strip()
     if not query:
         return _text_result({"error": "'query' is required"}, is_error=True)
@@ -542,6 +540,7 @@ def _tool_investigate(args: dict[str, Any], *, store: Store, limiter: Limiter) -
         limiter=limiter,
         use_cache=bool(args.get("use_cache", True)),
         include_cold_bulk=bool(args.get("include_cold_bulk", False)),
+        progress_cb=progress_cb,
     )
     if bool(args.get("compact", True)):
         return _text_result(_compact_investigation_report(report))
@@ -791,6 +790,7 @@ def call_mcp_tool(
     *,
     store: Store | None = None,
     limiter: Limiter | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one named MCP tool synchronously against core proviso modules."""
     args = dict(arguments or {})
@@ -829,7 +829,9 @@ def call_mcp_tool(
 
     handlers = {
         "proviso_search": lambda: _tool_search(args, store=store, limiter=call_limiter),
-        "proviso_investigate": lambda: _tool_investigate(args, store=store, limiter=call_limiter),
+        "proviso_investigate": lambda: _tool_investigate(
+            args, store=store, limiter=call_limiter, progress_cb=progress_cb
+        ),
         "proviso_extract": lambda: _tool_extract(args, store=store, limiter=call_limiter),
         "proviso_record": lambda: _tool_record(args, store=store),
         "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
@@ -935,6 +937,21 @@ _STORE_TOOLS: frozenset[str] = frozenset({
 })
 
 
+def _req_key(req_id: Any) -> tuple[type, Any] | None:
+    """Hashable key distinguishing JSON-RPC int vs str ids (rejecting None/bool)."""
+    if req_id is None or isinstance(req_id, bool):
+        return None
+    if isinstance(req_id, (str, int, float)):
+        return (type(req_id), req_id)
+    return None
+
+
+@dataclass
+class _InFlightRequest:
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_or_suppressed: bool = False
+
+
 def serve_stdio(
     in_stream: TextIO | None = None,
     out_stream: TextIO | None = None,
@@ -948,8 +965,43 @@ def serve_stdio(
     owns_store = store is None
     active_store = store
     active_limiter = limiter
+    run_inline = (
+        (store is not None and str(store.path) == ":memory:")
+        or (limiter is not None and type(limiter) is not Limiter)
+    )
+    store_path = store.path if store is not None else None
 
-    def _ensure_session_store() -> tuple[Store, Limiter]:
+    inflight: dict[tuple[type, Any], _InFlightRequest] = {}
+    inflight_lock = threading.Lock()
+    write_lock = threading.Lock()
+
+    def _write_frame_locked(payload: dict[str, Any]) -> None:
+        writer.write(json.dumps(payload, default=str) + "\n")
+        writer.flush()
+
+    def _send_inline(payload: dict[str, Any]) -> None:
+        with write_lock:
+            _write_frame_locked(payload)
+
+    def _send_for_request(
+        rkey: tuple[type, Any],
+        entry: _InFlightRequest,
+        payloads: list[dict[str, Any]],
+        *,
+        finish: bool = False,
+    ) -> None:
+        with inflight_lock:
+            if finish:
+                inflight.pop(rkey, None)
+            if entry.done_or_suppressed or entry.cancel_event.is_set():
+                return
+            if finish:
+                entry.done_or_suppressed = True
+            with write_lock:
+                for p in payloads:
+                    _write_frame_locked(p)
+
+    def _ensure_inline_store() -> tuple[Store, Limiter]:
         nonlocal active_store, active_limiter
         if active_store is None:
             active_store = Store()
@@ -959,6 +1011,7 @@ def serve_stdio(
             active_limiter.wait_max_s = 5.0
         return active_store, active_limiter
 
+    pool = None if run_inline else ThreadPoolExecutor(max_workers=4, thread_name_prefix="proviso-mcp")
     try:
         for line in reader:
             raw = line.strip()
@@ -967,48 +1020,221 @@ def serve_stdio(
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError as e:
-                err = {
+                _send_inline({
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32700, "message": f"Parse error: {e}"},
-                }
-                writer.write(json.dumps(err) + "\n")
-                writer.flush()
+                })
                 continue
 
             if not isinstance(msg, dict):
-                err = {
+                _send_inline({
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
-                }
-                writer.write(json.dumps(err) + "\n")
-                writer.flush()
+                })
                 continue
 
-            call_store = active_store
-            call_limiter = active_limiter
             method = str(msg.get("method") or "")
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            tool_name = str(params.get("name") or "") if method == "tools/call" else ""
-            if method == "tools/call" and tool_name in _STORE_TOOLS:
-                call_store, call_limiter = _ensure_session_store()
+            msg_id = msg.get("id")
+            raw_params = msg.get("params")
 
-            resp = handle_jsonrpc_message(msg, store=call_store, limiter=call_limiter)
-            if resp is not None:
-                writer.write(json.dumps(resp, default=str) + "\n")
-                writer.flush()
+            if method == "notifications/cancelled":
+                if isinstance(raw_params, dict):
+                    ckey = _req_key(raw_params.get("requestId"))
+                    if ckey is not None:
+                        with inflight_lock:
+                            cen = inflight.get(ckey)
+                            if cen is not None:
+                                cen.done_or_suppressed = True
+                                cen.cancel_event.set()
+                continue
+
+            if method == "notifications/initialized" or msg_id is None:
+                continue
+
+            if method != "tools/call":
+                resp = handle_jsonrpc_message(msg, store=active_store, limiter=active_limiter)
+                if resp is not None:
+                    _send_inline(resp)
+                continue
+
+            if raw_params is not None and not isinstance(raw_params, dict):
+                _send_inline({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: expected object"},
+                })
+                continue
+            params = raw_params or {}
+            tool_name = str(params.get("name") or "")
+            raw_args = params.get("arguments")
+            if raw_args is not None and not isinstance(raw_args, dict):
+                _send_inline({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+                })
+                continue
+            tool_args = dict(raw_args or {})
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            raw_ptok = meta.get("progressToken") if meta is not None else None
+            progress_token = (
+                raw_ptok
+                if isinstance(raw_ptok, (str, int)) and not isinstance(raw_ptok, bool)
+                else None
+            )
+
+            if run_inline or pool is None:
+                call_store = active_store
+                call_limiter = active_limiter
+                if tool_name in _STORE_TOOLS:
+                    call_store, call_limiter = _ensure_inline_store()
+
+                def _inline_progress(progress: int, total: int, message_text: str) -> None:
+                    if progress_token is None:
+                        return
+                    _send_inline({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": {
+                            "progressToken": progress_token,
+                            "progress": progress,
+                            "total": total,
+                            "message": message_text,
+                        },
+                    })
+
+                res = call_mcp_tool(
+                    tool_name,
+                    tool_args,
+                    store=call_store,
+                    limiter=call_limiter,
+                    progress_cb=_inline_progress if progress_token is not None else None,
+                )
+                _send_inline({"jsonrpc": "2.0", "id": msg_id, "result": res})
                 if (
-                    method == "tools/call"
-                    and tool_name == "proviso_pack_manage"
-                    and isinstance(resp.get("result"), dict)
-                    and not resp["result"].get("isError")
+                    tool_name == "proviso_pack_manage"
+                    and isinstance(res, dict)
+                    and not res.get("isError")
                 ):
-                    notif = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
-                    writer.write(json.dumps(notif) + "\n")
-                    writer.flush()
+                    _send_inline({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                continue
+
+            rkey = _req_key(msg_id)
+            if rkey is None:
+                _send_inline({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32600, "message": "Invalid Request: invalid 'id'"},
+                })
+                continue
+            entry = _InFlightRequest()
+            with inflight_lock:
+                is_dup = rkey in inflight
+                if not is_dup:
+                    inflight[rkey] = entry
+            if is_dup:
+                _send_inline({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32600, "message": "Invalid Request: duplicate in-flight id"},
+                })
+                continue
+
+            def _run_tool(
+                *,
+                _msg_id: Any = msg_id,
+                _rkey: tuple[type, Any] = rkey,
+                _entry: _InFlightRequest = entry,
+                _tool_name: str = tool_name,
+                _tool_args: dict[str, Any] = tool_args,
+                _progress_token: str | int | None = progress_token,
+            ) -> None:
+                def _progress(progress: int, total: int, message_text: str) -> None:
+                    if _progress_token is None:
+                        return
+                    _send_for_request(
+                        _rkey,
+                        _entry,
+                        [{
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": _progress_token,
+                                "progress": progress,
+                                "total": total,
+                                "message": message_text,
+                            },
+                        }],
+                        finish=False,
+                    )
+
+                tok = cancel_event_var.set(_entry.cancel_event)
+                try:
+                    if _entry.cancel_event.is_set():
+                        raise RequestCancelled("Request cancelled before execution")
+                    if _tool_name in _STORE_TOOLS:
+                        resolved_path = store_path if store_path is not None else db_location().path
+                        with Store(resolved_path) as w_store:
+                            w_limiter = Limiter(w_store)
+                            if limiter is not None:
+                                w_limiter.wait_for_spacing = limiter.wait_for_spacing
+                                w_limiter.wait_max_s = limiter.wait_max_s
+                            else:
+                                w_limiter.wait_for_spacing = True
+                                w_limiter.wait_max_s = 5.0
+                            res = call_mcp_tool(
+                                _tool_name,
+                                _tool_args,
+                                store=w_store,
+                                limiter=w_limiter,
+                                progress_cb=_progress if _progress_token is not None else None,
+                            )
+                    else:
+                        res = call_mcp_tool(
+                            _tool_name,
+                            _tool_args,
+                            store=None,
+                            limiter=None,
+                            progress_cb=_progress if _progress_token is not None else None,
+                        )
+                    resp_payload: dict[str, Any] = {
+                        "jsonrpc": "2.0",
+                        "id": _msg_id,
+                        "result": res,
+                    }
+                    out_frames: list[dict[str, Any]] = [resp_payload]
+                    if (
+                        _tool_name == "proviso_pack_manage"
+                        and isinstance(res, dict)
+                        and not res.get("isError")
+                    ):
+                        out_frames.append({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                    _send_for_request(_rkey, _entry, out_frames, finish=True)
+                except RequestCancelled:
+                    with inflight_lock:
+                        _entry.done_or_suppressed = True
+                        inflight.pop(_rkey, None)
+                except Exception as exc:
+                    _send_for_request(
+                        _rkey,
+                        _entry,
+                        [{
+                            "jsonrpc": "2.0",
+                            "id": _msg_id,
+                            "error": {"code": -32603, "message": f"Internal error: {exc}"},
+                        }],
+                        finish=True,
+                    )
+                finally:
+                    cancel_event_var.reset(tok)
+
+            pool.submit(_run_tool)
         return 0
     finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
         if owns_store and active_store is not None:
             active_store.close()
 

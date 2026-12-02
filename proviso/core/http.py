@@ -23,7 +23,7 @@ import httpx
 import httpx._api as _httpx_api
 
 from .config import load_config
-from .env import env_get
+from .env import check_cancelled, env_get
 from .results import AccessBlocker, Blocker, Coverage, RateLimited
 
 _ORIG_HTTPX_GET = _httpx_api.get
@@ -331,6 +331,7 @@ def _stream_request(
     history: list[Any] = []
 
     for hop in range(max_redirects + 1):
+        check_cancelled()
         req_kwargs: dict[str, Any] = {"headers": cur_headers, "timeout": timeout}
         if cur_json is not None and cur_method == "POST":
             req_kwargs["json"] = cur_json
@@ -376,6 +377,7 @@ def _stream_request(
             buf = bytearray()
             chunk_cap = max(1024, min(65536, max_bytes))
             for chunk in r.iter_bytes(chunk_cap):
+                check_cancelled()
                 buf.extend(chunk)
                 if len(buf) > max_bytes:
                     raise _ResponseTooLargeError(
@@ -763,6 +765,7 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
     On a block, payload is None and outcome is an AccessBlocker carrying the
     named mechanism and whether a browser could plausibly get past it.
     """
+    check_cancelled()
     priv_allowed = _private_hosts_allowed(allow_private, source=source)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
@@ -895,6 +898,7 @@ def post_json(
     max_bytes: int = MAX_FETCH_BYTES,
 ) -> tuple[str | None, AccessBlocker | RateLimited | None]:
     """POST JSON with `core/http.py`-compatible blocker & 429 semantics."""
+    check_cancelled()
     priv_allowed = _private_hosts_allowed(allow_private, source=source)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)

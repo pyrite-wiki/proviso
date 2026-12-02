@@ -148,10 +148,11 @@ def test_mcp_server_subprocess_stdio_pipes(tmp_path):
     assert secret not in proc.stdout
 
     responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    assert [r["id"] for r in responses] == [1, 2, 3, 4]
-    assert "VerifiedAbsence" in responses[0]["result"]["instructions"]
+    by_id = {r["id"]: r for r in responses}
+    assert set(by_id) == {1, 2, 3, 4}
+    assert "VerifiedAbsence" in by_id[1]["result"]["instructions"]
     assert not (tmp_path / "home" / ".proviso" / "store.db").exists()
-    resp_tools = {t["name"] for t in responses[1]["result"]["tools"]}
+    resp_tools = {t["name"] for t in by_id[2]["result"]["tools"]}
     assert {
         "proviso_sources",
         "proviso_search",
@@ -161,11 +162,11 @@ def test_mcp_server_subprocess_stdio_pipes(tmp_path):
         "proviso_pack_manage",
     } <= resp_tools
 
-    web_brief = json.loads(responses[2]["result"]["content"][0]["text"])
+    web_brief = json.loads(by_id[3]["result"]["content"][0]["text"])
     assert web_brief["name"] == "web"
     assert "not_searched" not in web_brief
 
-    doc = json.loads(responses[3]["result"]["content"][0]["text"])
+    doc = json.loads(by_id[4]["result"]["content"][0]["text"])
     assert doc["source_keys"]["SAM_API_KEY"] is True
 
 
@@ -198,7 +199,8 @@ def test_cli_proviso_mcp_is_lazy_store_and_handles_invalid_jsonrpc(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert not (tmp_path / "home" / ".proviso" / "store.db").exists()
     resps = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    assert resps[2]["result"]["isError"] is False
+    by_id = {r.get("id"): r for r in resps}
+    assert by_id[3]["result"]["isError"] is False
     assert fb_file.is_file()
-    assert resps[3]["result"]["isError"] is True
-    assert resps[4]["error"]["code"] == -32600
+    assert by_id[4]["result"]["isError"] is True
+    assert by_id[None]["error"]["code"] == -32600

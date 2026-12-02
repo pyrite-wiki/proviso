@@ -10,7 +10,7 @@ verified absences, and incomplete/blocked sources.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import inspect
 from pathlib import Path
 import re
@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from . import extract as _extract
 from .builtin_specs import SOURCE_OPTIONS
+from .env import RequestCancelled, cancel_event_var, check_cancelled
 from .limits import Limiter
 from .registry import get_spec, include_optional_plugins
 from .results import (
@@ -749,31 +750,58 @@ def _run_batch(
     store: Store,
     limiter: Limiter,
     max_workers: int,
+    on_task_done: Callable[[str, Outcome], None] | None = None,
 ) -> dict[str, Outcome]:
     """Run independent source calls concurrently using per-thread Store handles."""
     if not tasks:
         return {}
+    check_cancelled()
     can_parallel = (
         max_workers > 1
         and len(tasks) > 1
         and str(store.path) != ":memory:"
         and type(limiter) is Limiter
     )
+    ordered: dict[str, Outcome] = {}
     if not can_parallel:
-        return {name: fn(store, limiter) for name, fn in tasks}
+        for name, fn in tasks:
+            check_cancelled()
+            out = fn(store, limiter)
+            check_cancelled()
+            ordered[name] = out
+            if on_task_done is not None:
+                on_task_done(name, out)
+        return ordered
+
+    parent_cancel = cancel_event_var.get()
 
     def _exec(fn: Callable[[Store, Limiter], Outcome]) -> Outcome:
-        with Store(store.path) as t_store:
-            t_limiter = Limiter(t_store)
-            t_limiter.wait_for_spacing = limiter.wait_for_spacing
-            t_limiter.wait_max_s = limiter.wait_max_s
-            return fn(t_store, t_limiter)
+        tok = cancel_event_var.set(parent_cancel)
+        try:
+            check_cancelled()
+            with Store(store.path) as t_store:
+                t_limiter = Limiter(t_store)
+                t_limiter.wait_for_spacing = limiter.wait_for_spacing
+                t_limiter.wait_max_s = limiter.wait_max_s
+                return fn(t_store, t_limiter)
+        finally:
+            cancel_event_var.reset(tok)
 
-    ordered: dict[str, Outcome] = {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
         futures = {pool.submit(_exec, fn): name for name, fn in tasks}
-        for fut, name in futures.items():
-            ordered[name] = fut.result()
+        try:
+            for fut in as_completed(futures):
+                check_cancelled()
+                out = fut.result()
+                check_cancelled()
+                name = futures[fut]
+                ordered[name] = out
+                if on_task_done is not None:
+                    on_task_done(name, out)
+        except RequestCancelled:
+            for f in futures:
+                f.cancel()
+            raise
     return {name: ordered[name] for name, _ in tasks}
 
 
@@ -805,6 +833,7 @@ def run_investigation(
     use_cache: bool = True,
     max_workers: int = 4,
     include_cold_bulk: bool = False,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
     from .bulk import inspect_bulk_status
@@ -855,8 +884,20 @@ def run_investigation(
                     ),
                 ))
 
+        completed_tasks = 0
+
+        def _on_primary(name: str, _out: Outcome) -> None:
+            nonlocal completed_tasks
+            completed_tasks += 1
+            if progress_cb is not None:
+                progress_cb(completed_tasks, len(primary_tasks), f"Completed {name}")
+
         outcomes = _run_batch(
-            primary_tasks, store=active_store, limiter=active_limiter, max_workers=max_workers
+            primary_tasks,
+            store=active_store,
+            limiter=active_limiter,
+            max_workers=max_workers,
+            on_task_done=_on_primary if progress_cb is not None else None,
         )
 
         pivots = extract_pivots(outcomes, seed_domain=clean_domain or None)
@@ -888,8 +929,20 @@ def run_investigation(
                     ),
                 ))
 
+        total_all = len(primary_tasks) + len(pivot_tasks)
+
+        def _on_pivot(name: str, _out: Outcome) -> None:
+            nonlocal completed_tasks
+            completed_tasks += 1
+            if progress_cb is not None:
+                progress_cb(completed_tasks, total_all, f"Completed {name}")
+
         pivot_outcomes = _run_batch(
-            pivot_tasks, store=active_store, limiter=active_limiter, max_workers=max_workers
+            pivot_tasks,
+            store=active_store,
+            limiter=active_limiter,
+            max_workers=max_workers,
+            on_task_done=_on_pivot if progress_cb is not None else None,
         )
 
     all_outcomes: dict[str, Outcome] = {**outcomes, **pivot_outcomes}
