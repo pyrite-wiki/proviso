@@ -76,5 +76,7 @@ Every registered source and plugin is tested offline against six epistemic contr
 ```bash
 proviso plugin check                  # audit all active sources (30 built-ins + enabled plugins)
 proviso plugin check --all-optional   # include all shipped optional source packs (36 sources)
-proviso plugin check usaspending --live
+proviso plugin check usaspending --live --report canary-report.json
 ```
+
+With `--live`, each canary queries a known positive and requires a `Hit` with at least one result; `VerifiedAbsence` fails as `drift-suspected` (unless the source is listed in `EXPECT_ABSENCE`), while transient rate limits or timeouts retry once after 5s and exit 0 with a warning. Hard failures (`drift-suspected`, `blocked`, `exception`) exit 1, and `--report PATH` writes a JSON summary report.

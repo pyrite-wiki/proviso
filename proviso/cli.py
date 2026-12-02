@@ -515,6 +515,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     plc.add_argument("--live", action="store_true", help="also execute a live network canary against the upstream API")
     plc.add_argument("--all-optional", action="store_true",
                      help="include all shipped optional source packs even when not enabled")
+    plc.add_argument("--report", metavar="PATH", default=None,
+                     help="write a JSON summary report of check results to PATH")
     ple = pls.add_parser("enable", help="enable a shipped optional source pack (or 'all')")
     ple.add_argument("pack", help="pack slug (e.g. us-state-local, federal-open-data, or all)")
     pld = pls.add_parser("disable", help="disable a shipped optional source pack (or 'all')")
@@ -1188,12 +1190,63 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 reports = [check_source(a.source, live=a.live)] if a.source else check_all_sources(live=a.live)
             load_errs = [] if a.source else plugin_load_errors()
             all_ok = all(r["passed"] for r in reports) and not load_errs
+
+            if getattr(a, "report", None):
+                report_rows = []
+                for r in reports:
+                    lv = r.get("live") or {}
+                    report_rows.append({
+                        "name": r["name"],
+                        "passed": bool(r["passed"]),
+                        "live_outcome": lv.get("live_outcome"),
+                        "live_failure_kind": lv.get("live_failure_kind"),
+                        "errors": list(r.get("errors") or []),
+                    })
+                report_path = _PlugPath(a.report)
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(json.dumps(report_rows, indent=2) + "\n", encoding="utf-8")
+
+            if not a.live:
+                exit_code = 0 if all_ok else EXIT_INTERNAL_ERROR
+                transient_live: list[str] = []
+            else:
+                hard_kinds = {"drift-suspected", "blocked", "exception"}
+                hard_live_failed = any(
+                    (r.get("live") or {}).get("live_failure_kind") in hard_kinds
+                    for r in reports
+                )
+                transient_live = [
+                    r["name"]
+                    for r in reports
+                    if (r.get("live") or {}).get("live_failure_kind") == "transient"
+                ]
+                offline_failed = bool(load_errs) or any(
+                    not r["passed"] and (
+                        (r.get("live") or {}).get("live_failure_kind") != "transient"
+                        or not r.get("checks")
+                        or any(not ok for ck, ok in (r.get("checks") or {}).items() if ck != "live_canary_ok")
+                    )
+                    for r in reports
+                )
+                if hard_live_failed:
+                    exit_code = 1
+                elif offline_failed:
+                    exit_code = EXIT_INTERNAL_ERROR
+                else:
+                    exit_code = 0
+
             if a.json:
                 payload = {"passed": all_ok, "reports": reports}
                 if not a.source:
                     payload["load_errors"] = load_errs
                 print(json.dumps(payload, indent=2))
-                return 0 if all_ok else EXIT_INTERNAL_ERROR
+                if transient_live and exit_code == 0:
+                    print(
+                        f"WARNING: {len(transient_live)} live canary transient failure(s) "
+                        f"({', '.join(transient_live)}); exiting 0.",
+                        file=sys.stderr,
+                    )
+                return exit_code
             for r in reports:
                 status = "PASS" if r["passed"] else "FAIL"
                 print(f"[{status}] {r['name']:<20} (origin={r.get('origin','?')}, driver={r.get('driver','?')})")
@@ -1201,12 +1254,20 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"       {'ok' if ok else '!!'} {ck}")
                 if r.get("live"):
                     lv = r["live"]
-                    print(f"       live: {lv.get('live_outcome')} ({lv.get('live_elapsed_ms')}ms)")
+                    kind = lv.get("live_failure_kind")
+                    kind_tag = f" [{kind}]" if kind else ""
+                    print(f"       live: {lv.get('live_outcome')}{kind_tag} ({lv.get('live_elapsed_ms')}ms)")
                 for err in (r.get("errors") or []):
                     print(f"       ERROR: {err}")
             for le in load_errs:
                 print(f"[LOAD ERROR] {le['origin']}: {le['error']}", file=sys.stderr)
-            return 0 if all_ok else EXIT_INTERNAL_ERROR
+            if transient_live and exit_code == 0:
+                print(
+                    f"WARNING: {len(transient_live)} live canary transient failure(s) "
+                    f"({', '.join(transient_live)}); exiting 0.",
+                    file=sys.stderr,
+                )
+            return exit_code
         if a.plugin_cmd == "run":
             spec = get_spec(a.name)
             if spec is None and (a.name.endswith(".json") or _PlugPath(a.name).expanduser().is_file()):
