@@ -653,7 +653,7 @@ def _score_live_outcome(
     if isinstance(out, AccessBlocker):
         mech = out.mechanism.value if isinstance(out.mechanism, Blocker) else str(out.mechanism)
         outcome = f"AccessBlocker ({mech})"
-        if out.mechanism == Blocker.TIMEOUT:
+        if out.mechanism in (Blocker.TIMEOUT, Blocker.NETWORK):
             return False, "transient", outcome
         return False, "blocked", outcome
     return False, "blocked", type(out).__name__

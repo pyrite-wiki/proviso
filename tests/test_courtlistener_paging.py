@@ -262,15 +262,24 @@ def test_cli_text_and_json_output_show_next_line_and_follow_offset(tmp_path, mon
     assert "next:" in txt1
     assert "--offset 3" in txt1
     assert "--cursor" not in txt1
+    assert "(more results on this page)" in txt1
 
-    # Tail of page 1 (--offset 18 --limit 3): text output shows --cursor 'ABC' --offset 0
+    # Tail of page 1 (--offset 18 --limit 3): text output shows --cursor 'ABC' without --offset 0
     rc2 = cli.main(["courtlistener", '"GEO Group"', "--type", "r", "--offset", "18", "--limit", "3"])
     assert rc2 == cli.EXIT_HIT
     txt2 = capsys.readouterr().out
     assert "next:" in txt2
-    assert "--cursor 'ABC' --offset 0" in txt2
+    assert "--cursor 'ABC'" in txt2
+    assert "--offset" not in txt2
+    assert "(next page)" in txt2
 
-    # Mid-page 2 (--cursor ABC --limit 3): JSON carries top-level next and text prints both flags
+    # Mid-page 2 (--cursor ABC --limit 3): text prints both flags and JSON carries top-level next
+    rc3_txt = cli.main(["courtlistener", '"GEO Group"', "--type", "r", "--cursor", "ABC", "--limit", "3"])
+    assert rc3_txt == cli.EXIT_HIT
+    txt3 = capsys.readouterr().out
+    assert "--cursor 'ABC' --offset 3" in txt3
+    assert "(more results on this page)" in txt3
+
     rc3 = cli.main(["--json", "courtlistener", '"GEO Group"', "--type", "r", "--cursor", "ABC", "--limit", "3"])
     assert rc3 == cli.EXIT_HIT
     j3 = json.loads(capsys.readouterr().out)

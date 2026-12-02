@@ -65,7 +65,7 @@ proviso courtlistener '"CoreCivic"' --type r
 proviso config set contact-email you@example.org
 proviso sec '"CoreCivic"' --forms 10-K,10-Q,8-K
 proviso investigate "CoreCivic" --domain corecivic.com
-proviso extract https://example.gov/report.pdf --grep "INDEMNIFY|PENALTY" --ids
+proviso extract https://www.oig.dhs.gov/sites/default/files/assets/2018-10/OIG-18-86-Sep18.pdf --grep "noose|detention standards" --ids
 ```
 
 State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved files in `~/.proviso/archive` (`$PROVISO_ARCHIVE`). Zero telemetry is ever sent.

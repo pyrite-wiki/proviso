@@ -240,7 +240,12 @@ def search(query: str, categories: str = "general", pageno: int = 1,
                               headers={"Accept-Language": "en-US,en;q=0.9"})
         limiter.note_outcome(SOURCE, blocked)
         if blocked:
-            err_kind = "timeout" if getattr(blocked, "mechanism", None) is Blocker.TIMEOUT else "blocked"
+            mech = getattr(blocked, "mechanism", None)
+            err_kind = (
+                "timeout" if mech is Blocker.TIMEOUT
+                else "network" if mech is Blocker.NETWORK
+                else "blocked"
+            )
             blocked.coverage = Coverage(queried=[SOURCE], errored={SOURCE: err_kind},
                                         elapsed_ms=int((time.time() - t0) * 1000))
             detail = str(getattr(blocked, "detail", ""))

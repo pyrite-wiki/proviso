@@ -1012,12 +1012,33 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
         msg = str(e)
         r = None
         if "CERTIFICATE_VERIFY_FAILED" in msg and "unable to get local issuer certificate" in msg:
-            r = _curl_verified_fetch(
-                url, hdrs, timeout, binary=binary, max_bytes=max_bytes, allow_private=priv_allowed,
-            )
+            try:
+                r = _curl_verified_fetch(
+                    url, hdrs, timeout, binary=binary, max_bytes=max_bytes, allow_private=priv_allowed,
+                )
+            except _SsrfBlockedError as ssrf_err:
+                return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(ssrf_err))
+            except _ResponseTooLargeError as size_err:
+                return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(size_err))
+            except httpx.ConnectError as dns_err:
+                msg = str(dns_err)
+                r = None
         if r is None:
-            return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR,
-                                       url=url, detail=msg)
+            return None, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[source], errored={source: "network"}),
+                mechanism=Blocker.NETWORK,
+                url=url,
+                detail=msg,
+            )
+    except httpx.NetworkError as e:
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "network"}),
+            mechanism=Blocker.NETWORK,
+            url=url,
+            detail=str(e),
+        )
     except httpx.TimeoutException as e:
         return None, AccessBlocker(
             query=query,
@@ -1161,6 +1182,14 @@ def post_json(
         return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(e))
     except _ResponseTooLargeError as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(e))
+    except httpx.NetworkError as e:
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "network"}),
+            mechanism=Blocker.NETWORK,
+            url=url,
+            detail=str(e),
+        )
     except httpx.TimeoutException as e:
         return None, AccessBlocker(
             query=query,

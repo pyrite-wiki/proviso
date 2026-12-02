@@ -61,10 +61,13 @@ _SCOPE_DROP_KEYS = frozenset({
     "cursor",
     "offset",
     "page",
+    "pageno",
     "limit",
     "page_size",
     "epss",
     "mode",
+    "format",
+    "safesearch",
 })
 
 
@@ -97,6 +100,10 @@ def _scope_string(outcome) -> str:
                 default_kind = _default_kind_for_source(src)
                 if default_kind is not None and v == default_kind:
                     continue
+            if k == "categories" and str(v).strip().lower() == "general":
+                continue
+            if k == "language" and str(v).strip().lower() in ("", "all"):
+                continue
             rendered = ",".join(str(x) for x in v) if isinstance(v, (list, tuple)) else str(v)
             vals = collected.setdefault(k, [])
             if rendered not in vals:
@@ -184,7 +191,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 parts: list[str] = []
                 if nxt["cursor"]:
                     parts.append(f"--cursor {nxt['cursor']!r}")
-                parts.append(f"--offset {nxt['offset']}")
+                if nxt["offset"] > 0:
+                    parts.append(f"--offset {nxt['offset']}")
                 hint = "more results on this page" if nxt["offset"] > 0 else "next page"
                 print(f"next:     {' '.join(parts)}   ({hint})\n")
             elif more_page is not None:
@@ -239,6 +247,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 if outcome.mechanism is Blocker.TIMEOUT:
                     print("\nNOT a negative finding, and NOT a rate limit or block -- the upstream request timed out.")
                     print("Narrow heavy queries (e.g. add --year, --from/--to, --state, or --agency) or retry.")
+                elif outcome.mechanism is Blocker.NETWORK:
+                    print("\nNOT a negative finding, and NOT a block -- the host could not be reached (DNS/connection failure). Check the URL or your network, then retry.")
                 elif outcome.is_wall:
                     print("\nNOT a negative finding. Access was blocked.")
                     if outcome.escalate_to_browser:

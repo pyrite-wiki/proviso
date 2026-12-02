@@ -201,6 +201,8 @@ def _post(path: str, body: dict, timeout: float = 45.0, *, transport=None):
             if err.mechanism is Blocker.TIMEOUT or detail.startswith("timeout: "):
                 msg = detail[len("timeout: "):] if detail.startswith("timeout: ") else detail
                 return None, ("timeout", msg)
+            if err.mechanism is Blocker.NETWORK:
+                return None, ("network", detail)
             if detail.startswith("HTTP "):
                 return None, ("status", detail)
             return None, ("http", detail)
@@ -236,6 +238,14 @@ def _post_transport(body: dict, *, transport=None):
                 mechanism=Blocker.TIMEOUT,
                 url=url,
                 detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
+            )
+        if kind == "network":
+            return None, AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[source], errored={source: "network"}),
+                mechanism=Blocker.NETWORK,
+                url=url,
+                detail=detail,
             )
         mechanism = Blocker.SERVER_ERROR
         if kind == "status" and detail.startswith("HTTP 4"):
@@ -450,6 +460,15 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                     url=url,
                     detail=err.detail,
                 )
+            if err.mechanism is Blocker.NETWORK:
+                limiter.note_outcome(SOURCE, err)
+                return AccessBlocker(
+                    query=num,
+                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "network"}),
+                    mechanism=Blocker.NETWORK,
+                    url=url,
+                    detail=err.detail,
+                )
             if (err.detail or "").startswith("HTTP 5"):
                 limiter.note_outcome(SOURCE, ("status", err.detail))
             else:
@@ -654,6 +673,14 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                             mechanism=Blocker.TIMEOUT,
                             url=f"{API}/search/spending_by_award/",
                             detail=detail if str(detail).startswith("timeout:") else f"timeout: {detail}",
+                        )
+                    if kind == "network":
+                        return AccessBlocker(
+                            query=query,
+                            coverage=Coverage(queried=[SOURCE], errored={SOURCE: "network"}, cache_hits=cache_hits),
+                            mechanism=Blocker.NETWORK,
+                            url=f"{API}/search/spending_by_award/",
+                            detail=detail,
                         )
                     return AccessBlocker(query=query,
                                          coverage=Coverage(queried=[SOURCE], errored={SOURCE: kind}, cache_hits=cache_hits),
