@@ -30,6 +30,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from .env import env_get
 from .http import (
     _ORIG_HTTPX_STREAM,
     _SsrfBlockedError,
@@ -58,10 +59,10 @@ from .store import CachePoisoned, Store, cache_key
 
 def bulk_root(source: str, env_var: str | None = None) -> Path:
     """Resolve the local bulk cache directory for `source`."""
-    if env_var and os.environ.get(env_var):
-        return Path(os.environ[env_var])
-    if os.environ.get("PROVISO_BULK_DIR"):
-        return Path(os.environ["PROVISO_BULK_DIR"]) / source
+    if env_var and env_get(env_var):
+        return Path(env_get(env_var))
+    if env_get("PROVISO_BULK_DIR"):
+        return Path(env_get("PROVISO_BULK_DIR")) / source
     return Path.home() / ".proviso" / f"{source}_bulk"
 
 

@@ -55,6 +55,10 @@ def _isolated_state(tmp_path, monkeypatch, request):
         "PROVISO_ENABLED_PACKS",
     ):
         monkeypatch.delenv(var, raising=False)
+    from proviso.core import env as env_mod
+    for var in env_mod.LEGACY_ENV_NAMES:
+        monkeypatch.delenv(var, raising=False)
+    env_mod._warned.clear()
     monkeypatch.setenv("PROVISO_ENABLED_PACKS_FILE", str(tmp_path / "no-enabled-packs.json"))
     # A developer's real ~/.evidence-search or ~/.proviso must never be read.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

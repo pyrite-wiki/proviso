@@ -52,6 +52,7 @@ import time
 import zipfile
 from pathlib import Path
 
+from ..core.env import env_get
 from ..core.bulk import bulk_lock, bulk_root, check_bulk_cache, download_bulk_file, open_index_db
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
@@ -119,7 +120,7 @@ def _cache_dir() -> Path:
     gitignore by hand; .gitignore still carries a belt-and-suspenders entry
     for anyone who points the override at a path under the repo.
     """
-    if (os.environ.get("PROVISO_FEC_CACHE") or "").strip():
+    if (env_get("PROVISO_FEC_CACHE") or "").strip():
         return bulk_root(SOURCE, "PROVISO_FEC_CACHE")
     return bulk_root(SOURCE, "PROVISO_FEC_DIR")
 

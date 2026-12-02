@@ -92,6 +92,22 @@ def resolve_location(env_var: str, leaf: str) -> Location:
 _announced: set[str] = set()
 
 
+def check_store_aliases(env_var: str, loc: Location) -> None:
+    """Warn about a deprecated EVIDENCE_DB / EVIDENCE_ARCHIVE name (removal: see env.py).
+
+    Only when the old name matters (it is in use, or it is set beside the new
+    one and ignored). Never at import time: resolving a path must stay silent.
+    """
+    from .env import deprecated_name_warning, warn_once
+    old = LEGACY_ENV[env_var][0]
+    if not os.environ.get(old):
+        return
+    if os.environ.get(env_var):
+        warn_once(old, deprecated_name_warning(old, env_var, ignored=True, kind="variable"))
+    elif loc.legacy and loc.notice.startswith(old + "="):
+        warn_once(old, deprecated_name_warning(old, env_var, kind="variable"))
+
+
 def announce_legacy(loc: Location) -> None:
     """Print one deprecation notice per process per legacy source, to stderr."""
     if not loc.legacy or loc.notice in _announced:
@@ -133,6 +149,7 @@ def default_db_path(announce: bool = True) -> Path:
     """Resolve the active SQLite ledger path dynamically while honoring monkeypatches."""
     loc = db_location()
     if announce:
+        check_store_aliases("PROVISO_DB", loc)
         announce_legacy(loc)
     return loc.path
 

@@ -13,7 +13,7 @@ import secrets
 import time
 from pathlib import Path
 
-from .store import _resolve, announce_legacy, resolve_location
+from .store import _resolve, announce_legacy, check_store_aliases, resolve_location
 
 try:
     import fcntl
@@ -43,6 +43,7 @@ def default_archive_path(announce: bool = True) -> Path:
     """Resolve the active archive directory dynamically while honoring monkeypatches."""
     loc = archive_location()
     if announce:
+        check_store_aliases("PROVISO_ARCHIVE", loc)
         announce_legacy(loc)
     return loc.path
 
