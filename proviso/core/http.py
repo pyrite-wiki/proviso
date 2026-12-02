@@ -6,16 +6,19 @@ browser-escalation candidate, and a genuine absence.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import contextvars
 from dataclasses import dataclass, field
 import ipaddress
 import os
+from pathlib import Path
 import re
 import shutil
 import socket
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -757,6 +760,92 @@ def _curl_verified_fetch(url: str, hdrs: dict, timeout: float, *, binary: bool =
     return None
 
 
+RequestCallable = Callable[..., tuple[Any, AccessBlocker | RateLimited | None]]
+
+
+@runtime_checkable
+class Transport(Protocol):
+    """Injectable outbound HTTP/bulk transport preserving SSRF and blocker semantics."""
+
+    def get(
+        self,
+        url: str,
+        *,
+        source: str,
+        query: str = "",
+        timeout: float = 45.0,
+        headers: dict[str, str] | None = None,
+        binary: bool = False,
+        allow_private: bool = False,
+        max_bytes: int = MAX_FETCH_BYTES,
+    ) -> tuple[str | bytes | None, AccessBlocker | RateLimited | None]: ...
+
+    def post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        *,
+        source: str,
+        query: str = "",
+        headers: dict[str, str] | None = None,
+        timeout: float = 45.0,
+        allow_private: bool = False,
+        max_bytes: int = MAX_FETCH_BYTES,
+    ) -> tuple[str | None, AccessBlocker | RateLimited | None]: ...
+
+    def download_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        source: str,
+        query: str,
+        timeout: float = 180.0,
+        force: bool = False,
+        max_bytes: int = 500 * 1024 * 1024,
+    ) -> tuple[Path | None, Any]: ...
+
+
+class HttpTransport:
+    """Default pooled, DNS-pinning, SSRF-safe transport delegating to core http/bulk."""
+
+    def get(self, url: str, **kwargs: Any) -> tuple[str | bytes | None, AccessBlocker | RateLimited | None]:
+        with use_transport(None):
+            return fetch(url, **kwargs)
+
+    def post_json(
+        self, url: str, payload: dict[str, Any], **kwargs: Any
+    ) -> tuple[str | None, AccessBlocker | RateLimited | None]:
+        with use_transport(None):
+            return post_json(url, payload, **kwargs)
+
+    def download_file(self, url: str, dest: Path, **kwargs: Any) -> tuple[Path | None, Any]:
+        from .bulk import download_bulk_file
+        with use_transport(None):
+            return download_bulk_file(url, dest, **kwargs)
+
+
+DEFAULT_TRANSPORT = HttpTransport()
+_ACTIVE_TRANSPORT: contextvars.ContextVar[Transport | None] = contextvars.ContextVar(
+    "proviso_active_transport", default=None
+)
+
+
+def active_transport() -> Transport | None:
+    """Return the active context-local Transport override, if any."""
+    return _ACTIVE_TRANSPORT.get()
+
+
+@contextlib.contextmanager
+def use_transport(transport: Transport | None):
+    """Bind a thread/context-local Transport override for `fetch`, `post_json`, and `download_bulk_file`."""
+    tok = _ACTIVE_TRANSPORT.set(transport)
+    try:
+        yield transport
+    finally:
+        _ACTIVE_TRANSPORT.reset(tok)
+
+
 def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
           headers: dict | None = None, binary: bool = False,
           allow_private: bool = False, max_bytes: int = MAX_FETCH_BYTES):
@@ -766,6 +855,18 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
     named mechanism and whether a browser could plausibly get past it.
     """
     check_cancelled()
+    active_t = _ACTIVE_TRANSPORT.get()
+    if active_t is not None and active_t is not DEFAULT_TRANSPORT:
+        return active_t.get(
+            url,
+            source=source,
+            query=query,
+            timeout=timeout,
+            headers=headers,
+            binary=binary,
+            allow_private=allow_private,
+            max_bytes=max_bytes,
+        )
     priv_allowed = _private_hosts_allowed(allow_private, source=source)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
@@ -899,6 +1000,18 @@ def post_json(
 ) -> tuple[str | None, AccessBlocker | RateLimited | None]:
     """POST JSON with `core/http.py`-compatible blocker & 429 semantics."""
     check_cancelled()
+    active_t = _ACTIVE_TRANSPORT.get()
+    if active_t is not None and active_t is not DEFAULT_TRANSPORT:
+        return active_t.post_json(
+            url,
+            payload,
+            source=source,
+            query=query,
+            headers=headers,
+            timeout=timeout,
+            allow_private=allow_private,
+            max_bytes=max_bytes,
+        )
     priv_allowed = _private_hosts_allowed(allow_private, source=source)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)

@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ..core.env import env_get
 from ..core.http import detect_blocker, fetch, post_json, retry_after_seconds
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
@@ -91,7 +92,7 @@ def _provider_key(provider: str) -> str:
     shells, cron and cloud setup scripts start without it.
     """
     env_var = _KEY_ENV[provider]
-    key = os.environ.get(env_var, "").strip()
+    key = (env_get(env_var) or "").strip()
     if key:
         return key
     try:
@@ -159,7 +160,7 @@ def resolve_provider(provider: str = "auto", base: str | None = None) -> str:
                 f"Unknown web provider {provider!r}; expected one of {', '.join(PROVIDERS)}"
             )
         return prov
-    if (base or "").strip() or os.environ.get("SEARXNG_URL", "").strip():
+    if (base or "").strip() or (env_get("SEARXNG_URL") or "").strip():
         return "searxng"
     for candidate in ("brave", "serper", "tavily"):
         if _provider_key(candidate):

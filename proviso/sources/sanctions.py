@@ -434,7 +434,7 @@ def index_sanctions_data(conn: sqlite3.Connection, list_name: str,
 
 def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Path,
                         limiter: Limiter, force_refresh: bool = False,
-                        progress_cb=None):
+                        progress_cb=None, transport=None):
     """Ensure `list_name` ('ofac' or 'eu') is indexed in SQLite."""
     row = conn.execute(
         "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
@@ -460,9 +460,16 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
 
         url = URLS[list_name]
         dest = cache_dir / "raw" / f"{list_name}.csv"
-        path, err = download_bulk_file(
-            url, dest, source=SOURCE, query=list_name, force=force_refresh, progress_cb=progress_cb
-        )
+        if transport is not None:
+            path, err = download_bulk_file(
+                url, dest, source=SOURCE, query=list_name, force=force_refresh,
+                progress_cb=progress_cb, transport=transport,
+            )
+        else:
+            path, err = download_bulk_file(
+                url, dest, source=SOURCE, query=list_name, force=force_refresh,
+                progress_cb=progress_cb,
+            )
         limiter.note_outcome(SOURCE, err)
         if err is not None:
             return False, 0.0, err
@@ -492,7 +499,8 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
            exact_only: bool = False, threshold: float = 0.85,
            refresh: bool = False,
            store: Store | None = None, limiter: Limiter | None = None,
-           cache_dir: Path | None = None, use_cache: bool = True):
+           cache_dir: Path | None = None, use_cache: bool = True,
+           transport=None):
     """Screen a name against OFAC SDN and EU Consolidated sanctions lists (#3)."""
     cache_dir = cache_dir or _cache_dir()
     with open_store(store) as store:
@@ -520,7 +528,9 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
             indexed: dict[str, float] = {}
             failed: dict[str, object] = {}
             for lst in lists:
-                ok, ts, err = ensure_list_indexed(lst, conn, cache_dir, limiter, force_refresh=refresh)
+                ok, ts, err = ensure_list_indexed(
+                    lst, conn, cache_dir, limiter, force_refresh=refresh, transport=transport
+                )
                 if ok:
                     indexed[lst] = ts
                 else:

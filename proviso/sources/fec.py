@@ -173,7 +173,7 @@ def _parse_row(base: str, line: str) -> dict | None:
     return dict(zip(fields, parts))
 
 
-def _download(base: str, cycle: int, cache_dir: Path, timeout: float = 180.0):
+def _download(base: str, cycle: int, cache_dir: Path, timeout: float = 180.0, *, transport=None):
     """Download+cache one bulk zip. Returns (path, None) or (None, Outcome)."""
     dest = cache_dir / "raw" / f"{base}{cycle}.zip"
     return download_bulk_file(
@@ -182,6 +182,7 @@ def _download(base: str, cycle: int, cache_dir: Path, timeout: float = 180.0):
         source=SOURCE,
         query=f"{base}{cycle}",
         timeout=timeout,
+        transport=transport,
     )
 
 
@@ -329,7 +330,8 @@ def _fec_freshness_caveat(conn: sqlite3.Connection, pairs: list[tuple[str, int]]
 
 
 def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: Path,
-                   limiter: Limiter, *, force_refresh: bool = False, progress_cb=None):
+                   limiter: Limiter, *, force_refresh: bool = False, progress_cb=None,
+                   transport=None):
     """Make sure (base, cycle) is in the local index, downloading it if not."""
     if not force_refresh and is_indexed(conn, base, cycle):
         return True, None
@@ -348,7 +350,11 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
             (cache_dir / "raw" / f"{base}{cycle}.zip").unlink(missing_ok=True)
         if progress_cb:
             progress_cb(f"[{SOURCE}] fetching {base}{cycle}...")
-        zpath, err = _download(base, cycle, cache_dir)
+        zpath, err = (
+            _download(base, cycle, cache_dir, transport=transport)
+            if transport is not None
+            else _download(base, cycle, cache_dir)
+        )
         limiter.note_outcome(SOURCE, err)
         if err is not None:
             return False, err
@@ -427,7 +433,8 @@ def _row_result(r: dict, totals: dict, counted_in_total: bool) -> Result:
 
 def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: int,
            store: Store | None = None, limiter: Limiter | None = None,
-           cache_dir: Path | None = None, use_cache: bool = True):
+           cache_dir: Path | None = None, use_cache: bool = True,
+           transport=None):
     """committee X -> committee Y across cycles C1-C2, both sides where both
     reported, refunds netted and shown.
     """
@@ -455,7 +462,7 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
             failed: dict[tuple[str, int], object] = {}
             for base in ("pas2", "oth"):
                 for cyc in cycles:
-                    ok, err = ensure_indexed(base, cyc, conn, cache_dir, limiter)
+                    ok, err = ensure_indexed(base, cyc, conn, cache_dir, limiter, transport=transport)
                     if ok:
                         indexed.append((base, cyc))
                     else:
@@ -548,7 +555,8 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
 
 def lookup_committee(name: str, cycle_from: int, cycle_to: int,
                      store: Store | None = None, limiter: Limiter | None = None,
-                     cache_dir: Path | None = None, use_cache: bool = True):
+                     cache_dir: Path | None = None, use_cache: bool = True,
+                     transport=None):
     """Resolve a committee name to ID(s). Warns rather than guessing when more
     than one distinct committee ID matches -- same-surname candidates in
     different states/offices are common (two Mike Rogers committees, #16)."""
@@ -573,7 +581,7 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
         try:
             indexed, failed = [], {}
             for cyc in cycles:
-                ok, err = ensure_indexed("cm", cyc, conn, cache_dir, limiter)
+                ok, err = ensure_indexed("cm", cyc, conn, cache_dir, limiter, transport=transport)
                 if ok:
                     indexed.append(cyc)
                 else:

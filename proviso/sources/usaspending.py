@@ -166,19 +166,30 @@ TRANSACTION_FIELDS = [
 ]
 
 
-def _post(path: str, body: dict, timeout: float = 45.0):
-    """POST JSON via ``core.http.post_json`` (pooled HTTP/2 + SSRF checks + httpx mock support)."""
-    from ..core.http import post_json
+def _post(path: str, body: dict, timeout: float = 45.0, *, transport=None):
+    """POST JSON via `transport.post_json` or `core.http.post_json`."""
+    from ..core.http import DEFAULT_TRANSPORT, active_transport, post_json
     from ..core.results import AccessBlocker, RateLimited
 
     url = f"{API}{path}"
-    text, err = post_json(
-        url,
-        body,
-        source=SOURCE,
-        headers={"User-Agent": "proviso", "Content-Type": "application/json"},
-        timeout=timeout,
-    )
+    hdrs = {"User-Agent": "proviso", "Content-Type": "application/json"}
+    eff_tx = transport if transport is not None else active_transport()
+    if eff_tx is not None and eff_tx is not DEFAULT_TRANSPORT:
+        text, err = eff_tx.post_json(
+            url,
+            body,
+            source=SOURCE,
+            headers=hdrs,
+            timeout=timeout,
+        )
+    else:
+        text, err = post_json(
+            url,
+            body,
+            source=SOURCE,
+            headers=hdrs,
+            timeout=timeout,
+        )
     if err is not None:
         if isinstance(err, RateLimited):
             detail = err.detail or ""
@@ -200,11 +211,15 @@ def _post(path: str, body: dict, timeout: float = 45.0):
         return None, ("parse", str(e))
 
 
-def _post_transport(body: dict):
+def _post_transport(body: dict, *, transport=None):
     """Adapt _post to the (payload, outcome_or_None) shape run_source expects."""
-    def transport(url, *, source, query="", headers=None):
+    def _send(url, *, source, query="", headers=None):
         path = url[len(API):] if url.startswith(API) else url
-        data, err = _post(path, body)
+        data, err = (
+            _post(path, body, transport=transport)
+            if transport is not None
+            else _post(path, body)
+        )
         if err is None:
             return data, None
         kind, detail = err
@@ -230,7 +245,7 @@ def _post_transport(body: dict):
         return None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: kind}),
             mechanism=mechanism, url=url, detail=detail)
-    return transport
+    return _send
 
 
 def _keep_transport_outcome(blocked, body):
@@ -294,7 +309,7 @@ def counts(query: str, by_recipient: bool = True, award_types: list[str] | None 
            date_from: str | None = None, date_to: str | None = None,
            agency: str | None = None,
            store: Store | None = None, limiter: Limiter | None = None,
-           use_cache: bool = True):
+           use_cache: bool = True, transport=None):
     """Real totals by award type. The countable primitive this domain needs."""
     url = f"{API}/search/spending_by_award_count/"
     blocked = _solicitation_blocker(query, url)
@@ -316,7 +331,9 @@ def counts(query: str, by_recipient: bool = True, award_types: list[str] | None 
         searched=f"usaspending award counts ({mode}{ag_note})",
         parse=lambda d: _parse_counts(d, query, by_recipient),
         transport=_post_transport(
-            {"filters": _filters(query, by_recipient, types, date_from, date_to, agency=agency)}),
+            {"filters": _filters(query, by_recipient, types, date_from, date_to, agency=agency)},
+            transport=transport,
+        ),
         on_blocked=_keep_transport_outcome,
         store=store, limiter=limiter, use_cache=use_cache,
         exact_match_supported=False,
@@ -338,7 +355,8 @@ def counts(query: str, by_recipient: bool = True, award_types: list[str] | None 
     )
 
 
-def detail(record_id: str, store: Store | None = None, limiter: Limiter | None = None):
+def detail(record_id: str, store: Store | None = None, limiter: Limiter | None = None,
+           transport=None):
     """Full FPDS detail for one award: PSC, NAICS, the contracting officer's own words."""
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
@@ -349,16 +367,26 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
             return RateLimited(query=num, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
                                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
 
-        from ..core.http import fetch as _http_fetch
+        from ..core.http import DEFAULT_TRANSPORT, active_transport, fetch as _http_fetch
 
         url = f"{API}/awards/{quote(num, safe='')}/"
-        body, err = _http_fetch(
-            url,
-            source=SOURCE,
-            query=num,
-            headers={"User-Agent": "proviso"},
-            timeout=45.0,
-        )
+        eff_tx = transport if transport is not None else active_transport()
+        if eff_tx is not None and eff_tx is not DEFAULT_TRANSPORT:
+            body, err = eff_tx.get(
+                url,
+                source=SOURCE,
+                query=num,
+                headers={"User-Agent": "proviso"},
+                timeout=45.0,
+            )
+        else:
+            body, err = _http_fetch(
+                url,
+                source=SOURCE,
+                query=num,
+                headers={"User-Agent": "proviso"},
+                timeout=45.0,
+            )
         if isinstance(err, RateLimited):
             limiter.note_outcome(SOURCE, err)
             return err
@@ -484,7 +512,8 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                date_from: str | None = None, date_to: str | None = None,
                agency: str | None = None,
                max_pages: int = 10, store: Store | None = None,
-               limiter: Limiter | None = None, use_cache: bool = True):
+               limiter: Limiter | None = None, use_cache: bool = True,
+               transport=None):
     """Sum Award Amount across pages."""
     blocked = _solicitation_blocker(query, f"{API}/search/spending_by_award/")
     if blocked:
@@ -565,12 +594,17 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
                             "This is a PARTIAL sum; do not report it as a total."
                         ),
                     )
-                data, err = _post("/search/spending_by_award/", {
+                _post_body = {
                     "filters": flt,
                     "fields": ["Award ID", "Recipient Name", "Award Amount"],
                     "limit": 100, "page": page,
                     **sort_spec,
-                })
+                }
+                data, err = (
+                    _post("/search/spending_by_award/", _post_body, transport=transport)
+                    if transport is not None
+                    else _post("/search/spending_by_award/", _post_body)
+                )
                 limiter.note_outcome(SOURCE, err)
                 if err:
                     kind, detail = err
@@ -767,7 +801,7 @@ def search(query: str, by_recipient: bool = True, award_types: list[str] | None 
            date_from: str | None = None, date_to: str | None = None,
            agency: str | None = None, limit: int = 25,
            page: int = 1, store: Store | None = None, limiter: Limiter | None = None,
-           use_cache: bool = True):
+           use_cache: bool = True, transport=None):
     """List awards."""
     blocked = _solicitation_blocker(query, f"{API}/search/spending_by_award/")
     if blocked:
@@ -809,7 +843,7 @@ def search(query: str, by_recipient: bool = True, award_types: list[str] | None 
             searched=(f"usaspending awards, {mode} search across "
                       f"{len(types)} award types{ag_note}"),
             parse=lambda d: _parse_awards(d, query, page, store),
-            transport=_post_transport(body),
+            transport=_post_transport(body, transport=transport),
             on_blocked=_keep_transport_outcome,
             store=store, limiter=limiter, use_cache=use_cache,
             exact_match_supported=False,
@@ -830,7 +864,7 @@ def search(query: str, by_recipient: bool = True, award_types: list[str] | None 
 
 def idv_orders(piid_or_id: str, limit: int = 25, page: int = 1,
                store: Store | None = None, limiter: Limiter | None = None,
-               use_cache: bool = True):
+               use_cache: bool = True, transport=None):
     """Child delivery/task orders issued under an IDV/IDIQ (#17 follow-on).
 
     Answers: "have any task orders been issued under this IDIQ vehicle yet?"
@@ -897,7 +931,7 @@ def idv_orders(piid_or_id: str, limit: int = 25, page: int = 1,
             raw, source=SOURCE, url=url,
             searched=f"usaspending child task orders under IDV {raw}",
             parse=_parse_child,
-            transport=_post_transport(body),
+            transport=_post_transport(body, transport=transport),
             on_blocked=_keep_transport_outcome,
             store=store, limiter=limiter, use_cache=use_cache,
             exact_match_supported=True,
@@ -914,7 +948,7 @@ def idv_orders(piid_or_id: str, limit: int = 25, page: int = 1,
 
 def transactions(award_id_or_piid: str, limit: int = 25, page: int = 1,
                  store: Store | None = None, limiter: Limiter | None = None,
-                 use_cache: bool = True):
+                 use_cache: bool = True, transport=None):
     """Per-award transaction and modification history.
 
     Answers: "is this a new contract or a modification to an existing one?"
@@ -986,7 +1020,7 @@ def transactions(award_id_or_piid: str, limit: int = 25, page: int = 1,
             raw, source=SOURCE, url=url,
             searched=f"usaspending transaction history for award {raw}",
             parse=_parse_tx,
-            transport=_post_transport(body),
+            transport=_post_transport(body, transport=transport),
             on_blocked=_keep_transport_outcome,
             store=store, limiter=limiter, use_cache=use_cache,
             exact_match_supported=True,

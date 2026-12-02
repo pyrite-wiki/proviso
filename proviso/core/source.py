@@ -12,6 +12,7 @@ how to build the URL, and how to turn a response body into Results.
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict
 import math
 import time
@@ -235,10 +236,21 @@ def _run_source_with_store(
     caveats: list[str] | None = None,
     transport=None,
 ):
-    from .http import fetch as http_fetch
+    from .http import DEFAULT_TRANSPORT, Transport, active_transport, fetch as http_fetch, use_transport
     from .results import AccessBlocker, Blocker
 
-    request = transport or http_fetch
+    eff_tx = transport if transport is not None else active_transport()
+    tx_cm = (
+        use_transport(eff_tx)
+        if isinstance(eff_tx, Transport)
+        else contextlib.nullcontext()
+    )
+    if isinstance(eff_tx, Transport):
+        request = http_fetch if eff_tx is DEFAULT_TRANSPORT else eff_tx.get
+    elif callable(transport):
+        request = transport
+    else:
+        request = http_fetch
 
     if answer_on:
         for k in answer_on:
@@ -265,128 +277,109 @@ def _run_source_with_store(
             query=query, coverage=Coverage(queried=[source], rate_limited=[source]),
             source=source, retry_after_s=math.ceil(retry) if retry else None, detail=why)
 
-    t0 = time.time()
-    body, blocked = request(url, source=source, query=query, headers=headers)
-    queried = [source]
+    with tx_cm:
+        t0 = time.time()
+        body, blocked = request(url, source=source, query=query, headers=headers)
+        queried = [source]
 
-    # Feed the escalating-backoff counter. A source that keeps failing should be
-    # retried on a widening interval rather than on the same schedule as a
-    # healthy one; a success clears the streak, so this punishes a RUN of
-    # failures, never a blip.
-    #
-    # A status the source declared an ANSWER is not a failure. Counting it as
-    # one put federal_register into backoff for every agent after a run of
-    # legitimate zero-result searches.
-    answered = (blocked is not None and bool(answer_on)
-                and getattr(blocked, "mechanism", None) in answer_on)
-    limiter.note_outcome(source, None if answered else blocked)
+        answered = (blocked is not None and bool(answer_on)
+                    and getattr(blocked, "mechanism", None) in answer_on)
+        limiter.note_outcome(source, None if answered else blocked)
 
-    def _probe(n: int) -> list[Probe]:
-        """One probe per endpoint hit -- the auditable record of the question."""
-        return [Probe(source=source, endpoint=url, query=query,
-                      params=dict(cache_params or {}), corpus=corpus or searched,
-                      result_count=n, exact_match_supported=exact_match_supported,
-                      at=time.time())]
+        def _probe(n: int) -> list[Probe]:
+            """One probe per endpoint hit -- the auditable record of the question."""
+            return [Probe(source=source, endpoint=url, query=query,
+                          params=dict(cache_params or {}), corpus=corpus or searched,
+                          result_count=n, exact_match_supported=exact_match_supported,
+                          at=time.time())]
 
-    if answered:
-        return verified_absence(
-            query,
-            Coverage(queried=queried, responsive=[source], indexes=[index_origin],
-                     elapsed_ms=int((time.time() - t0) * 1000)),
-            searched, probes=_probe(0), not_searched=not_searched,
-            caveats=list(caveats or []) + [answer_on[blocked.mechanism]])
+        if answered:
+            return verified_absence(
+                query,
+                Coverage(queried=queried, responsive=[source], indexes=[index_origin],
+                         elapsed_ms=int((time.time() - t0) * 1000)),
+                searched, probes=_probe(0), not_searched=not_searched,
+                caveats=list(caveats or []) + [answer_on[blocked.mechanism]])
 
-    # A browser-passable wall is what the browser tier exists for. If the
-    # browser cannot clear it either, its AwaitingHuman gate is returned as-is:
-    # a gate is a handoff, not a dead end.
-    if blocked and escalate and getattr(blocked, "escalate_to_browser", False):
-        from . import browser as _browser
-        queried.append(f"{source}:browser")
-        # The browser sends a SECOND request to the same host, and it used to
-        # go out unreserved: OSCN's session cap exists to stay under a
-        # Turnstile threshold that counts these fetches like any other.
-        #
-        # Spacing is waited out (the plain fetch was a moment ago, so the
-        # claim would otherwise always be refused), and the failure streak is
-        # not consulted: this retry is the remedy for the failure just
-        # recorded. A budget window, the session cap and a shared 429 block
-        # all still refuse it.
-        b_ok, b_retry, b_why = limiter.reserve(
-            source, wait_s=Limiter.MAX_SPACING_WAIT_S, honor_backoff=False)
-        if not b_ok:
-            return RateLimited(
-                query=query,
-                coverage=Coverage(queried=queried, errored={source: "blocked"},
-                                  rate_limited=[f"{source}:browser"],
-                                  elapsed_ms=int((time.time() - t0) * 1000)),
-                source=source, retry_after_s=math.ceil(b_retry) if b_retry else None,
-                detail=(f"The plain fetch was blocked ({blocked.mechanism.value}) and the "
-                        f"browser retry was refused a slot: {b_why}. Neither attempt "
-                        "read the source."))
-        gate_context = {
-            "kind": "run_source",
-            "source": source,
-            "query": query,
-            "url": url,
-            "cache_key": key,
-            "cache_params": dict(cache_params or {}),
-            "use_cache": bool(use_cache),
-            "ttl_s": int(ttl_s),
-            "searched": searched,
-            "corpus": corpus or searched,
-            "index_origin": index_origin,
-            "exact_match_supported": exact_match_supported,
-            "not_searched": list(not_searched or []),
-            "caveats": list(caveats or []),
-            "archive_as": archive_as,
-        }
-        b_body, b_out = _browser.fetch(
-            url, source=source, query=query, store=store, gate_context=gate_context
-        )
-        if b_body:
-            body, blocked = b_body, None
-        elif b_out is not None:
-            b_out.coverage = Coverage(
+        if blocked and escalate and getattr(blocked, "escalate_to_browser", False):
+            from . import browser as _browser
+            queried.append(f"{source}:browser")
+            b_ok, b_retry, b_why = limiter.reserve(
+                source, wait_s=Limiter.MAX_SPACING_WAIT_S, honor_backoff=False)
+            if not b_ok:
+                return RateLimited(
+                    query=query,
+                    coverage=Coverage(queried=queried, errored={source: "blocked"},
+                                      rate_limited=[f"{source}:browser"],
+                                      elapsed_ms=int((time.time() - t0) * 1000)),
+                    source=source, retry_after_s=math.ceil(b_retry) if b_retry else None,
+                    detail=(f"The plain fetch was blocked ({blocked.mechanism.value}) and the "
+                            f"browser retry was refused a slot: {b_why}. Neither attempt "
+                            "read the source."))
+            gate_context = {
+                "kind": "run_source",
+                "source": source,
+                "query": query,
+                "url": url,
+                "cache_key": key,
+                "cache_params": dict(cache_params or {}),
+                "use_cache": bool(use_cache),
+                "ttl_s": int(ttl_s),
+                "searched": searched,
+                "corpus": corpus or searched,
+                "index_origin": index_origin,
+                "exact_match_supported": exact_match_supported,
+                "not_searched": list(not_searched or []),
+                "caveats": list(caveats or []),
+                "archive_as": archive_as,
+            }
+            b_body, b_out = _browser.fetch(
+                url, source=source, query=query, store=store, gate_context=gate_context
+            )
+            if b_body:
+                body, blocked = b_body, None
+            elif b_out is not None:
+                b_out.coverage = Coverage(
+                    queried=queried,
+                    errored={source: "blocked", f"{source}:browser": "blocked"},
+                    elapsed_ms=int((time.time() - t0) * 1000))
+                return b_out
+
+        if blocked:
+            if on_blocked is not None:
+                handled = on_blocked(blocked, body)
+                if handled is not None:
+                    return handled
+            err_kind = "timeout" if getattr(blocked, "mechanism", None) is Blocker.TIMEOUT else "blocked"
+            blocked.coverage = Coverage(
                 queried=queried,
-                errored={source: "blocked", f"{source}:browser": "blocked"},
+                errored={s_: err_kind for s_ in queried},
                 elapsed_ms=int((time.time() - t0) * 1000))
-            return b_out
+            return blocked
 
-    if blocked:
-        if on_blocked is not None:
-            handled = on_blocked(blocked, body)
-            if handled is not None:
-                return handled
-        err_kind = "timeout" if getattr(blocked, "mechanism", None) is Blocker.TIMEOUT else "blocked"
-        blocked.coverage = Coverage(
+        return _finalize_parsed_body(
+            body,
+            query=query,
+            source=source,
+            url=url,
+            searched=searched,
+            parse=parse,
+            store=store,
+            key=key,
+            use_cache=use_cache,
+            ttl_s=ttl_s,
+            cache_params=cache_params,
+            index_origin=index_origin,
+            verify=verify,
+            absent_when=absent_when,
+            archive_as=archive_as,
+            exact_match_supported=exact_match_supported,
+            corpus=corpus,
+            not_searched=not_searched,
+            caveats=caveats,
             queried=queried,
-            errored={s_: err_kind for s_ in queried},
-            elapsed_ms=int((time.time() - t0) * 1000))
-        return blocked
-
-    return _finalize_parsed_body(
-        body,
-        query=query,
-        source=source,
-        url=url,
-        searched=searched,
-        parse=parse,
-        store=store,
-        key=key,
-        use_cache=use_cache,
-        ttl_s=ttl_s,
-        cache_params=cache_params,
-        index_origin=index_origin,
-        verify=verify,
-        absent_when=absent_when,
-        archive_as=archive_as,
-        exact_match_supported=exact_match_supported,
-        corpus=corpus,
-        not_searched=not_searched,
-        caveats=caveats,
-        queried=queried,
-        elapsed_ms=int((time.time() - t0) * 1000),
-    )
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
 
 
 _CHALLENGE_BLOCKERS = frozenset({

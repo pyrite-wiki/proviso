@@ -29,12 +29,12 @@ import zipfile
 
 from . import http as core_http
 from . import limits as core_limits
+from .env import env_overrides
 from .limits import Limiter
 from .registry import (
     SourceSpec,
     all_specs,
     get_spec,
-    include_optional_plugins,
     validate_spec,
 )
 from .results import AccessBlocker, Blocker, Coverage, Hit, RateLimited, VerifiedAbsence
@@ -311,19 +311,11 @@ def _entry_points_for(spec: SourceSpec, tmp_dir: Path) -> list[tuple[str, str, C
         return [("news_rss.search", pol,
                  lambda s, L: news_rss.search("probe", store=s, limiter=L, use_cache=False))]
     if name == "web":
-        import os
         from ..engines import web
 
         def _web_brave_probe(s, L):
-            prev = os.environ.get("BRAVE_API_KEY")
-            os.environ["BRAVE_API_KEY"] = "conformance-test-key"
-            try:
+            with env_overrides({"BRAVE_API_KEY": "conformance-test-key"}):
                 return web.search("probe", provider="brave", store=s, limiter=L, use_cache=False)
-            finally:
-                if prev is None:
-                    os.environ.pop("BRAVE_API_KEY", None)
-                else:
-                    os.environ["BRAVE_API_KEY"] = prev
 
         return [("web.search", pol, _web_brave_probe)]
     if name == "oscn":
@@ -761,9 +753,130 @@ def _run_live_canary(spec: SourceSpec, ep_fn: Callable, tmp_root: Path) -> dict:
     }
 
 
-def check_source(name: str, *, live: bool = False) -> dict:
+class _DeadTransport:
+    """Offline Transport simulating total upstream / network failure."""
+
+    def get(self, url: str, *, source: str, query: str = "", **kw):
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "conformance-dead-net"}),
+            mechanism=Blocker.SERVER_ERROR,
+            url=url,
+            detail="conformance test: simulated transport failure",
+        )
+
+    def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
+        return self.get(url, source=source, query=query)
+
+    def download_file(self, url: str, dest: Path, *, source: str, query: str, **kw):
+        return self.get(url, source=source, query=query)
+
+
+class _MalformedTransport:
+    """Offline Transport serving unexpected '{}' or malformed bulk files."""
+
+    def __init__(self, work_dir: Path):
+        self.work_dir = work_dir
+
+    def get(self, url: str, *, source: str, query: str = "", **kw):
+        return "{}", None
+
+    def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
+        if "api.usaspending.gov" in url:
+            return '{"unexpected": "shape"}', None
+        return "{}", None
+
+    def download_file(self, url: str, dest: Path, *, source: str, query: str, **kw):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.suffix.lower() == ".zip":
+            entry = "itpas2.txt" if "fec.gov" in url else "bad.csv"
+            with zipfile.ZipFile(dest, "w") as zf:
+                zf.writestr(entry, "bad|row\n")
+        else:
+            dest.write_text("{}", encoding="utf-8")
+        return dest, None
+
+
+class _FixtureTransport:
+    """Offline Transport serving deterministic positive or empty-envelope fixtures."""
+
+    def __init__(self, spec: SourceSpec, label: str, *, positive: bool, work_dir: Path):
+        self.spec = spec
+        self.label = label
+        self.positive = positive
+        self.work_dir = work_dir
+
+    def get(self, url: str, *, source: str, query: str = "", **kw):
+        return _fixture_body(self.spec, self.label, positive=self.positive, url=url), None
+
+    def post_json(self, url: str, payload: dict, *, source: str, query: str = "", **kw):
+        if "api.usaspending.gov" in url:
+            from ..sources import usaspending as us_src
+            if "count" in url:
+                res = {
+                    g: (1 if (self.positive and g == "contracts") else 0)
+                    for g in us_src.AWARD_GROUPS
+                }
+            elif self.positive:
+                res = [{
+                    "Award ID": "CONT_AWD_0001",
+                    "Recipient Name": "Probe LLC",
+                    "Award Amount": 150000.0,
+                    "Description": "Probe service",
+                    "generated_internal_id": "CONT_AWD_0001",
+                }]
+            else:
+                res = []
+            return json.dumps({"results": res, "page_metadata": {"hasNext": False}}), None
+        body = _fixture_body(self.spec, self.label, positive=self.positive, url=url)
+        return (body.decode("utf-8", errors="replace") if isinstance(body, (bytes, bytearray)) else body), None
+
+    def download_file(self, url: str, dest: Path, *, source: str, query: str, **kw):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if "fec.gov" in url or dest.name.startswith(("pas2", "oth", "cm")):
+            is_pas2 = "pas2" in dest.name or "pas2" in url
+            entry = "itpas2.txt" if is_pas2 else "itoth.txt"
+            content = (
+                "C00000001|N|YE|P2008|28930167488|24K|CCM|PROBE RECIPIENT|WASHINGTON|DC|20001|||12032007|5000|C00000002|H0MI08042|SB23.4889|318083|||4022020081084957002\n"
+                if (self.positive and is_pas2)
+                else ""
+            )
+            with zipfile.ZipFile(dest, "w") as zf:
+                zf.writestr(entry, content)
+            return dest, None
+
+        if "offshoreleaks" in url or dest.name.endswith(".zip"):
+            ent_name = "Probe Entity Ltd" if self.positive else "Unrelated Offshore Ltd"
+            with zipfile.ZipFile(dest, "w") as zf:
+                zf.writestr(
+                    "nodes-entities.csv",
+                    "node_id,name,jurisdiction_description,country_codes,sourceID,incorporation_date,status\n"
+                    f"101,{ent_name},British Virgin Islands,VGB,Panama Papers,2010-01-01,Active\n",
+                )
+                zf.writestr("relationships.csv", "node_id_start,rel_type,node_id_end\n")
+            return dest, None
+
+        if "SDN.CSV" in url or "ofac" in dest.name:
+            row = (
+                '36,"PROBE ENTITY",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n'
+                if self.positive
+                else '36,"AEROCARIBBEAN AIRLINES",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n'
+            )
+            dest.write_text(row, encoding="utf-8")
+            return dest, None
+
+        eu_row = (
+            "Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;PROBE ENTITY EU;UKRAINE\n"
+            if self.positive
+            else "Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;IVANOV IVAN;UKRAINE\n"
+        )
+        dest.write_text(eu_row, encoding="utf-8")
+        return dest, None
+
+
+def check_source(name: str, *, live: bool = False, include_optional: bool = False) -> dict:
     """Run 6-check manifest + fixture + absence-safety conformance suite on `name`."""
-    spec = get_spec(name)
+    spec = get_spec(name, include_optional=include_optional)
     if spec is None and (name.endswith(".json") or Path(name).expanduser().is_file()):
         from .registry import load_manifest_file
         try:
@@ -799,18 +912,6 @@ def check_source(name: str, *, live: bool = False) -> dict:
     positive_ok = True
     empty_ok = True
 
-    def _dead_fetch(url: str, *, source: str, query: str = "", **kw):
-        return None, AccessBlocker(
-            query=query,
-            coverage=Coverage(queried=[source], errored={source: "conformance-dead-net"}),
-            mechanism=Blocker.SERVER_ERROR,
-            url=url,
-            detail="conformance test: simulated transport failure",
-        )
-
-    def _malformed_fetch(url: str, *, source: str, query: str = "", **kw):
-        return "{}", None
-
     class _ExhaustedLimiter:
         wait_for_spacing = False
         wait_max_s = 0.0
@@ -827,90 +928,71 @@ def check_source(name: str, *, live: bool = False) -> dict:
             return replace(base, windows=[(60, 100)], min_interval_s=0.0, backoff_base_s=0.0)
 
     api_key_env = (spec.manifest or {}).get("api_key_env") if spec.manifest else None
-    prev_api_key = os.environ.get(str(api_key_env)) if api_key_env else None
-    if api_key_env and not prev_api_key:
-        os.environ[str(api_key_env)] = "conformance-test-key"
+    env_ctx = (
+        env_overrides({str(api_key_env): "conformance-test-key"})
+        if api_key_env
+        else env_overrides({})
+    )
 
-    try:
+    with env_ctx:
         for idx, (label, policy_name, fn) in enumerate(eps):
             # 1. Transport failure check
-            saved = _patch_fetches(_dead_fetch, mode="dead", tmp_root=tmp_root, sub_dir=f"d_{idx}")
-            try:
+            with core_http.use_transport(_DeadTransport()):
                 with Store(tmp_root / f"t1_{idx}.db") as s1:
                     L1 = _FastLimiter(s1)
                     out1 = fn(s1, L1)
                 if isinstance(out1, VerifiedAbsence):
                     transport_ok = False
                     errors.append(f"{label}: returned VerifiedAbsence on transport failure")
-            finally:
-                _restore_fetches(saved)
 
             # 2. Rate-limit exhaustion check
-            saved = _patch_fetches(_dead_fetch, mode="dead", tmp_root=tmp_root, sub_dir=f"r_{idx}")
-            try:
+            with core_http.use_transport(_DeadTransport()):
                 with Store(tmp_root / f"t2_{idx}.db") as s2:
                     out2 = fn(s2, _ExhaustedLimiter())
                 if not isinstance(out2, RateLimited):
                     ratelimit_ok = False
                     errors.append(f"{label}: expected RateLimited when budget exhausted, got {type(out2).__name__}")
-            finally:
-                _restore_fetches(saved)
 
             # 3. Malformed HTTP-200 payload ("{}") check
-            saved = _patch_fetches(_malformed_fetch, mode="malformed", tmp_root=tmp_root, sub_dir=f"m_{idx}")
-            try:
+            m_work = tmp_root / f"m_{idx}"
+            with core_http.use_transport(_MalformedTransport(m_work)):
                 with Store(tmp_root / f"t3_{idx}.db") as s3:
                     L3 = _FastLimiter(s3)
                     out3 = fn(s3, L3)
                 if isinstance(out3, VerifiedAbsence):
                     malformed_ok = False
                     errors.append(f"{label}: returned VerifiedAbsence on unexpected '{{}}' payload")
-            finally:
-                _restore_fetches(saved)
 
             # Clear any bulk subdirs written during malformed check before running positive/empty
             for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
-                dbp = tmp_root / sub / "index.db"
-                if dbp.exists():
-                    dbp.unlink()
+                sub_dir = tmp_root / sub
+                if sub_dir.exists():
+                    shutil.rmtree(sub_dir, ignore_errors=True)
 
             # 4. Positive fixture check -> must produce Hit with >=1 result
-            def _pos_fetch(url: str, *, source: str, query: str = "", _lbl=label, **kw):
-                return _fixture_body(spec, _lbl, positive=True, url=url), None
-
-            saved = _patch_fetches(_pos_fetch, mode="positive", tmp_root=tmp_root, sub_dir=f"p_{idx}")
-            try:
+            p_work = tmp_root / f"p_{idx}"
+            with core_http.use_transport(_FixtureTransport(spec, label, positive=True, work_dir=p_work)):
                 with Store(tmp_root / f"t4_{idx}.db") as s4:
                     L4 = _FastLimiter(s4)
                     out4 = fn(s4, L4)
                 if not isinstance(out4, Hit) or not out4.results:
                     positive_ok = False
                     errors.append(f"{label}: positive fixture did not yield a non-empty Hit (got {type(out4).__name__}: {getattr(out4, 'detail', '')})")
-            finally:
-                _restore_fetches(saved)
 
             for sub in ("fara", "icij", "brokers", "sanctions", "fec"):
-                dbp = tmp_root / sub / "index.db"
-                if dbp.exists():
-                    dbp.unlink()
+                sub_dir = tmp_root / sub
+                if sub_dir.exists():
+                    shutil.rmtree(sub_dir, ignore_errors=True)
 
             # 5. Empty-envelope fixture check -> must produce VerifiedAbsence with scopes
-            def _emp_fetch(url: str, *, source: str, query: str = "", _lbl=label, **kw):
-                return _fixture_body(spec, _lbl, positive=False, url=url), None
-
-            saved = _patch_fetches(_emp_fetch, mode="empty", tmp_root=tmp_root, sub_dir=f"e_{idx}")
-            try:
+            e_work = tmp_root / f"e_{idx}"
+            with core_http.use_transport(_FixtureTransport(spec, label, positive=False, work_dir=e_work)):
                 with Store(tmp_root / f"t5_{idx}.db") as s5:
                     L5 = _FastLimiter(s5)
                     out5 = fn(s5, L5)
                 if not isinstance(out5, VerifiedAbsence) or not out5.probes or not (out5.not_searched or out5.caveats):
                     empty_ok = False
                     errors.append(f"{label}: empty fixture did not yield a scoped VerifiedAbsence (got {type(out5).__name__}: {getattr(out5, 'detail', '')})")
-            finally:
-                _restore_fetches(saved)
-    finally:
-        if api_key_env and not prev_api_key:
-            os.environ.pop(str(api_key_env), None)
 
     checks: dict[str, bool] = {
         "manifest_valid": manifest_ok,
@@ -943,7 +1025,7 @@ def check_source(name: str, *, live: bool = False) -> dict:
 
 
 def check_all_sources(*, live: bool = False, include_optional: bool = False) -> list[dict]:
-    if include_optional:
-        with include_optional_plugins():
-            return [check_source(s.name, live=live) for s in all_specs()]
-    return [check_source(s.name, live=live) for s in all_specs()]
+    return [
+        check_source(s.name, live=live, include_optional=include_optional)
+        for s in all_specs(include_optional=include_optional)
+    ]
