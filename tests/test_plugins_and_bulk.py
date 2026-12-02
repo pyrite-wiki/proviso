@@ -501,17 +501,16 @@ def test_bulk_readiness_inspection_read_only_and_all_five_schemas(tmp_path, monk
     if home_proviso.exists():
         assert not any(home_proviso.glob("*_bulk"))
 
-    # 1. brokers: requires all 4 states (CA, VT, TX, OR)
+    # 1. brokers: only CA publishes a bulk feed (VT, TX, OR are JS-only apps)
     br_dir = tmp_path / "bulk_ro" / "brokers"
     monkeypatch.setenv("PROVISO_BROKERS_DIR", str(br_dir))
     br_conn = brokers.conn_for(br_dir)
-    brokers.index_brokers(br_conn, brokers.parse_brokers_payload("Broker Name,State,Registration Number\nB1,CA,1\n", default_state="CA"), state="CA")
     assert core_bulk.inspect_bulk_status("brokers")["bulk_ready"] is False
-    for st_code in ("VT", "TX", "OR"):
-        core_bulk.mark_bulk_indexed(br_conn, st_code, 0)
+    brokers.index_brokers(br_conn, brokers.parse_brokers_payload("Broker Name,State,Registration Number\nB1,CA,1\n", default_state="CA"), state="CA")
     br_conn.close()
     br_ok = core_bulk.inspect_bulk_status("brokers")
     assert br_ok["bulk_ready"] is True and br_ok["bulk_indexed_at"] is not None
+    assert set(br_ok["datasets"]) == {"CA"}
 
     # 2. sanctions: requires all 4 lists (ofac, eu, uk, un) with entity_count > 0
     sc_dir = tmp_path / "bulk_ro" / "sanctions"

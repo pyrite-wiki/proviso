@@ -82,7 +82,7 @@ BULK_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 INVESTIGATE_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij")
 ALL_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij", "brokers", "fec", "exclusions")
-_BROKER_STATES: tuple[str, ...] = ("CA", "VT", "TX", "OR")
+_BROKER_STATES: tuple[str, ...] = ("CA",)
 _SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu", "uk", "un")
 _FEC_FILES: frozenset[str] = frozenset({"cm", "pas2", "oth"})
 
@@ -755,6 +755,7 @@ def finalize_bulk_query(
     cache_params: dict | None = None,
     ttl_s: int = 86400,
     degraded: AccessBlocker | RateLimited | None = None,
+    hit_not_searched: list[str] | None = None,
 ) -> Hit | VerifiedAbsence | AccessBlocker | RateLimited:
     """Build complete Probe + Coverage, write Store cache, and return Hit or VerifiedAbsence.
 
@@ -776,11 +777,17 @@ def finalize_bulk_query(
     cov = Coverage(queried=[source], responsive=[source], indexes=[index_origin])
     key = cache_key(source, query, **(cache_params or {}))
 
+    eff_hit_ns = list(hit_not_searched) if hit_not_searched else []
+
     if degraded is not None:
         if not results:
             return degraded
-        return degrade_hit(Hit(query=query, coverage=cov, results=results, probes=[probe]),
-                           source, degraded)
+        return degrade_hit(
+            Hit(query=query, coverage=cov, results=results, probes=[probe],
+                not_searched=eff_hit_ns),
+            source,
+            degraded,
+        )
 
     if not results:
         if use_cache:
@@ -807,17 +814,21 @@ def finalize_bulk_query(
 
     if use_cache:
         try:
+            hit_meta: dict[str, Any] = {"probes": [probe.__dict__]}
+            if eff_hit_ns:
+                hit_meta["not_searched"] = eff_hit_ns
             store.put(
                 key,
                 source,
                 [r.__dict__ for r in results],
                 ttl_s=ttl_s,
-                meta={"probes": [probe.__dict__]},
+                meta=hit_meta,
             )
         except CachePoisoned as e:
             cov.cache_write_refused = str(e)
 
-    return Hit(query=query, coverage=cov, results=results, probes=[probe])
+    return Hit(query=query, coverage=cov, results=results, probes=[probe],
+               not_searched=eff_hit_ns)
 
 
 def _ro_table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -889,6 +900,8 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
             else:
                 base["datasets"] = {"icij": {"ready": False, "indexed_at": meta_rows.get("icij", (None, 0))[0], "row_count": node_cnt}}
         elif source == "brokers":
+            from ..sources import brokers as brokers_src
+            broker_states = tuple(brokers_src.STATE_FEEDS)
             has_tbl = _ro_table_exists(conn, "data_brokers")
             state_counts: dict[str, int] = {}
             if has_tbl:
@@ -898,8 +911,8 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
                     state_counts[str(st_code).upper()] = int(cnt or 0)
             ds: dict[str, Any] = {}
             ready_ts: list[float] = []
-            all_states_ok = True
-            for st_code in _BROKER_STATES:
+            all_states_ok = bool(broker_states)
+            for st_code in broker_states:
                 if st_code in meta_rows:
                     ts, rc = meta_rows[st_code]
                     cnt = max(rc, state_counts.get(st_code, 0))
@@ -912,7 +925,7 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
                     ds[st_code] = {"ready": False, "indexed_at": None, "row_count": 0}
             base["datasets"] = ds
             base["bulk_ready"] = all_states_ok
-            if all_states_ok and len(ready_ts) == len(_BROKER_STATES):
+            if all_states_ok and len(ready_ts) == len(broker_states):
                 base["bulk_indexed_at"] = min(ready_ts)
         elif source == "sanctions":
             ds = {}

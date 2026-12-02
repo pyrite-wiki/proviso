@@ -120,9 +120,9 @@ Concise usage, epistemic limits, and real-world traps for all **30 built-in sour
 - **Flags:** `osv <pkg@ver> --ecosystem PyPI|npm|crates.io|Go|Maven --version V`, `osv --id GHSA-jfh8-c2jp-5v3q`, `osv --lockfile uv.lock`, `--no-epss`.
 - **Traps & rules:** `--ecosystem` is required for package-coordinate lookups (no default ecosystem) unless inferred from a purl (`pkg:npm/lodash@4.17.20`), known `eco:` prefix (`npm:lodash@4.17.20`), or scoped npm name (`@scope/pkg`); missing or unknown ecosystems return `AccessBlocker` (never `VerifiedAbsence`). Known OSV ecosystems and versioned distro forms (e.g. `Debian:11`, `Alpine:v3.18`) are validated against an allowlist. Package-version lookups query `POST /v1/querybatch` (`{"results": [{}]}` distinguishes clean absence from bare `{}` parse errors) and hydrate details via `/v1/query`; OSV cannot distinguish a nonexistent or misspelled package from one with no known advisories, so coordinate absences carry a caveat to confirm package existence (e.g. `packages <name> --registry <eco>` for PyPI/npm/crates.io). Withdrawn advisories disappear from coordinate queries yet resolve via `--id`. FIRST EPSS scores include `date`; empty `total: 0` EPSS responses report `unscored_or_unknown` metadata and NEVER produce `VerifiedAbsence`. Unsupported unpinned `requirements.txt` lines are skipped with a caveat.
 
-### `brokers` (State Data-Broker Registries CA/VT/TX/OR; `counts: true`)
-- **Flags:** `brokers <query> --state all|CA|VT|TX|OR --exact --refresh --cache-dir --limit`.
-- **Traps & rules:** Normalizes legal suffixes/DBAs (`--exact` enforces exact normalized name/DBA equality). Covers only statutory broker registries in CA, VT, TX, and OR.
+### `brokers` (California Data-Broker Registry CA CPPA; `counts: true`)
+- **Flags:** `brokers <query> --state all|CA --exact --refresh --cache-dir --limit` (`VT`, `TX`, `OR` return `AccessBlocker` `js-only-spa` — no bulk feed).
+- **Traps & rules:** Normalizes legal suffixes/DBAs (`--exact` enforces exact normalized name/DBA equality). Currently covers only California's CPPA data-broker registry (`all` = `CA`); Vermont, Texas, and Oregon publish JS-only search apps with no bulk download and are listed in `not_searched` with their official search URLs.
 
 ---
 

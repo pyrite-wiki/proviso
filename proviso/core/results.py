@@ -137,6 +137,7 @@ class Outcome:
 class Hit(Outcome):
     results: list[Result] = field(default_factory=list)
     probes: list["Probe"] = field(default_factory=list)
+    not_searched: list[str] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.results)
@@ -179,6 +180,8 @@ class Hit(Outcome):
 
     def to_dict(self) -> dict:
         d = super().to_dict()
+        if not d.get("not_searched"):
+            d.pop("not_searched", None)
         total = next((r.meta.get("total_matches") for r in self.results
                       if r.meta.get("total_matches") is not None), None)
         if total is not None:
@@ -480,7 +483,13 @@ def replay_cached(query: str, rows, fetched_at: float, *, source: str,
             except TypeError:
                 pass
     if rows:
-        return Hit(query=query, coverage=cov, results=[Result(**r) for r in rows], probes=rebuilt_probes)
+        return Hit(
+            query=query,
+            coverage=cov,
+            results=[Result(**r) for r in rows],
+            probes=rebuilt_probes,
+            not_searched=list(m.get("not_searched") or []),
+        )
     mins = int(age // 60)
     when = f"{mins}m ago" if mins < 60 else f"{mins // 60}h ago"
     # An absence's SCOPE is part of the claim, not decoration. Replaying without

@@ -389,40 +389,48 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
 
 
 def test_brokers_per_state_incremental_indexing_and_refresh(tmp_path, monkeypatch):
-    """Querying CA first must not cause subsequent VT or all-state searches to falsely miss VT."""
+    """Querying CA first must support refresh and incremental indexing if another bulk state is configured,
+    while VT (which has no bulk feed) returns AccessBlocker without fetching."""
     from proviso.sources import brokers
 
-    ca_csv = "Broker Name,State,Registration Number\nCA Broker One,CA,CA-10\n"
-    vt_csv_v1 = "Broker Name,State,Registration Number\nVT Broker One,VT,VT-10\n"
-    vt_csv_v2 = "Broker Name,State,Registration Number\nVT Broker Refreshed,VT,VT-99\n"
-    vt_version = [vt_csv_v1]
+    ca_csv_v1 = "Broker Name,State,Registration Number\nCA Broker One,CA,CA-10\n"
+    ca_csv_v2 = "Broker Name,State,Registration Number\nCA Broker Refreshed,CA,CA-99\n"
+    wa_csv = "Broker Name,State,Registration Number\nWA Broker One,WA,WA-10\n"
+    ca_version = [ca_csv_v1]
     seen_fetches: list[str] = []
 
     def _fake_fetch(url, *, source, query="", **kw):
         seen_fetches.append(url)
         if "cppa.ca.gov" in url:
-            return ca_csv, None
-        if "sos.vermont.gov" in url:
-            return vt_version[0], None
-        return "Broker Name,State,Registration Number\n", None
+            return ca_version[0], None
+        if "example.gov/wa" in url:
+            return wa_csv, None
+        raise AssertionError(f"unexpected broker fetch URL: {url}")
 
     monkeypatch.setattr(brokers, "fetch", _fake_fetch)
     bdir = tmp_path / "brok_inc"
     s, L = _kit(tmp_path)
 
-    # 1. Index CA only
+    # 1. Index CA
     ca_hit = brokers.search("CA Broker", state="CA", store=s, limiter=L, cache_dir=bdir, use_cache=True)
     assert isinstance(ca_hit, Hit) and len(ca_hit.results) == 1
     assert any("cppa.ca.gov" in u for u in seen_fetches)
 
-    # 2. Query VT next: must fetch & index VT instead of treating non-empty DB as complete
-    vt_hit = brokers.search("VT Broker One", state="VT", store=s, limiter=L, cache_dir=bdir, use_cache=True)
-    assert isinstance(vt_hit, Hit) and vt_hit.results[0].meta["reg_number"] == "VT-10"
+    # 2. VT has no bulk feed: must return JS_ONLY AccessBlocker without fetching
+    fetches_before_vt = len(seen_fetches)
+    vt_blk = brokers.search("VT Broker One", state="VT", store=s, limiter=L, cache_dir=bdir, use_cache=True)
+    assert isinstance(vt_blk, AccessBlocker) and vt_blk.mechanism is Blocker.JS_ONLY
+    assert len(seen_fetches) == fetches_before_vt
 
-    # 3. Refresh VT with updated upstream export
-    vt_version[0] = vt_csv_v2
-    vt_ref = brokers.search("VT Broker Refreshed", state="VT", refresh=True, store=s, limiter=L, cache_dir=bdir, use_cache=True)
-    assert isinstance(vt_ref, Hit) and vt_ref.results[0].meta["reg_number"] == "VT-99"
+    # 3. Refresh CA with updated upstream export
+    ca_version[0] = ca_csv_v2
+    ca_ref = brokers.search("CA Broker Refreshed", state="CA", refresh=True, store=s, limiter=L, cache_dir=bdir, use_cache=True)
+    assert isinstance(ca_ref, Hit) and ca_ref.results[0].meta["reg_number"] == "CA-99"
+
+    # 4. If a second bulk state feed is added to STATE_FEEDS later, indexing it incrementally works
+    monkeypatch.setitem(brokers.STATE_FEEDS, "WA", "https://example.gov/wa.csv")
+    wa_hit = brokers.search("WA Broker One", state="WA", store=s, limiter=L, cache_dir=bdir, use_cache=True)
+    assert isinstance(wa_hit, Hit) and wa_hit.results[0].meta["reg_number"] == "WA-10"
 
 
 def test_put_record_coverage_across_drivers_and_bulk_sources(tmp_path, monkeypatch):
