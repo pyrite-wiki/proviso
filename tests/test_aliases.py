@@ -143,12 +143,21 @@ def test_beat_flag_on_sources_and_beats_on_sources(capsys):
     assert out3 == out4 and "--beats is deprecated; use --packs" in err3
 
 
-def test_beat_flag_on_plugin_init(tmp_path, capsys, monkeypatch):
+def test_beat_flag_on_plugin_init(tmp_path):
+    """Subprocess: `plugin init` registers a plugin, which would leak into this process."""
+    import os
+    import subprocess
+    import sys
     out_dir = tmp_path / "plugins"
-    argv = ["plugin", "init", "mysrc", "--driver", "rest", "--endpoint", "https://example.com/api",
-            "--dir", str(out_dir)]
-    rc, _, err = _run(argv + ["--beat", "mypack"], capsys)
-    assert rc == 0 and "--beat is deprecated; use --pack" in err
+    env = {**os.environ, "HOME": str(tmp_path), "PROVISO_DB": str(tmp_path / "s.db"),
+           "PROVISO_ARCHIVE": str(tmp_path / "ar")}
+    root = str(Path(proviso.__file__).resolve().parent.parent)
+    r = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "plugin", "init", "mysrc", "--driver", "rest",
+         "--endpoint", "https://example.com/api", "--dir", str(out_dir), "--beat", "mypack"],
+        capture_output=True, text=True, env=env, cwd=root)
+    assert r.returncode == 0, r.stderr
+    assert "--beat is deprecated; use --pack" in r.stderr and REMOVAL_RELEASE in r.stderr
     manifests = list(out_dir.rglob("mysrc.json"))
     assert manifests and json.loads(manifests[0].read_text())["pack"] == "mypack"
 
