@@ -81,7 +81,7 @@ BULK_ENV_VARS: dict[str, tuple[str, ...]] = {
 INVESTIGATE_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij")
 ALL_BULK_SOURCES: tuple[str, ...] = ("fara", "sanctions", "icij", "brokers", "fec")
 _BROKER_STATES: tuple[str, ...] = ("CA", "VT", "TX", "OR")
-_SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu")
+_SANCTIONS_LISTS: tuple[str, ...] = ("ofac", "eu", "uk", "un")
 _FEC_FILES: frozenset[str] = frozenset({"cm", "pas2", "oth"})
 
 

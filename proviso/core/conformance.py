@@ -763,6 +763,34 @@ class _FixtureTransport:
             dest.write_text(row, encoding="utf-8")
             return dest, None
 
+        if "UK-Sanctions-List" in url or dest.name.startswith("uk"):
+            uk_row = (
+                "Report Date: 2026-11-30\n"
+                "Unique ID,OFSI Group ID,Designation Type,Regime Name,Name 6,Name 1,Name 2,Other Information\n"
+                + (
+                    "UK0001,10001,Entity,Russia,PROBE ENTITY UK,,,Conformance fixture\n"
+                    if self.positive
+                    else "UK0001,10001,Entity,Russia,UNRELATED UK CORP,,,Conformance fixture\n"
+                )
+            )
+            dest.write_text(uk_row, encoding="utf-8")
+            return dest, None
+
+        if "consolidated.xml" in url or dest.name.startswith("un"):
+            ent_name = "PROBE ENTITY UN" if self.positive else "UNRELATED UN ORG"
+            un_xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<CONSOLIDATED_LIST dateGenerated="2026-11-30T00:00:00Z">'
+                "<INDIVIDUALS/><ENTITIES><ENTITY>"
+                "<DATAID>UN001</DATAID>"
+                f"<FIRST_NAME>{ent_name}</FIRST_NAME>"
+                "<UN_LIST_TYPE>Al-Qaida</UN_LIST_TYPE>"
+                "<COMMENTS1>Conformance fixture</COMMENTS1>"
+                "</ENTITY></ENTITIES></CONSOLIDATED_LIST>"
+            )
+            dest.write_text(un_xml, encoding="utf-8")
+            return dest, None
+
         eu_row = (
             "Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;PROBE ENTITY EU;UKRAINE\n"
             if self.positive

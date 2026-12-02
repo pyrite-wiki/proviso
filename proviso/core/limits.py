@@ -133,11 +133,11 @@ POLICIES: dict[str, Policy] = {
         note="Keyless JSON (EFTS full-text from 2001 + company submissions by CIK). "
              "Honours SEC's 10 req/s ceiling and declared User-Agent.",
     ),
-    # Sanctions bulk CSVs (OFAC SDN + EU Consolidated financial sanctions) (#3).
+    # Sanctions bulk CSVs/XMLs (OFAC SDN, EU Consolidated, UK FCDO, UN SC) (#3, #22).
     "sanctions": Policy(
-        windows=[(60, 10)], min_interval_s=1.0, index_origin="own-index",
-        note="Open bulk CSV downloads (OFAC SDN + EU Consolidated) indexed locally "
-             "in SQLite with alias grouping and exact/fuzzy transliteration matching.",
+        windows=[(60, 15)], min_interval_s=1.0, index_origin="own-index",
+        note="Open bulk downloads (OFAC SDN, EU Consolidated, UK FCDO Sanctions List, "
+             "and UN Security Council Consolidated XML) indexed locally in SQLite.",
     ),
     # U.S. DOJ Foreign Agents Registration Act (efile.fara.gov/bulk + /api/v1).
     # FARA API throttles at 5 req / 10s (HTTP 429).
@@ -252,6 +252,8 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("sec.gov", "", "sec"),
     ("sanctionslistservice.ofac.treas.gov", "", "sanctions"),
     ("webgate.ec.europa.eu", "", "sanctions"),
+    ("sanctionslist.fcdo.gov.uk", "", "sanctions"),
+    ("scsanctions.un.org", "", "sanctions"),
     ("efile.fara.gov", "", "fara"),
     ("fara.gov", "", "fara"),
     ("api.openalex.org", "", "openalex"),

@@ -644,14 +644,14 @@ def test_sanctions_alias_grouping_and_exact_vs_possible_matching(tmp_path):
     sn.index_sanctions_data(conn, "eu", eu_ents, eu_aliases)
 
     # 1. Exact match via OFAC a.k.a. alias (with legal suffix "LIMITED" stripped)
-    out1 = sn.search("Intellexa LLC", store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
+    out1 = sn.search("Intellexa LLC", lists=("ofac", "eu"), store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
     assert isinstance(out1, Hit)
     assert out1.results[0].meta["match_quality"] == "exact_match"
     assert out1.results[0].meta["primary_name"] == "INTELLEXA S.A."
     assert out1.results[0].meta["verify_note"] is None
 
     # 2. EU LogicalId grouping: 3 CSV rows for LogicalId 9001 collapse to 1 entity with 3 aliases
-    out2 = sn.search("Alyaksandr Lukashenka", store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
+    out2 = sn.search("Alyaksandr Lukashenka", lists=("ofac", "eu"), store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
     assert isinstance(out2, Hit)
     assert len(out2.results) == 1
     assert out2.results[0].meta["entity_id"] == "9001"
@@ -660,13 +660,13 @@ def test_sanctions_alias_grouping_and_exact_vs_possible_matching(tmp_path):
     assert out2.results[0].meta["programme"] == "BLR"
 
     # 3. Transliteration fuzzy match (<1.0 score -> possible_match, never exact_match)
-    out3 = sn.search("Aleksander Lukashenka", store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
+    out3 = sn.search("Aleksander Lukashenka", lists=("ofac", "eu"), store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
     assert isinstance(out3, Hit)
     assert out3.results[0].meta["match_quality"] == "possible_match"
     assert out3.results[0].meta["verify_note"] is not None
 
     # 4. --exact suppresses fuzzy possible_match and returns a scoped VerifiedAbsence
-    out4 = sn.search("Aleksander Lukashenka", exact_only=True,
+    out4 = sn.search("Aleksander Lukashenka", lists=("ofac", "eu"), exact_only=True,
                      store=s, limiter=L, cache_dir=cache_dir, use_cache=False)
     assert isinstance(out4, VerifiedAbsence)
     assert any("EXACT-MATCH ONLY" in c for c in out4.caveats)

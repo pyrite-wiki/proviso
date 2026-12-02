@@ -533,13 +533,36 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         lambda base, cycle, cache_dir, timeout=180.0: ((_ez_pas if base == "pas2" else _ez_oth), None))
 
     import proviso.sources.sanctions as sn_src
-    _ofac_csv = pathlib.Path(tempfile.mkdtemp()) / "ofac.csv"
+    _sanc_dir = pathlib.Path(tempfile.mkdtemp())
+    _ofac_csv = _sanc_dir / "ofac.csv"
     _ofac_csv.write_text('36,"AEROCARIBBEAN AIRLINES",-0-,"CUBA",-0-,-0-,-0-,-0-,-0-,-0-,-0-,-0-\n')
-    _eu_csv = pathlib.Path(tempfile.mkdtemp()) / "eu.csv"
+    _eu_csv = _sanc_dir / "eu.csv"
     _eu_csv.write_text("Entity_LogicalId;NameAlias_WholeName;Entity_Regulation_Programme\n1001;IVANOV IVAN;UKRAINE\n")
-    monkeypatch.setattr(
-        sn_src, "download_bulk_file",
-        lambda url, dest, **kw: ((_ofac_csv if "SDN.CSV" in url else _eu_csv), None))
+    _uk_csv = _sanc_dir / "uk.csv"
+    _uk_csv.write_text(
+        "Report Date: 2026-11-30\n"
+        "Unique ID,Designation Type,Regime Name,Name 6,Name 1,Name 2\n"
+        "UK0001,Entity,Russia,UNRELATED UK CORP,,\n"
+    )
+    _un_xml = _sanc_dir / "un.xml"
+    _un_xml.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<CONSOLIDATED_LIST dateGenerated="2026-11-30">'
+        "<INDIVIDUALS/><ENTITIES><ENTITY><DATAID>1</DATAID>"
+        "<FIRST_NAME>UNRELATED UN ORG</FIRST_NAME></ENTITY></ENTITIES>"
+        "</CONSOLIDATED_LIST>"
+    )
+
+    def _sanc_dl(url, dest, **kw):
+        if "SDN.CSV" in url or "ofac" in str(dest):
+            return _ofac_csv, None
+        if "UK-Sanctions-List" in url or "uk" in str(dest):
+            return _uk_csv, None
+        if "consolidated.xml" in url or "un" in str(dest):
+            return _un_xml, None
+        return _eu_csv, None
+
+    monkeypatch.setattr(sn_src, "download_bulk_file", _sanc_dl)
 
     out = call(use_cache=False)
     if label == "crossref.by_doi":

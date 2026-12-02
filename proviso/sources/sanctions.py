@@ -39,9 +39,10 @@ import sqlite3
 import time
 import unicodedata
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 from ..core.env import env_get
-from ..core.bulk import bulk_lock, bulk_root, download_bulk_file, open_index_db
+from ..core.bulk import bulk_lock, bulk_root, download_bulk_file, file_sha256, open_index_db
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta, replay_cached,
@@ -53,7 +54,30 @@ SOURCE = "sanctions"
 URLS = {
     "ofac": "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports/SDN.CSV",
     "eu": "https://webgate.ec.europa.eu/fsd/fsf/public/files/csvFullSanctionsList_1_1/content?token=dG9rZW4tMjAxNw",
+    "uk": "https://sanctionslist.fcdo.gov.uk/docs/UK-Sanctions-List.csv",
+    "un": "https://scsanctions.un.org/resources/xml/en/consolidated.xml",
 }
+ALL_LISTS: tuple[str, ...] = ("ofac", "eu", "uk", "un")
+
+
+def parse_list_selection(value: str | list[str] | tuple[str, ...] | None = "all") -> tuple[str, ...]:
+    """Parse a sanctions list selector into a canonical deduplicated tuple."""
+    if value is None:
+        return ALL_LISTS
+    if isinstance(value, str):
+        raw_tokens = [tok.strip().lower() for tok in value.split(",") if tok.strip()]
+    else:
+        raw_tokens = [str(tok).strip().lower() for tok in value if str(tok).strip()]
+    if not raw_tokens or "all" in raw_tokens:
+        return ALL_LISTS
+    bad = [tok for tok in raw_tokens if tok not in ALL_LISTS]
+    if bad:
+        raise ValueError(
+            f"Unknown sanctions list(s) {', '.join(bad)}; valid: all, {', '.join(ALL_LISTS)}"
+        )
+    chosen = set(raw_tokens)
+    return tuple(lst for lst in ALL_LISTS if lst in chosen)
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sanctions_entities (
@@ -82,7 +106,9 @@ CREATE TABLE IF NOT EXISTS sanctions_indexed_files (
     list_name TEXT PRIMARY KEY,
     indexed_at REAL NOT NULL,
     entity_count INTEGER NOT NULL,
-    alias_count INTEGER NOT NULL
+    alias_count INTEGER NOT NULL,
+    sha256 TEXT,
+    source_date TEXT
 );
 """
 
@@ -176,7 +202,18 @@ def _cache_dir() -> Path:
 
 
 def conn_for(cache_dir: Path | None = None) -> sqlite3.Connection:
-    return open_index_db(cache_dir or _cache_dir(), SCHEMA)
+    conn = open_index_db(cache_dir or _cache_dir(), SCHEMA)
+    cols = {str(r[1]).lower() for r in conn.execute("PRAGMA table_info(sanctions_indexed_files)").fetchall()}
+    altered = False
+    if "sha256" not in cols:
+        conn.execute("ALTER TABLE sanctions_indexed_files ADD COLUMN sha256 TEXT")
+        altered = True
+    if "source_date" not in cols:
+        conn.execute("ALTER TABLE sanctions_indexed_files ADD COLUMN source_date TEXT")
+        altered = True
+    if altered:
+        conn.commit()
+    return conn
 
 
 _AKA_RE = re.compile(r"a\.k\.a\.\s*'([^']+)'|f\.k\.a\.\s*'([^']+)'", re.I)
@@ -310,6 +347,274 @@ def parse_eu_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
     return entities, aliases
 
 
+_UK_REPORT_DATE_RE = re.compile(r"Report Date\s*:\s*([^\r\n,]+)", re.I)
+_XML_DANGEROUS_DECL_RE = re.compile(rb"<!\s*(?:doctype|entity)\b", re.I)
+
+
+def _extract_uk_source_date(raw_text: str) -> str:
+    for ln in raw_text.splitlines()[:5]:
+        m = _UK_REPORT_DATE_RE.search(ln)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+def _extract_un_source_date(raw_bytes: bytes | str) -> str:
+    data = raw_bytes.encode("utf-8", errors="replace") if isinstance(raw_bytes, str) else raw_bytes
+    if _XML_DANGEROUS_DECL_RE.search(data):
+        return ""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        return ""
+    return str(root.attrib.get("dateGenerated") or "").strip()
+
+
+def parse_uk_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
+    """Parse UK FCDO Consolidated Sanctions CSV into `(entities, aliases)`.
+
+    Skips preamble banner lines (such as `Report Date:...`), reconstructs
+    `Individual` full names from `Name 1..5` + `Name 6` (surname) and
+    `Entity`/`Ship` names from `Name 6`, treats `OFSI Group ID` as optional,
+    and groups primary/alias rows by `Unique ID`.
+    """
+    if not raw_text or "\x00" in raw_text:
+        raise ValueError("UK Sanctions CSV is empty or contains NUL bytes")
+    low_head = raw_text[:1024].lstrip("\ufeff\r\n\t ").lower()
+    if low_head.startswith(("<html", "<!doctype html", "<script", "<?xml")):
+        raise ValueError("UK Sanctions CSV returned HTML/XML instead of CSV")
+
+    lines = raw_text.lstrip("\ufeff").splitlines()
+    hdr_idx: int | None = None
+    for idx, ln in enumerate(lines):
+        if not ln.strip():
+            continue
+        cols = [c.strip() for c in next(csv.reader([ln]))]
+        col_set = set(cols)
+        if "Unique ID" in col_set and "Name 6" in col_set:
+            hdr_idx = idx
+            break
+    if hdr_idx is None:
+        raise ValueError("UK Sanctions CSV missing required columns `Unique ID` / `Name 6`")
+
+    reader = csv.DictReader(io.StringIO("\n".join(lines[hdr_idx:])))
+    by_id: dict[str, dict] = {}
+    aliases_by_id: dict[str, dict[str, tuple[str, int]]] = {}
+    total_rows = 0
+    valid_rows = 0
+
+    for row in reader:
+        if not row or not any((v or "").strip() for v in row.values()):
+            continue
+        total_rows += 1
+        uid = (row.get("Unique ID") or "").strip()
+        if not uid:
+            continue
+        dtype = (
+            row.get("Designation Type")
+            or row.get("Individual, Entity, Ship")
+            or row.get("Group Type")
+            or ""
+        ).strip()
+        name_parts = [(row.get(f"Name {i}") or "").strip() for i in range(1, 6)]
+        surname_or_org = (row.get("Name 6") or "").strip()
+        given = " ".join(p for p in name_parts if p)
+        if dtype.lower() == "individual" or given:
+            full_name = " ".join(p for p in (given, surname_or_org) if p).strip()
+        else:
+            full_name = surname_or_org
+        non_latin = (row.get("Name Non-Latin Script") or row.get("Non-Latin Script Name") or "").strip()
+        if not full_name and not non_latin:
+            continue
+        valid_rows += 1
+
+        name_type = (row.get("Name Type") or "").strip().lower()
+        is_primary_row = 1 if ("primary" in name_type or not name_type) else 0
+        programme = (row.get("Regime Name") or row.get("Regime") or "").strip()
+        dob_raw = (row.get("DOB") or row.get("Date of Birth") or "").strip()
+        dob_m = _DOB_YEAR_RE.search(dob_raw) or re.search(r"\b((?:19|20)\d{2})\b", dob_raw)
+        birth_year = dob_m.group(1) if dob_m else ""
+        country = (row.get("Country") or row.get("Nationality(/ies)") or "").strip()
+        ofsi_id = (row.get("OFSI Group ID") or "").strip()
+        other_info = (row.get("Other Information") or "").strip()
+        remarks_parts = [p for p in (other_info, f"OFSI Group ID: {ofsi_id}" if ofsi_id else "") if p]
+        remarks = "; ".join(remarks_parts)
+
+        ent = by_id.get(uid)
+        if ent is None:
+            ent = {
+                "list_name": "uk",
+                "entity_id": uid,
+                "primary_name": full_name or non_latin or uid,
+                "entity_type": dtype or "entity",
+                "programme": programme,
+                "birth_year": birth_year,
+                "country": country,
+                "pub_url": "https://sanctionslist.fcdo.gov.uk/",
+                "remarks": remarks,
+            }
+            by_id[uid] = ent
+            aliases_by_id[uid] = {}
+        else:
+            if is_primary_row and full_name:
+                ent["primary_name"] = full_name
+            if not ent["programme"] and programme:
+                ent["programme"] = programme
+            if not ent["birth_year"] and birth_year:
+                ent["birth_year"] = birth_year
+            if not ent["country"] and country:
+                ent["country"] = country
+            if remarks and not ent["remarks"]:
+                ent["remarks"] = remarks
+
+        for candidate in (full_name, non_latin):
+            if not candidate:
+                continue
+            norm = normalize_name(candidate)
+            if norm:
+                prev = aliases_by_id[uid].get(norm)
+                prim_flag = 1 if candidate == ent["primary_name"] else is_primary_row
+                if prev is None or prim_flag > prev[1]:
+                    aliases_by_id[uid][norm] = (candidate, prim_flag)
+
+    if not by_id or not valid_rows or (total_rows and valid_rows / total_rows < 0.5):
+        raise ValueError(f"UK Sanctions CSV shape invalid ({valid_rows}/{total_rows} valid rows)")
+
+    entities = list(by_id.values())
+    aliases = [
+        {
+            "list_name": "uk",
+            "entity_id": eid,
+            "alias_name": raw_alias,
+            "norm_name": norm,
+            "is_primary": is_prim,
+        }
+        for eid, amap in aliases_by_id.items()
+        for norm, (raw_alias, is_prim) in amap.items()
+    ]
+    return entities, aliases
+
+
+def _xml_text(elem: ET.Element | None, path: str) -> str:
+    if elem is None:
+        return ""
+    child = elem.find(path)
+    if child is None or child.text is None:
+        return ""
+    return child.text.strip()
+
+
+def parse_un_xml(raw_bytes: bytes | str) -> tuple[list[dict], list[dict]]:
+    """Parse UN Security Council `consolidated.xml` into `(entities, aliases)`.
+
+    Rejects `<!DOCTYPE` / `<!ENTITY` declarations prior to XML parsing to block
+    DTD entity expansion attacks.
+    """
+    data = raw_bytes.encode("utf-8", errors="replace") if isinstance(raw_bytes, str) else raw_bytes
+    if not data or b"\x00" in data:
+        raise ValueError("UN Consolidated XML is empty or contains NUL bytes")
+    if _XML_DANGEROUS_DECL_RE.search(data):
+        raise ValueError("UN Consolidated XML rejected unsafe DOCTYPE/ENTITY declaration")
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"UN Consolidated XML parse failed: {exc}") from exc
+
+    if root.tag.split("}")[-1].upper() != "CONSOLIDATED_LIST":
+        raise ValueError(f"UN Consolidated XML unexpected root element {root.tag!r}")
+
+    entities: list[dict] = []
+    aliases: list[dict] = []
+
+    def _ingest_node(node: ET.Element, kind: str, alias_tag: str, addr_tag: str) -> None:
+        eid = _xml_text(node, "DATAID") or _xml_text(node, "REFERENCE_NUMBER")
+        if not eid:
+            return
+        name_parts = [
+            _xml_text(node, tag)
+            for tag in ("FIRST_NAME", "SECOND_NAME", "THIRD_NAME", "FOURTH_NAME")
+        ]
+        primary_name = " ".join(p for p in name_parts if p).strip()
+        orig_script = _xml_text(node, "NAME_ORIGINAL_SCRIPT")
+        if not primary_name:
+            primary_name = orig_script
+        if not primary_name:
+            return
+
+        prog = _xml_text(node, "UN_LIST_TYPE") or _xml_text(node, "LIST_TYPE/VALUE")
+        comments = _xml_text(node, "COMMENTS1")
+        byear = ""
+        if kind == "individual":
+            for dob in node.findall("INDIVIDUAL_DATE_OF_BIRTH"):
+                cand_yr = _xml_text(dob, "YEAR") or _xml_text(dob, "DATE")
+                ym = re.search(r"\b((?:19|20)\d{2})\b", cand_yr)
+                if ym:
+                    byear = ym.group(1)
+                    break
+        country = ""
+        if kind == "individual":
+            for nat in node.findall("NATIONALITY"):
+                val = _xml_text(nat, "VALUE")
+                if val:
+                    country = val
+                    break
+        if not country:
+            for addr in node.findall(addr_tag):
+                val = _xml_text(addr, "COUNTRY")
+                if val:
+                    country = val
+                    break
+
+        entities.append({
+            "list_name": "un",
+            "entity_id": eid,
+            "primary_name": primary_name,
+            "entity_type": kind,
+            "programme": prog,
+            "birth_year": byear,
+            "country": country,
+            "pub_url": "https://main.un.org/securitycouncil/en/sanctions/un-sc-consolidated-list",
+            "remarks": comments,
+        })
+
+        seen_norms: dict[str, tuple[str, int]] = {}
+
+        def _add_alias(raw_name: str, is_prim: int) -> None:
+            norm = normalize_name(raw_name)
+            if not norm:
+                return
+            prev = seen_norms.get(norm)
+            if prev is None or is_prim > prev[1]:
+                seen_norms[norm] = (raw_name, is_prim)
+
+        _add_alias(primary_name, 1)
+        if orig_script and orig_script != primary_name:
+            _add_alias(orig_script, 0)
+        for al_el in node.findall(alias_tag):
+            al_name = _xml_text(al_el, "ALIAS_NAME")
+            if al_name:
+                _add_alias(al_name, 0)
+
+        for norm, (raw_name, is_prim) in seen_norms.items():
+            aliases.append({
+                "list_name": "un",
+                "entity_id": eid,
+                "alias_name": raw_name,
+                "norm_name": norm,
+                "is_primary": is_prim,
+            })
+
+    for ind in root.findall("./INDIVIDUALS/INDIVIDUAL"):
+        _ingest_node(ind, "individual", "INDIVIDUAL_ALIAS", "INDIVIDUAL_ADDRESS")
+    for ent in root.findall("./ENTITIES/ENTITY"):
+        _ingest_node(ent, "entity", "ENTITY_ALIAS", "ENTITY_ADDRESS")
+
+    if not entities:
+        raise ValueError("UN Consolidated XML contained 0 valid entities")
+    return entities, aliases
+
+
 def _ensure_fts_table(conn: sqlite3.Connection) -> bool:
     """Create optional SQLite FTS5 trigram pre-filter table if supported by local SQLite."""
     try:
@@ -391,14 +696,25 @@ def _fts_prefilter_aliases(
         return None
 
 
-def index_sanctions_data(conn: sqlite3.Connection, list_name: str,
-                         entities: list[dict], aliases: list[dict]) -> None:
+def index_sanctions_data(
+    conn: sqlite3.Connection,
+    list_name: str,
+    entities: list[dict],
+    aliases: list[dict],
+    *,
+    sha256: str = "",
+    source_date: str = "",
+) -> None:
     """Replace `list_name` rows in the local SQLite index atomically."""
     _ensure_fts_table(conn)
     if conn.in_transaction:
         conn.rollback()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS bulk_indexed_meta ("
+            "dataset_key TEXT PRIMARY KEY, indexed_at REAL NOT NULL, row_count INTEGER NOT NULL)"
+        )
         conn.execute("DELETE FROM sanctions_entities WHERE list_name=?", (list_name,))
         conn.execute("DELETE FROM sanctions_aliases WHERE list_name=?", (list_name,))
         conn.executemany(
@@ -421,9 +737,17 @@ def index_sanctions_data(conn: sqlite3.Connection, list_name: str,
             )
         except sqlite3.OperationalError:
             pass
+        now = time.time()
         conn.execute(
-            "INSERT OR REPLACE INTO sanctions_indexed_files VALUES (?,?,?,?)",
-            (list_name, time.time(), len(entities), len(aliases)),
+            "INSERT OR REPLACE INTO sanctions_indexed_files "
+            "(list_name, indexed_at, entity_count, alias_count, sha256, source_date) "
+            "VALUES (?,?,?,?,?,?)",
+            (list_name, now, len(entities), len(aliases), sha256 or "", source_date or ""),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO bulk_indexed_meta (dataset_key, indexed_at, row_count) "
+            "VALUES (?,?,?)",
+            (list_name, now, len(entities)),
         )
         conn.commit()
     except BaseException:
@@ -435,7 +759,7 @@ def index_sanctions_data(conn: sqlite3.Connection, list_name: str,
 def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Path,
                         limiter: Limiter, force_refresh: bool = False,
                         progress_cb=None, transport=None):
-    """Ensure `list_name` ('ofac' or 'eu') is indexed in SQLite."""
+    """Ensure `list_name` ('ofac', 'eu', 'uk', or 'un') is indexed in SQLite."""
     row = conn.execute(
         "SELECT indexed_at, entity_count FROM sanctions_indexed_files WHERE list_name=?",
         (list_name,),
@@ -459,7 +783,8 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                 source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
 
         url = URLS[list_name]
-        dest = cache_dir / "raw" / f"{list_name}.csv"
+        ext = "xml" if list_name == "un" else "csv"
+        dest = cache_dir / "raw" / f"{list_name}.{ext}"
         if transport is not None:
             path, err = download_bulk_file(
                 url, dest, source=SOURCE, query=list_name, force=force_refresh,
@@ -474,37 +799,58 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
         if err is not None:
             return False, 0.0, err
 
+        src_date = ""
         try:
-            raw_text = path.read_text(encoding="utf-8", errors="replace")
-            if list_name == "ofac":
-                entities, aliases = parse_ofac_csv(raw_text)
+            digest = file_sha256(path)
+            if list_name == "un":
+                raw_bytes = path.read_bytes()
+                entities, aliases = parse_un_xml(raw_bytes)
+                src_date = _extract_un_source_date(raw_bytes)
             else:
-                entities, aliases = parse_eu_csv(raw_text)
+                raw_text = path.read_text(encoding="utf-8", errors="replace")
+                if list_name == "ofac":
+                    entities, aliases = parse_ofac_csv(raw_text)
+                elif list_name == "uk":
+                    entities, aliases = parse_uk_csv(raw_text)
+                    src_date = _extract_uk_source_date(raw_text)
+                else:
+                    entities, aliases = parse_eu_csv(raw_text)
         except Exception as e:
             return False, 0.0, AccessBlocker(
                 query=list_name, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
                 mechanism=Blocker.SERVER_ERROR, url=url,
-                detail=f"payload shape changed on {list_name} sanctions CSV ({e}) -- NOT an absence.")
+                detail=f"payload shape changed on {list_name} sanctions feed ({e}) -- NOT an absence.")
 
         if progress_cb:
             progress_cb(f"[{SOURCE}] indexing {len(entities)} {list_name} entities...")
-        index_sanctions_data(conn, list_name, entities, aliases)
+        index_sanctions_data(conn, list_name, entities, aliases, sha256=digest, source_date=src_date)
         if progress_cb:
             progress_cb(f"[{SOURCE}] done ({list_name}: {len(entities)} entities)")
         now = time.time()
         return True, now, None
 
 
-def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
+def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
            exact_only: bool = False, threshold: float = 0.85,
            refresh: bool = False,
            store: Store | None = None, limiter: Limiter | None = None,
            cache_dir: Path | None = None, use_cache: bool = True,
            transport=None):
-    """Screen a name against OFAC SDN and EU Consolidated sanctions lists (#3)."""
+    """Screen a name against OFAC SDN, EU, UK FCDO, and UN SC sanctions lists (#3, #22)."""
     cache_dir = cache_dir or _cache_dir()
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
+
+        try:
+            req_lists = parse_list_selection(lists)
+        except ValueError as exc:
+            return AccessBlocker(
+                query=query,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "bad-option"}),
+                mechanism=Blocker.WRONG_ID_TYPE,
+                url="",
+                detail=str(exc),
+            )
 
         q_norm = normalize_name(query)
         if not q_norm:
@@ -513,12 +859,12 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
                 mechanism=Blocker.WRONG_ID_TYPE, url="",
                 detail="Query contains no alphanumeric characters after normalization. NOT an absence.")
 
-        key = cache_key(SOURCE, q_norm, lists=",".join(lists), exact=exact_only, threshold=threshold)
+        key = cache_key(SOURCE, q_norm, lists=",".join(req_lists), exact=exact_only, threshold=threshold)
         if use_cache and not refresh:
             entry = store.get_entry(key, with_meta=True)
             if entry is not None:
                 replayed = replay_cached(query, entry[0], entry[1], source=SOURCE,
-                                         searched=f"sanctions ({','.join(lists)})",
+                                         searched=f"sanctions ({','.join(req_lists)})",
                                          index_origin="own-index", meta=entry[2])
                 if replayed is not None:
                     return replayed
@@ -527,7 +873,7 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
         try:
             indexed: dict[str, float] = {}
             failed: dict[str, object] = {}
-            for lst in lists:
+            for lst in req_lists:
                 ok, ts, err = ensure_list_indexed(
                     lst, conn, cache_dir, limiter, force_refresh=refresh, transport=transport
                 )
@@ -543,7 +889,7 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
                        if not isinstance(e, RateLimited)}
             rate_limited = [f"{SOURCE}:{k}" for k, e in failed.items() if isinstance(e, RateLimited)]
             cov = Coverage(
-                queried=[f"{SOURCE}:{k}" for k in lists],
+                queried=[f"{SOURCE}:{k}" for k in req_lists],
                 responsive=[f"{SOURCE}:{k}" for k in indexed],
                 rate_limited=rate_limited,
                 errored=errored,
@@ -596,10 +942,26 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
                 best_by_entity = _score_aliases(_full_scan_aliases())
 
             now = time.time()
-            age_notes = [
-                f"{k.upper()} indexed {int(max(0, now - ts) // 3600)}h ago"
-                for k, ts in indexed.items()
-            ]
+            meta_by_list: dict[str, tuple[str, str]] = {}
+            for r_ln, r_sha, r_dt in conn.execute(
+                f"SELECT list_name, sha256, source_date FROM sanctions_indexed_files WHERE list_name IN ({placeholders})",
+                list(indexed.keys()),
+            ).fetchall():
+                meta_by_list[str(r_ln).lower()] = (str(r_sha or ""), str(r_dt or ""))
+
+            age_notes: list[str] = []
+            for k, ts in indexed.items():
+                note = f"{k.upper()} indexed {int(max(0, now - ts) // 3600)}h ago"
+                r_sha, r_dt = meta_by_list.get(k, ("", ""))
+                bits: list[str] = []
+                if r_dt:
+                    bits.append(f"date={r_dt}")
+                if r_sha:
+                    bits.append(f"sha256={r_sha[:12]}")
+                if bits:
+                    note += f" ({', '.join(bits)})"
+                age_notes.append(note)
+
             caveats = [
                 f"Local index freshness: {'; '.join(age_notes)} (pass --refresh to re-download).",
                 "Arabic, Cyrillic, and CJK names romanize inconsistently across jurisdictions; "
@@ -612,8 +974,8 @@ def search(query: str, *, lists: tuple[str, ...] = ("ofac", "eu"),
                                "matches below 1.0 are marked `possible_match` (verify BirthDate_Year and programme).")
 
             not_searched = [
-                "OFAC non-SDN lists (Sectoral Sanctions Identifications / FSE) and UN/UK national lists unless in EU Consolidated",
-                "entities subject to the OFAC 50% ownership rule that are not explicitly designated by name",
+                "OFAC non-SDN lists (Sectoral Sanctions Identifications / FSE) and BIS/DDTC export-control lists",
+                "entities subject to OFAC, UK OFSI/FCDO, or EU 50% ownership/control rules that are not explicitly designated by name",
             ]
             if failed:
                 not_searched.append("lists that failed to index: " + ", ".join(failed.keys()))

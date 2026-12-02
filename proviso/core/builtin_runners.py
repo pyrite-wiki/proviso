@@ -594,16 +594,16 @@ def _run_sanctions(
 ) -> Outcome:
     from ..sources import sanctions
 
-    lc = str(list_choice or "all").strip().lower()
-    if lc not in ("all", "ofac", "eu"):
+    try:
+        lists = sanctions.parse_list_selection(list_choice)
+    except ValueError as exc:
         return AccessBlocker(
             query=query,
             coverage=Coverage(queried=["sanctions"], errored={"sanctions": "bad-option"}),
             mechanism=Blocker.WRONG_ID_TYPE,
             url="",
-            detail=f"Unknown sanctions list_choice {lc!r}; expected 'all', 'ofac', or 'eu'",
+            detail=str(exc),
         )
-    lists = ("ofac", "eu") if lc == "all" else (lc,)
     with _transport_ctx(transport):
         return sanctions.search(
             query,
