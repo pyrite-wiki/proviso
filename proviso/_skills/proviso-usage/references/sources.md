@@ -44,6 +44,7 @@ Concise usage, epistemic limits, and real-world traps for all **30 built-in sour
 ### `courtlistener` (RECAP federal dockets & opinions; `counts: true` when quoted)
 - **Flags:** `courtlistener '"Exact Name"' --type r --court dcd`, `courtlistener --docket dcd:1:26-cv-01352 --since YYYY-MM-DD --grep REGEX`, `--cursor`, `--limit`. (`--type`: `r` dockets, `rd` documents, `o` opinions, `p` people.)
 - **Traps & rules:**
+  - **API token required:** CourtListener's v4 API rejects anonymous requests (HTTP 401 -> `AccessBlocker` `auth-required`, never an absence). Create a free account token at `https://www.courtlistener.com/sign-in/` (Profile → Developer Tools → API token) and set `COURTLISTENER_TOKEN` or save it to `~/.config/courtlistener/token` (or `$COURTLISTENER_TOKEN_FILE`).
   - Always quote multi-word entity names (`'"Acme Holdings"'`); unquoted queries tokenise and inflate `total_matches` by orders of magnitude.
   - A name match can reflect attorney-of-record appearance rather than party status — inspect roles before attributing.
   - `--docket <court>:<number>` requires the court slug because bare docket numbers collide across 94 federal districts. Any `VerifiedAbsence` from `--docket` is explicitly bounded by RECAP's `Last Updated` timestamp (crowd-sourced mirror, not real-time PACER). PDF links resolve via `storage.courtlistener.com` cleanly for `extract`.

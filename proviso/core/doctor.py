@@ -280,6 +280,16 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
             "PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA). Crossref and OpenAlex "
             "use the anonymous pool until set."
         )
+    from ..sources import courtlistener as courtlistener_mod
+    cl_token_configured = courtlistener_mod.token_configured()
+    cl_token_status = "configured" if cl_token_configured else "unset"
+    if not cl_token_configured:
+        notes.append(
+            "CourtListener's API now requires a free account token: create one at "
+            "https://www.courtlistener.com/sign-in/ (Profile → Developer Tools → API token), "
+            "then export COURTLISTENER_TOKEN or save it to ~/.config/courtlistener/token "
+            "(or $COURTLISTENER_TOKEN_FILE)."
+        )
 
     status = (
         "warn"
@@ -304,6 +314,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         "web": web_info,
         "source_keys": source_keys,
         "sec_contact": sec_contact_status,
+        "courtlistener_token": cl_token_status,
         "contact_email": {
             "configured": sec_configured,
             "source": email_src,
@@ -366,6 +377,15 @@ def format_doctor_report(report: dict[str, Any]) -> str:
     lines.append(
         "sec_contact: "
         + ("configured" if sec_contact_val == "configured" else "unset (sec disabled until set)")
+    )
+    cl_token_val = report.get("courtlistener_token")
+    lines.append(
+        "courtlistener_token: "
+        + (
+            "configured"
+            if cl_token_val == "configured"
+            else "unset (courtlistener requests will be refused)"
+        )
     )
     st = report["storage"]
     lines.append(

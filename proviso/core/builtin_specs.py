@@ -433,7 +433,7 @@ def build_builtin_specs(
             ),
             exact_match_supported=None,
             counts=True,
-            requires_key="COURTLISTENER_TOKEN (optional; ~/.config/courtlistener/token)",
+            requires_key="COURTLISTENER_TOKEN (required; free account token, or ~/.config/courtlistener/token)",
             tier=2,
             query_arg=_Q(
                 "query",

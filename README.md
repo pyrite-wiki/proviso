@@ -60,6 +60,7 @@ Verify your environment and run your first keyless queries:
 proviso doctor
 proviso --wait web "detention contract"
 proviso usaspending "GEO Group" --agency ICE --count
+# CourtListener requires a free account token (COURTLISTENER_TOKEN or ~/.config/courtlistener/token):
 proviso courtlistener '"CoreCivic"' --type r
 # SEC EDGAR requires a real contact email (no placeholder default):
 proviso config set contact-email you@example.org
@@ -191,7 +192,8 @@ proviso plugin check --all-optional
 ## Configuration & Optional Dependencies
 
 - **Contact Email (`PROVISO_CONTACT_EMAIL`):** Required for SEC EDGAR (there is no default; set via `proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or override SEC specifically with `PROVISO_SEC_UA`). Optional for Crossref and OpenAlex, which use the anonymous pool without it and the polite pool when set.
-- **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `COURTLISTENER_TOKEN` (higher RECAP limits), `SOCRATA_APP_TOKEN`.
+- **CourtListener token (required for `courtlistener`):** Free account token via `COURTLISTENER_TOKEN` or `~/.config/courtlistener/token` (or `$COURTLISTENER_TOKEN_FILE`). Create one at `https://www.courtlistener.com/sign-in/` (Profile → Developer Tools → API token).
+- **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `SOCRATA_APP_TOKEN`.
 - **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
 - **Optional Browser Escalation:** `pip install 'proviso[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
