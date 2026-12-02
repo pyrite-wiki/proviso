@@ -599,6 +599,7 @@ def test_exact_phrase_cli_mcp_and_investigate_entity_quoting(tmp_path, monkeypat
     from proviso.core import conformance as _conf
     saved = _conf.patch_fetch_targets(_fake_fetch)
     monkeypatch.setenv("PROVISO_DB", str(tmp_path / "exact_cli.db"))
+    monkeypatch.setenv("COURTLISTENER_TOKEN", "test-cl-token")
     try:
         # CLI --exact
         rc_sec = main(["--json", "sec", "Purdue Pharma", "--exact"])

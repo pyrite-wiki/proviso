@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
+from dataclasses import replace
 import difflib
 import inspect
 import re
@@ -21,7 +22,7 @@ from urllib.parse import urlsplit
 from . import extract as _extract
 from .env import RequestCancelled, as_bool as _as_bool, check_cancelled, env_get
 from .limits import Limiter
-from .registry import all_specs, disabled_optional_plugin, get_spec
+from .registry import all_specs, available_optional_plugins, disabled_optional_plugin, get_spec
 from .results import (
     AccessBlocker,
     AwaitingHuman,
@@ -31,8 +32,10 @@ from .results import (
     Hit,
     Outcome,
     RateLimited,
+    Result,
     VerifiedAbsence,
 )
+from .source import ensure_exact_phrase
 from .store import Store, open_store
 
 DEFAULT_SOURCES: tuple[str, ...] = (
@@ -47,6 +50,8 @@ DEFAULT_SOURCES: tuple[str, ...] = (
     "icij",
     "epa",
     "cfpb",
+    "courtlistener",
+    "fedreg",
 )
 
 _EIN_RE = re.compile(_extract.IDENTIFIERS["ein"])
@@ -406,13 +411,107 @@ def _normalize_domain(raw: str) -> str:
     return s
 
 
+_LEGAL_SUFFIXES: frozenset[str] = frozenset({
+    "inc",
+    "llc",
+    "corp",
+    "corporation",
+    "co",
+    "ltd",
+    "plc",
+    "lp",
+    "llp",
+})
+_DOTTED_INITIALISM_RE = re.compile(r"(?<!\w)(?:[a-z]\.){2,}")
+_NON_ALNUM_RE = re.compile(r"[^\w\s]|_")
+_CIK_QUERY_RE = re.compile(r"^(?:CIK\s*)?\d{6,10}$", re.I)
+_UEI_STRICT_RE = re.compile(r"^(?=[A-Z0-9]{12}$)(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{12}$")
+
+
+def _normalize_match_tokens(text: str) -> list[str]:
+    """Normalise an entity query or result title into comparable word tokens."""
+    s = (text or "").casefold()
+    if not s:
+        return []
+    s = _DOTTED_INITIALISM_RE.sub(lambda m: m.group(0).replace(".", ""), s)
+    s = _NON_ALNUM_RE.sub(" ", s)
+    raw_tokens = s.split()
+    if not raw_tokens:
+        return []
+    stripped = [tok for tok in raw_tokens if tok not in _LEGAL_SUFFIXES]
+    return stripped or raw_tokens
+
+
+def match_quality(query: str, title: str) -> str:
+    """Classify how well a result `title` matches `query`: 'exact', 'strong', or 'weak'.
+
+    Normalises both strings (casefold, strip punctuation, drop common legal
+    suffixes while preserving 'group', collapse whitespace):
+    - 'exact': normalised token sequences are equal;
+    - 'strong': every query token appears as a whole word in `title`, contiguously
+      and in order;
+    - 'weak': anything else.
+    """
+    q_tokens = _normalize_match_tokens(query)
+    t_tokens = _normalize_match_tokens(title)
+    if not q_tokens or not t_tokens:
+        return "weak"
+    if q_tokens == t_tokens:
+        return "exact"
+    q_len = len(q_tokens)
+    if q_len <= len(t_tokens):
+        for idx in range(len(t_tokens) - q_len + 1):
+            if t_tokens[idx : idx + q_len] == q_tokens:
+                return "strong"
+    return "weak"
+
+
+def _is_identifier_query(query: str) -> bool:
+    """Return True when `query` itself is a structured identifier (CIK, EIN, UEI, LEI, CVE, GHSA)."""
+    q = (query or "").strip()
+    if not q:
+        return False
+    if _EIN_RE.fullmatch(q) or _CIK_QUERY_RE.fullmatch(q):
+        return True
+    if _CVE_RE.fullmatch(q) or _GHSA_RE.fullmatch(q):
+        return True
+    q_up = q.upper()
+    if _LEI_RE.fullmatch(q_up) and _extract.is_valid_lei(q_up):
+        return True
+    if q == q_up and _UEI_STRICT_RE.fullmatch(q_up):
+        return True
+    return False
+
+
+def _annotate_hit_quality(
+    outcomes: dict[str, Outcome],
+    query: str,
+    *,
+    force_exact_sources: set[str] | None = None,
+    force_all_exact: bool = False,
+) -> None:
+    """Annotate every Result in every Hit outcome with `meta['match_quality']` without mutating inputs."""
+    exact_srcs = force_exact_sources or set()
+    for src, out in list(outcomes.items()):
+        if not isinstance(out, Hit):
+            continue
+        is_exact_src = force_all_exact or (src in exact_srcs)
+        annotated: list[Result] = []
+        for r in out.results:
+            qual = "exact" if is_exact_src else match_quality(query, r.title)
+            new_meta = dict(r.meta or {})
+            new_meta["match_quality"] = qual
+            annotated.append(replace(r, meta=new_meta))
+        outcomes[src] = replace(out, results=annotated)
+
+
 def extract_pivots(
     outcomes: dict[str, Outcome],
     *,
     seed_domain: str | None = None,
     seed_query: str | None = None,
 ) -> dict[str, list[str]]:
-    """Extract deduplicated entity identifiers from completed `Hit` results."""
+    """Extract deduplicated entity identifiers from exact/strong `Hit` results."""
     pivots: dict[str, list[str]] = {
         "cik": [],
         "ein": [],
@@ -435,11 +534,17 @@ def extract_pivots(
         for m in _GHSA_RE.finditer(seed_query):
             _add_unique(pivots["ghsa"], "GHSA-" + m.group(0)[5:].lower())
 
+    seed_is_id = bool(seed_query and _is_identifier_query(seed_query))
     for out in outcomes.values():
         if not isinstance(out, Hit):
             continue
         for r in out.results:
             meta = r.meta or {}
+            qual = meta.get("match_quality")
+            if qual is None and seed_query:
+                qual = "exact" if seed_is_id else match_quality(seed_query, r.title)
+            if qual is not None and qual not in ("exact", "strong"):
+                continue
             # CIK
             if meta.get("cik"):
                 _add_unique(pivots["cik"], str(meta["cik"]).zfill(10) if str(meta["cik"]).isdigit() else meta["cik"])
@@ -528,11 +633,21 @@ def _run_batch(
     limiter: Limiter,
     max_workers: int,
     on_task_done: Callable[[str, Outcome], None] | None = None,
+    query: str = "",
 ) -> dict[str, Outcome]:
     """Run independent source calls concurrently using per-thread Store handles."""
     if not tasks:
         return {}
     check_cancelled()
+
+    def _exception_blocker(name: str, exc: BaseException) -> AccessBlocker:
+        return AccessBlocker(
+            query=query,
+            mechanism=Blocker.SERVER_ERROR,
+            coverage=Coverage(queried=[name], errored={name: "exception"}),
+            detail=f"{type(exc).__name__}: {exc} -- source failed inside investigate; NOT an absence",
+        )
+
     can_parallel = (
         max_workers > 1
         and len(tasks) > 1
@@ -543,29 +658,47 @@ def _run_batch(
     if not can_parallel:
         for name, fn in tasks:
             check_cancelled()
-            out = fn(store, limiter)
+            try:
+                out = fn(store, limiter)
+            except RequestCancelled:
+                raise
+            except Exception as e:
+                out = _exception_blocker(name, e)
             check_cancelled()
             ordered[name] = out
             if on_task_done is not None:
                 on_task_done(name, out)
         return ordered
 
-    def _exec(fn: Callable[[Store, Limiter], Outcome]) -> Outcome:
+    def _exec(name: str, fn: Callable[[Store, Limiter], Outcome]) -> Outcome:
         check_cancelled()
-        with Store(store.path) as t_store:
-            t_limiter = Limiter(t_store)
-            t_limiter.wait_for_spacing = limiter.wait_for_spacing
-            t_limiter.wait_max_s = limiter.wait_max_s
-            return fn(t_store, t_limiter)
+        try:
+            with Store(store.path) as t_store:
+                t_limiter = Limiter(t_store)
+                t_limiter.wait_for_spacing = limiter.wait_for_spacing
+                t_limiter.wait_max_s = limiter.wait_max_s
+                return fn(t_store, t_limiter)
+        except RequestCancelled:
+            raise
+        except Exception as e:
+            return _exception_blocker(name, e)
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as pool:
-        futures = {pool.submit(contextvars.copy_context().run, _exec, fn): name for name, fn in tasks}
+        futures = {
+            pool.submit(contextvars.copy_context().run, _exec, name, fn): name
+            for name, fn in tasks
+        }
         try:
             for fut in as_completed(futures):
                 check_cancelled()
-                out = fut.result()
-                check_cancelled()
                 name = futures[fut]
+                try:
+                    out = fut.result()
+                except RequestCancelled:
+                    raise
+                except Exception as e:
+                    out = _exception_blocker(name, e)
+                check_cancelled()
                 ordered[name] = out
                 if on_task_done is not None:
                     on_task_done(name, out)
@@ -613,12 +746,14 @@ def run_investigation(
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
     from .bulk import fmt_duration, inspect_bulk_status
+    from ..sources import courtlistener as _courtlistener
 
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
 
         requested = list(sources) if sources else list(DEFAULT_SOURCES)
         use_exact_entity = _needs_entity_phrase_exact(query)
+        cl_token_ok = _courtlistener.token_configured()
 
         active_sources: list[str] = []
         skipped_cold_bulk: list[str] = []
@@ -627,6 +762,8 @@ def run_investigation(
         # middle of the sweep (#48).
         skip_detail: dict[str, str] = {}
         for src in requested:
+            if src == "courtlistener" and not cl_token_ok:
+                continue
             sp = get_spec(src)
             if not include_cold_bulk and sp is not None and sp.driver == "bulk":
                 st = inspect_bulk_status(src)
@@ -644,15 +781,25 @@ def run_investigation(
         primary_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = [
             (
                 src,
-                lambda s, l, src=src, src_extra=({"exact": True} if (use_exact_entity and src in _PHRASE_CAPABLE_SOURCES) else None): run_single_source(
-                    src, query, limit=limit, store=s, limiter=l, use_cache=use_cache, extra=src_extra
+                lambda s, l, src=src, src_query=(
+                    ensure_exact_phrase(query, True)
+                    if (use_exact_entity and src == "fedreg")
+                    else query
+                ), src_extra=(
+                    {"exact": True}
+                    if (use_exact_entity and src in _PHRASE_CAPABLE_SOURCES)
+                    else None
+                ): run_single_source(
+                    src, src_query, limit=limit, store=s, limiter=l, use_cache=use_cache, extra=src_extra
                 ),
             )
             for src in active_sources
         ]
         clean_domain = _normalize_domain(domain) if domain else ""
+        domain_primary_sources: set[str] = set()
         if clean_domain:
             if "crtsh" not in requested:
+                domain_primary_sources.add("crtsh")
                 primary_tasks.append((
                     "crtsh",
                     lambda s, l: run_single_source(
@@ -660,6 +807,7 @@ def run_investigation(
                     ),
                 ))
             if "wayback" not in requested:
+                domain_primary_sources.add("wayback")
                 primary_tasks.append((
                     "wayback",
                     lambda s, l: run_single_source(
@@ -681,6 +829,14 @@ def run_investigation(
             limiter=active_limiter,
             max_workers=max_workers,
             on_task_done=_on_primary if progress_cb is not None else None,
+            query=query,
+        )
+
+        _annotate_hit_quality(
+            outcomes,
+            query,
+            force_exact_sources=domain_primary_sources,
+            force_all_exact=_is_identifier_query(query),
         )
 
         pivots = extract_pivots(outcomes, seed_domain=clean_domain or None, seed_query=query)
@@ -780,10 +936,67 @@ def run_investigation(
             limiter=active_limiter,
             max_workers=max_workers,
             on_task_done=_on_pivot if progress_cb is not None else None,
+            query=query,
         )
 
+        _annotate_hit_quality(pivot_outcomes, query, force_all_exact=True)
+
+    queried_primary = set(outcomes.keys())
+    not_queried: list[dict[str, str]] = []
+    seen_nq: set[str] = set()
+    for src in skipped_cold_bulk:
+        if src not in queried_primary and src not in seen_nq:
+            not_queried.append({
+                "source": src,
+                "reason": skip_detail.get(src, COLD_BULK_DETAIL),
+            })
+            seen_nq.add(src)
+    if not cl_token_ok and "courtlistener" not in queried_primary and "courtlistener" not in seen_nq:
+        not_queried.append({
+            "source": "courtlistener",
+            "reason": "CourtListener token not configured",
+        })
+        seen_nq.add("courtlistener")
+    for sp in all_specs(include_optional=False):
+        if sp.name not in queried_primary and sp.name not in seen_nq:
+            not_queried.append({
+                "source": sp.name,
+                "reason": "not in the investigate suite",
+            })
+            seen_nq.add(sp.name)
+    for opt in available_optional_plugins():
+        opt_name = str(opt.get("name") or "").strip()
+        if not opt_name or opt.get("enabled"):
+            continue
+        if opt_name not in queried_primary and opt_name not in seen_nq:
+            not_queried.append({
+                "source": opt_name,
+                "reason": "optional pack disabled",
+            })
+            seen_nq.add(opt_name)
+
     all_outcomes: dict[str, Outcome] = {**outcomes, **pivot_outcomes}
-    hit_sources = [k for k, o in all_outcomes.items() if isinstance(o, Hit)]
+    hits_by_quality: dict[str, int] = {"exact": 0, "strong": 0, "weak": 0}
+    hit_sources: list[str] = []
+    weak_only_sources: list[str] = []
+    for k, o in all_outcomes.items():
+        if not isinstance(o, Hit):
+            continue
+        has_strong = False
+        has_weak = False
+        for r in o.results:
+            q = (r.meta or {}).get("match_quality")
+            if q in hits_by_quality:
+                hits_by_quality[q] += 1
+            if q in ("exact", "strong"):
+                has_strong = True
+            elif q == "weak":
+                has_weak = True
+        if has_strong:
+            hit_sources.append(k)
+        elif has_weak:
+            weak_only_sources.append(k)
+
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
     incomplete_sources: dict[str, dict[str, str]] = {
         k: {"type": type(o).__name__, "detail": getattr(o, "detail", "") or getattr(o, "reason", "")}
@@ -796,32 +1009,45 @@ def run_investigation(
             "detail": skip_detail.get(src, COLD_BULK_DETAIL),
         }
 
+    only_weak_matches = (not hit_sources) and bool(weak_only_sources)
+
     summary_outcome, outcome_counts = summarize_investigation_outcome(
         {k: type(o).__name__ for k, o in all_outcomes.items()},
         skipped_cold_bulk=skipped_cold_bulk,
+        weak_only_sources=weak_only_sources,
     )
 
-    return {
+    report: dict[str, Any] = {
         "outcome": summary_outcome,
         "query": query,
         "outcome_counts": outcome_counts,
+    }
+    if only_weak_matches:
+        report["only_weak_matches"] = True
+        report["outcome_note"] = "only weak matches"
+    report.update({
+        "hits_by_quality": hits_by_quality,
         "domain": clean_domain or None,
         "sources_queried": list(outcomes.keys()),
         "skipped_cold_bulk": skipped_cold_bulk,
+        "not_queried": not_queried,
         "pivots": pivots,
         "outcomes": {k: o.to_dict() for k, o in outcomes.items()},
         "pivot_outcomes": {k: o.to_dict() for k, o in pivot_outcomes.items()},
         "summary": {
             "hit_sources": hit_sources,
+            "weak_match_sources": weak_only_sources,
             "verified_absence_sources": absence_sources,
             "incomplete_sources": incomplete_sources,
             "is_complete": not incomplete_sources,
         },
-    }
+    })
+    return report
 
 
 _OUTCOME_COUNT_ORDER: tuple[str, ...] = (
     "Hit",
+    "WeakHit",
     "VerifiedAbsence",
     "AccessBlocker",
     "RateLimited",
@@ -834,19 +1060,27 @@ _OUTCOME_COUNT_ORDER: tuple[str, ...] = (
 def summarize_investigation_outcome(
     outcomes_by_source: dict[str, str],
     skipped_cold_bulk: Sequence[str] = (),
+    *,
+    weak_only_sources: Sequence[str] = (),
 ) -> tuple[str, dict[str, int]]:
     """Compute top-level summary outcome and per-outcome counts for an investigation.
 
     Rules:
-    - `Hit` if any source returned a Hit;
+    - `Hit` if any source returned an exact/strong Hit (or weak-only Hit — never
+      claim VerifiedAbsence when weak matches exist; weak-only sources are
+      counted under `WeakHit` rather than `Hit`);
     - otherwise `VerifiedAbsence` only if every queried source returned VerifiedAbsence
       (and nothing was skipped);
     - otherwise `RateLimited` if any source was rate-limited;
     - otherwise `AccessBlocker`.
     """
+    weak_set = set(weak_only_sources)
     raw_counts: dict[str, int] = {}
-    for outcome_name in outcomes_by_source.values():
-        key = outcome_name or "AccessBlocker"
+    for src, outcome_name in outcomes_by_source.items():
+        if outcome_name == "Hit" and src in weak_set:
+            key = "WeakHit"
+        else:
+            key = outcome_name or "AccessBlocker"
         raw_counts[key] = raw_counts.get(key, 0) + 1
     if skipped_cold_bulk:
         raw_counts["ColdBulkSkipped"] = raw_counts.get("ColdBulkSkipped", 0) + len(skipped_cold_bulk)
@@ -858,7 +1092,7 @@ def summarize_investigation_outcome(
         if k not in ordered_counts:
             ordered_counts[k] = v
 
-    if raw_counts.get("Hit", 0) > 0:
+    if raw_counts.get("Hit", 0) > 0 or raw_counts.get("WeakHit", 0) > 0:
         summary_outcome = "Hit"
     elif (
         bool(outcomes_by_source)
@@ -880,13 +1114,26 @@ def ensure_investigation_outcome(report: dict[str, Any]) -> tuple[str, dict[str,
     if isinstance(existing_outcome, str) and existing_outcome and isinstance(existing_counts, dict):
         return existing_outcome, existing_counts
     by_source: dict[str, str] = {}
+    weak_only: list[str] = []
     for bucket in ("outcomes", "pivot_outcomes"):
         for src, out_d in (report.get(bucket) or {}).items():
             if isinstance(out_d, dict) and out_d.get("outcome"):
-                by_source[src] = str(out_d["outcome"])
+                out_name = str(out_d["outcome"])
+                by_source[src] = out_name
+                if out_name == "Hit":
+                    rows = out_d.get("results") or []
+                    quals = [
+                        (r.get("meta") or {}).get("match_quality")
+                        for r in rows
+                        if isinstance(r, dict)
+                    ]
+                    if any(q is not None for q in quals):
+                        if not any(q in ("exact", "strong") for q in quals) and any(q == "weak" for q in quals):
+                            weak_only.append(src)
     return summarize_investigation_outcome(
         by_source,
         skipped_cold_bulk=report.get("skipped_cold_bulk") or (),
+        weak_only_sources=weak_only,
     )
 
 
@@ -898,11 +1145,18 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         f"== Investigate == {report['query']!r}",
         f"sources queried: {', '.join(report['sources_queried'])}",
     ]
+    if report.get("only_weak_matches"):
+        lines.append("note: only weak matches (no exact or strong hits; not a verified absence)")
     if report.get("skipped_cold_bulk"):
         lines.append(f"skipped cold bulk: {', '.join(report['skipped_cold_bulk'])}")
     summ = report["summary"]
+    hbq = report.get("hits_by_quality")
+    if isinstance(hbq, dict):
+        qual_bits = f" (exact: {hbq.get('exact', 0)}, strong: {hbq.get('strong', 0)}, weak: {hbq.get('weak', 0)})"
+    else:
+        qual_bits = ""
     lines.append(
-        f"hits: {len(summ['hit_sources'])}  |  verified absences: {len(summ['verified_absence_sources'])}  |  incomplete: {len(summ['incomplete_sources'])}"
+        f"hits: {len(summ['hit_sources'])}{qual_bits}  |  verified absences: {len(summ['verified_absence_sources'])}  |  incomplete: {len(summ['incomplete_sources'])}"
     )
 
     non_empty_pivots = {k: v for k, v in (report.get("pivots") or {}).items() if v}
@@ -911,11 +1165,51 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         for k, vals in non_empty_pivots.items():
             lines.append(f"  {k}: {', '.join(vals[:8])}")
 
-    if summ["hit_sources"]:
+    strong_rows_by_src: list[tuple[str, list[dict[str, Any]]]] = []
+    weak_rows_by_src: list[tuple[str, list[dict[str, Any]]]] = []
+    candidate_hit_srcs: list[str] = list(summ.get("hit_sources") or [])
+    for src in summ.get("weak_match_sources") or []:
+        if src not in candidate_hit_srcs:
+            candidate_hit_srcs.append(src)
+    for bucket in ("outcomes", "pivot_outcomes"):
+        for src, out_d in (report.get(bucket) or {}).items():
+            if isinstance(out_d, dict) and out_d.get("outcome") == "Hit" and src not in candidate_hit_srcs:
+                candidate_hit_srcs.append(src)
+
+    seen_hit_srcs: set[str] = set()
+    for src in candidate_hit_srcs:
+        if src in seen_hit_srcs:
+            continue
+        seen_hit_srcs.add(src)
+        out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+        res = out_d.get("results") or []
+        strong_items: list[dict[str, Any]] = []
+        weak_items: list[dict[str, Any]] = []
+        for item in res:
+            if not isinstance(item, dict):
+                continue
+            q = (item.get("meta") or {}).get("match_quality")
+            if q == "weak":
+                weak_items.append(item)
+            else:
+                strong_items.append(item)
+        if strong_items:
+            strong_rows_by_src.append((src, strong_items))
+        elif not res and src in (summ.get("hit_sources") or []):
+            strong_rows_by_src.append((src, []))
+        if weak_items:
+            weak_rows_by_src.append((src, weak_items))
+
+    if strong_rows_by_src:
         lines.append("\nHits:")
-        for src in summ["hit_sources"]:
-            out_d = report["outcomes"].get(src) or report["pivot_outcomes"].get(src) or {}
-            res = out_d.get("results") or []
+        for src, res in strong_rows_by_src:
+            lines.append(f"  [{src}] {len(res)} result(s)")
+            for item in res[:3]:
+                lines.append(f"    - {str(item.get('title') or '')[:100]}  ({item.get('url')})")
+
+    if weak_rows_by_src:
+        lines.append("\nPossible (weak) matches:")
+        for src, res in weak_rows_by_src:
             lines.append(f"  [{src}] {len(res)} result(s)")
             for item in res[:3]:
                 lines.append(f"    - {str(item.get('title') or '')[:100]}  ({item.get('url')})")
@@ -930,5 +1224,19 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         lines.append("\nIncomplete / blocked sources (DO NOT claim negative):")
         for src, info in summ["incomplete_sources"].items():
             lines.append(f"  [{src}] {info['type']}: {info['detail']}")
+
+    not_queried = report.get("not_queried") or []
+    if not_queried:
+        lines.append("\nNot queried:")
+        grouped: dict[str, list[str]] = {}
+        for entry in not_queried:
+            if not isinstance(entry, dict):
+                continue
+            src_name = str(entry.get("source") or "").strip()
+            reason = str(entry.get("reason") or "not queried").strip()
+            if src_name:
+                grouped.setdefault(reason, []).append(src_name)
+        for reason, srcs in grouped.items():
+            lines.append(f"  {reason}: {', '.join(srcs)}")
 
     return "\n".join(lines)

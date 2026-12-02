@@ -213,6 +213,7 @@ def test_mcp_investigate_progress_notifications_monotonic_and_no_post_cancel_lea
     """`proviso_investigate` with `progressToken` emits monotonic `notifications/progress` and stops cleanly on cancel."""
     db_path = tmp_path / "store.db"
     monkeypatch.setenv("PROVISO_DB", str(db_path))
+    monkeypatch.setenv("COURTLISTENER_TOKEN", "test-cl-token")
 
     def _fast_source(source, query, **kwargs):
         return Hit(query=query, results=[Result(source=source, title=f"{source}:{query}", url="https://example.org")])
