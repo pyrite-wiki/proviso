@@ -1,4 +1,4 @@
-# Proviso *(v0.1.0-alpha)*
+# Proviso *(v0.2.0, beta)*
 
 **Verifiable primary-record search, verbatim document extraction, and typed epistemic outcomes for researchers and AI agents.**
 
@@ -43,15 +43,14 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 ---
 
-## Quickstart (Alpha — Install from Git)
+## Quickstart
 
-> [!NOTE]
-> **Alpha status:** `proviso` is currently distributed from Git for CLI users and terminal coding agents (`Claude Code`, `Codex`, `Cursor`, `Antigravity`). Install directly with `uv` (recommended) or `pip` (Python `>=3.10`, zero API keys required for most sources):
+Install from PyPI with `uv` (recommended) or `pip` (Python `>=3.10`; zero API keys required for most sources). The PyPI distribution is **`proviso-research`** (the `proviso` name on PyPI is an unrelated project); the command it installs is `proviso`. It works as a CLI and as an MCP server for Claude Code, Codex, Cursor, and Antigravity:
 
 ```bash
+uv tool install proviso-research     # or: pipx install proviso-research / pip install proviso-research
+# development version:
 uv tool install git+https://github.com/pyrite-wiki/proviso.git
-# or from a local clone:
-git clone https://github.com/pyrite-wiki/proviso.git && cd proviso && pip install -e .
 ```
 
 Verify your environment and run your first keyless queries:
@@ -75,7 +74,7 @@ State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved f
 
 ## Agent Integration (MCP + Skills)
 
-### 1. MCP Server (`uvx proviso mcp` / `proviso-mcp`)
+### 1. MCP Server (`uvx proviso-research mcp` / `proviso-mcp`)
 
 Run `proviso` directly via `uvx` (zero manual install) or point to a global `proviso-mcp` install in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 13 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 10 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_pack_manage`, and `proviso_feedback` change local state):
 
@@ -84,7 +83,7 @@ Run `proviso` directly via `uvx` (zero manual install) or point to a global `pro
   "mcpServers": {
     "proviso": {
       "command": "uvx",
-      "args": ["proviso", "mcp"],
+      "args": ["proviso-research", "mcp"],
       "env": {
         "PROVISO_CONTACT_EMAIL": "you@example.org"
       }
@@ -93,7 +92,7 @@ Run `proviso` directly via `uvx` (zero manual install) or point to a global `pro
 }
 ```
 
-If `proviso` is already installed via `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically.
+If `proviso-research` is already installed via `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically.
 
 ### 2. Install the Agent Skill (`SKILL.md` + `references/`)
 

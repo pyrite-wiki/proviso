@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/proviso
+      url: https://pypi.org/p/proviso-research
     permissions:
       id-token: write
       contents: read
