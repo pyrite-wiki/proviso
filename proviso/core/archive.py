@@ -164,6 +164,33 @@ def _field(value) -> str:
     return str(value).replace("\t", "%09").replace("\n", "%0A").replace("\r", "%0D")
 
 
+def _write_archive_entry(
+    root: Path,
+    mfd: int,
+    data: bytes,
+    filename: str,
+    url: str,
+    method: str,
+) -> dict:
+    """Place one file under `root` and append its manifest line via already-locked `mfd`."""
+    digest = sha256_bytes(data)
+    name = safe_name(filename)
+    target, existing = _place(root, name, data, digest)
+    if target.parent != root or target.name in ("", ".", ".."):
+        raise ValueError(f"archive path escaped its root: {target}")
+    fields = [time.strftime("%Y-%m-%d %H:%M:%S"), target.name, digest,
+              str(len(data)), _field(method), _field(url)]
+    if target.name != str(filename):
+        fields.append(_field(filename).replace("\x00", "%00"))
+    line = "\t".join(fields) + "\n"
+    size = os.fstat(mfd).st_size
+    if size and os.pread(mfd, 1, size - 1) != b"\n":
+        line = "\n" + line          # a crash left a torn last line
+    os.write(mfd, line.encode("utf-8", "replace"))
+    return {"path": str(target), "name": target.name, "sha256": digest,
+            "bytes": len(data), "existing": existing}
+
+
 def archive(data: bytes, filename: str, url: str, method: str,
             archive_dir: Path | None = None) -> dict:
     """Store bytes under a SHA-256 and append a manifest line. Never overwrites.
@@ -184,31 +211,80 @@ def archive(data: bytes, filename: str, url: str, method: str,
     d = Path(archive_dir) if archive_dir is not None else default_archive_path()
     d.mkdir(parents=True, exist_ok=True)
     root = Path(os.path.realpath(d))
-    digest = sha256_bytes(data)
-    name = safe_name(filename)
 
     with _locked(root):
         # Open the manifest first: if it cannot be written, archive nothing
         # rather than leave bytes on disk that no manifest line accounts for.
         mfd = os.open(root / _names(root)[0], os.O_RDWR | os.O_APPEND | os.O_CREAT | _NOFOLLOW, 0o644)
         try:
-            target, existing = _place(root, name, data, digest)
-            if target.parent != root or target.name in ("", ".", ".."):
-                raise ValueError(f"archive path escaped its root: {target}")
-            fields = [time.strftime("%Y-%m-%d %H:%M:%S"), target.name, digest,
-                      str(len(data)), _field(method), _field(url)]
-            if target.name != str(filename):
-                fields.append(_field(filename).replace("\x00", "%00"))
-            line = "\t".join(fields) + "\n"
-            size = os.fstat(mfd).st_size
-            if size and os.pread(mfd, 1, size - 1) != b"\n":
-                line = "\n" + line          # a crash left a torn last line
-            os.write(mfd, line.encode("utf-8", "replace"))
+            rec = _write_archive_entry(root, mfd, data, filename, url, method)
             os.fsync(mfd)
         finally:
             os.close(mfd)
-    return {"path": str(target), "name": target.name, "sha256": digest,
-            "bytes": len(data), "existing": existing}
+    return rec
+
+
+def archive_capture_triple(
+    raw_bytes: bytes,
+    raw_filename: str,
+    url: str,
+    method: str,
+    *,
+    extracted_text: str | None = None,
+    screenshot_bytes: bytes | None = None,
+    archive_dir: Path | None = None,
+) -> dict:
+    """Atomically archive raw capture, extracted clean text, and optional PNG screenshot.
+
+    Links all members with `#cap=<capture_id>` in standard 6/7-column manifest rows
+    so `verify()` accounts for every file with zero unrecorded artifacts.
+    """
+    d = Path(archive_dir) if archive_dir is not None else default_archive_path()
+    d.mkdir(parents=True, exist_ok=True)
+    root = Path(os.path.realpath(d))
+    capture_id = sha256_bytes(raw_bytes)[:12]
+    stem, _ext = os.path.splitext(safe_name(raw_filename))
+
+    with _locked(root):
+        mfd = os.open(root / _names(root)[0], os.O_RDWR | os.O_APPEND | os.O_CREAT | _NOFOLLOW, 0o644)
+        try:
+            raw_rec = _write_archive_entry(
+                root, mfd, raw_bytes, raw_filename, url, f"{method}#cap={capture_id}"
+            )
+            ext_rec = None
+            if extracted_text is not None:
+                ext_rec = _write_archive_entry(
+                    root,
+                    mfd,
+                    extracted_text.encode("utf-8", errors="replace"),
+                    f"{stem}.extracted.txt",
+                    url,
+                    f"{method}:extracted#cap={capture_id}",
+                )
+            shot_rec = None
+            if screenshot_bytes:
+                shot_rec = _write_archive_entry(
+                    root,
+                    mfd,
+                    screenshot_bytes,
+                    f"{stem}.screenshot.png",
+                    url,
+                    f"{method}:screenshot#cap={capture_id}",
+                )
+            os.fsync(mfd)
+        finally:
+            os.close(mfd)
+
+    return {
+        "path": raw_rec["path"],
+        "name": raw_rec["name"],
+        "sha256": raw_rec["sha256"],
+        "bytes": raw_rec["bytes"],
+        "existing": raw_rec["existing"],
+        "capture_id": capture_id,
+        "extracted": ext_rec,
+        "screenshot": shot_rec,
+    }
 
 
 def verify(archive_dir: Path | None = None) -> dict:

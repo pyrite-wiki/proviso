@@ -1732,6 +1732,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                            f"-- the source was already small")
             print(f"raw ~{stats['raw_tokens_est']:,} tok -> extracted ~{stats['extracted_tokens_est']:,} tok "
                   f"({_delta})\n")
+            _mech = payload.get("mechanical_checks") or {}
+            if _mech.get("hidden_text_detected"):
+                print(
+                    f"  !! WARNING: stripped {_mech.get('hidden_span_count', 0)} hidden-text span(s) "
+                    f"({_mech.get('hidden_chars', 0)} chars; {', '.join(_mech.get('mechanisms') or [])})"
+                )
             if "matches" in payload and not [m for m in payload["matches"]
                                              if m["pattern"] != "__truncated__"]:
                 pats = ", ".join(repr(x) for x in (a.grep or []))

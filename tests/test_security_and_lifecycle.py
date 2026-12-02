@@ -36,8 +36,10 @@ from proviso.sources import arcgis, socrata
 
 
 def test_pyproject_drops_unused_lxml_dependency():
+    """`lxml` must remain optional (`[fast]`/`[dev]`), never in required core `dependencies`."""
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
-    assert "lxml" not in pyproject
+    deps_block = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
+    assert "lxml" not in deps_block
 
 
 def test_builtin_specs_split_and_reexported():
@@ -470,7 +472,9 @@ def test_extract_archives_remote_html_and_remote_pdf(tmp_path, monkeypatch, kit)
     assert pdf_res["outcome"] is None
     assert pdf_res["archived"]["path"].endswith(".pdf")
     v = archive_mod.verify()
-    assert v["ok"] == 2 and v["mismatched"] == [] and v["missing"] == []
+    # Both the remote HTML and remote PDF archive a linked capture pair (raw + .extracted.txt).
+    assert v["ok"] == 4 and v["entries"] == 4 and v["unrecorded"] == []
+    assert v["mismatched"] == [] and v["missing"] == []
 
 
 def test_cli_extract_missing_local_file_returns_exit_no_local_data(tmp_path, capsys):

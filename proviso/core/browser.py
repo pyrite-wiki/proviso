@@ -185,10 +185,12 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
           headless: bool = True, wait_for: str | None = None,
           store: Store | None = None, timeout_ms: int = 45000,
           allow_ungated_js: bool = False,
-          gate_context: dict[str, Any] | None = None):
+          gate_context: dict[str, Any] | None = None,
+          return_capture: bool = False):
     """Fetch a page with a real browser (or an optional CDP render backend).
 
-    Returns (html, outcome). On success outcome is None. If a human gate is on
+    Returns (html, outcome) by default, or `(html, outcome, capture_meta)` when
+    `return_capture=True`. On success outcome is None. If a human gate is on
     screen, outcome is AwaitingHuman carrying a resume token -- the pipeline
     automated to the gate and now needs a person (spec P8).
 
@@ -199,22 +201,27 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
     call. Even with `allow_ungated_js`, any page that turns out to carry a human
     challenge is refused unless the host is on `ALLOWED_HOSTS`.
     """
+    def _ret(html_val: str | None, out_val: Any, capture_meta: dict[str, Any] | None = None):
+        if return_capture:
+            return html_val, out_val, (capture_meta or {})
+        return html_val, out_val
+
     ok, why = host_allowed(url)
     from .http import _private_hosts_allowed, is_blocked_private_url
     priv_allowed = _private_hosts_allowed(False)
     if not priv_allowed:
         bad_priv, priv_reason = is_blocked_private_url(url)
         if bad_priv:
-            return None, AccessBlocker(
+            return _ret(None, AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[source], errored={source: "private-host-blocked"}),
                 mechanism=Blocker.FORBIDDEN,
                 url=url,
                 detail=f"Blocked non-public browser URL ({priv_reason})",
-            )
+            ))
     cdp_url = (env_get(CDP_ENV) or "").strip() if headless else ""
     if not ok and not (allow_ungated_js and cdp_url):
-        return None, AccessBlocker(
+        return _ret(None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: "host-not-allowed"}),
             mechanism=Blocker.FORBIDDEN, url=url,
             detail=(f"Host {(urlsplit(url).hostname or '?').lower()} is not on the "
@@ -225,15 +232,15 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                     '  echo \'{"%s": "why this is a public record"}\' '
                     "> ~/.proviso/allowed_hosts.json\n"
                     "Run `proviso hosts` to see what is currently allowed."
-                    % (urlsplit(url).hostname or "host").lower()))
+                    % (urlsplit(url).hostname or "host").lower())))
 
     try:
         from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     except ImportError:
-        return None, AccessBlocker(
+        return _ret(None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: "no-playwright"}),
             mechanism=Blocker.SERVER_ERROR, url=url,
-            detail="playwright not installed: pip install playwright && playwright install chromium")
+            detail="playwright not installed: pip install playwright && playwright install chromium"))
 
     def _attach_route_guard(pg) -> None:
         if priv_allowed or not callable(getattr(pg, "route", None)):
@@ -279,6 +286,23 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 page.wait_for_timeout(wait_ms)   # let challenges self-resolve
                 html = page.content()
                 title = page.title()
+                screenshot_bytes: bytes | None = None
+                rendered_inner_text: str | None = None
+                if return_capture:
+                    if callable(getattr(page, "screenshot", None)):
+                        try:
+                            shot = page.screenshot(type="png")
+                            if isinstance(shot, (bytes, bytearray)) and shot:
+                                screenshot_bytes = bytes(shot)
+                        except Exception:
+                            screenshot_bytes = None
+                    if callable(getattr(page, "evaluate", None)):
+                        try:
+                            itxt = page.evaluate("() => document.body ? document.body.innerText : ''")
+                            if isinstance(itxt, str):
+                                rendered_inner_text = itxt
+                        except Exception:
+                            rendered_inner_text = None
             finally:
                 if cdp_url:
                     try:
@@ -304,20 +328,20 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 f"CDP render backend at {cdp_url} is unreachable ({msg.splitlines()[0]}). "
                 f"Start it with `deploy/obscura.sh up` or unset {CDP_ENV}."
             ) from e
-        return None, AccessBlocker(
+        return _ret(None, AccessBlocker(
             query=query, coverage=Coverage(queried=[source], errored={source: "browser-error"}),
-            mechanism=Blocker.SERVER_ERROR, url=url, detail=f"{type(e).__name__}: {e}")
+            mechanism=Blocker.SERVER_ERROR, url=url, detail=f"{type(e).__name__}: {e}"))
 
     # Did a human-solvable gate survive the wait?
     if _HUMAN_GATE.search(html[:20000]) or _GATE_TITLE.search(title or ""):
         if not ok:
             # An ungated-JS render attempt hit a challenge on a non-allow-listed
             # host: never park a human gate outside ALLOWED_HOSTS.
-            return None, AccessBlocker(
+            return _ret(None, AccessBlocker(
                 query=query,
                 coverage=Coverage(queried=[source], errored={source: "challenge-on-unallowed-host"}),
                 mechanism=Blocker.TURNSTILE, url=url,
-                detail="JS render backend encountered a human challenge on a host not in ALLOWED_HOSTS.")
+                detail="JS render backend encountered a human challenge on a host not in ALLOWED_HOSTS."))
         token = ""
         req_by = (env_get("PROVISO_TASK") or "").strip()
         if store:
@@ -330,7 +354,7 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
             if gate_context is not None:
                 payload["source_context"] = dict(gate_context)
             token = store.create_job(source, "awaiting_human", payload)
-        return None, AwaitingHuman(
+        return _ret(None, AwaitingHuman(
             query=query,
             coverage=Coverage(queried=[source], errored={source: "human-gate"},
                               elapsed_ms=int((time.time() - t0) * 1000)),
@@ -342,6 +366,11 @@ def fetch(url: str, *, source: str, query: str = "", wait_ms: int = 3500,
                 f"  2. Pass the challenge.\n"
                 f"  3. Save the page, or copy what you need.\n\n"
                 f"Then: proviso gate resume {token} --file <saved.html>\n"
-                f"(Or re-run with --headed to solve it in the browser this tool opens.)"))
+                f"(Or re-run with --headed to solve it in the browser this tool opens.)")))
 
-    return html, None
+    capture_meta = (
+        {"screenshot_bytes": screenshot_bytes, "rendered_inner_text": rendered_inner_text}
+        if return_capture
+        else None
+    )
+    return _ret(html, None, capture_meta)
