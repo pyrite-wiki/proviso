@@ -456,7 +456,7 @@ _HTTP_STATUS = re.compile(r"^HTTP (\d{3})\b")
 
 #: Mechanisms that describe THIS REQUEST, not the health of the source.
 _CALLER_SIDE = {"http-404", "auth-required", "http-unexpected-status",
-                "wrong-identifier-type"}
+                "wrong-identifier-type", "usage-error"}
 
 
 def _detail_of(blocked) -> str:

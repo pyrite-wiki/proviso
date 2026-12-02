@@ -154,7 +154,7 @@ def test_mcp_hardening_options_parity_compact_and_extract_metadata(tmp_path, mon
     with Store(tmp_path / "mcp.db") as st:
         lim = Limiter(st)
 
-        # Unknown option fails closed as AccessBlocker(wrong-identifier-type)
+        # Unknown option fails closed as AccessBlocker(usage-error)
         bad_opt = mcp_server.call_mcp_tool(
             "proviso_search",
             {"source": "sec", "query": '"CoreCivic"', "options": {"bogus_flag": True}},
@@ -164,7 +164,7 @@ def test_mcp_hardening_options_parity_compact_and_extract_metadata(tmp_path, mon
         assert bad_opt["isError"] is False
         bad_data = json.loads(bad_opt["content"][0]["text"])
         assert bad_data["outcome"] == "AccessBlocker"
-        assert bad_data["mechanism"] == "wrong-identifier-type"
+        assert bad_data["mechanism"] == "usage-error"
         assert "bogus_flag" in bad_data["detail"]
 
         # Filter-only query (empty query with non-empty options) works on socrata

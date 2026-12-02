@@ -6,7 +6,9 @@ no context until invoked. Also exposes an MCP JSON-RPC 2.0 server over the same 
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
+import re
 import sys
 from dataclasses import replace
 from typing import Any
@@ -128,19 +130,24 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                 print(f"  {outcome.claim()}")
         elif isinstance(outcome, AccessBlocker):
             print(f"mechanism: {outcome.mechanism.value}")
-            print(f"url:       {outcome.url}")
-            print(f"detail:    {outcome.detail}")
-            if outcome.mechanism is Blocker.TIMEOUT:
-                print("\nNOT a negative finding, and NOT a rate limit or block -- the upstream request timed out.")
-                print("Narrow heavy queries (e.g. add --year, --from/--to, --state, or --agency) or retry.")
-            elif outcome.is_wall:
-                print("\nNOT a negative finding. Access was blocked.")
-                if outcome.escalate_to_browser:
-                    print("ESCALATABLE: a real browser session could plausibly pass this gate.")
+            if outcome.mechanism is Blocker.USAGE_ERROR:
+                print("\nNOT a negative finding, and NOT a block -- the request was invalid; nothing was searched.")
+                if outcome.detail:
+                    print(f"detail:    {outcome.detail}")
             else:
-                print("\nNOT a negative finding, and NOT a block -- the URL does not exist.")
-                print("Check the path (e.g. /about vs /about-us). On an enumerated id range,")
-                print("a 404 usually means that id was never issued or has been pruned.")
+                print(f"url:       {outcome.url}")
+                print(f"detail:    {outcome.detail}")
+                if outcome.mechanism is Blocker.TIMEOUT:
+                    print("\nNOT a negative finding, and NOT a rate limit or block -- the upstream request timed out.")
+                    print("Narrow heavy queries (e.g. add --year, --from/--to, --state, or --agency) or retry.")
+                elif outcome.is_wall:
+                    print("\nNOT a negative finding. Access was blocked.")
+                    if outcome.escalate_to_browser:
+                        print("ESCALATABLE: a real browser session could plausibly pass this gate.")
+                else:
+                    print("\nNOT a negative finding, and NOT a block -- the URL does not exist.")
+                    print("Check the path (e.g. /about vs /about-us). On an enumerated id range,")
+                    print("a 404 usually means that id was never issued or has been pruned.")
         elif isinstance(outcome, RateLimited):
             print(f"source:    {outcome.source}")
             if outcome.retry_after_s is not None and outcome.retry_after_s > 0:
@@ -175,6 +182,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                     f"({', '.join(outcome.mechanical_flags.get('mechanisms') or [])})"
                 )
             print(f"\n{outcome.instructions}")
+    if isinstance(outcome, AccessBlocker) and outcome.mechanism is Blocker.USAGE_ERROR:
+        return EXIT_USAGE
     return EXIT_BY_OUTCOME.get(type(outcome), EXIT_INTERNAL_ERROR)
 
 
@@ -459,10 +468,173 @@ def _register_source_subparser(sub: Any, sp: Any) -> None:
             )
 
 
+_CLI_JSON_ERRORS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_CLI_JSON_ERRORS", default=False
+)
+_INVALID_CHOICE_RE = re.compile(
+    r"^argument\s+(.+?):\s+invalid choice:\s+'([^']*)'\s+\(choose from\s+.+\)$",
+    re.S,
+)
+_UNRECOGNIZED_ARGS_RE = re.compile(r"^unrecognized arguments:\s+(.+)$", re.S)
+
+
+class _ProvisoArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser with concise typo suggestions and JSON usage-error output."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        head = raw[: raw.index("--")] if "--" in raw else raw
+        json_active = (
+            _CLI_JSON_ERRORS.get()
+            or ("--json" in head)
+            or bool(getattr(namespace, "json", False))
+        )
+        self._last_namespace = None
+        token = _CLI_JSON_ERRORS.set(json_active)
+        try:
+            ns, extras = super().parse_known_args(args, namespace)
+            self._last_namespace = ns
+            return ns, extras
+        finally:
+            _CLI_JSON_ERRORS.reset(token)
+
+    def error(self, message: str) -> None:
+        from .core.investigate import _close_matches
+        from .core.registry import all_specs, disabled_optional_plugin
+
+        json_mode = _CLI_JSON_ERRORS.get()
+        did_you_mean: list[str] = []
+        is_subcommand_error = False
+        clean_msg = message
+
+        sub_act = next(
+            (act for act in self._actions if isinstance(act, argparse._SubParsersAction)),
+            None,
+        )
+        m_choice = _INVALID_CHOICE_RE.match(message)
+        if m_choice:
+            arg_label, bad_val = m_choice.group(1), m_choice.group(2)
+            if sub_act is not None and not arg_label.startswith("-"):
+                is_subcommand_error = True
+                if self.prog == "proviso":
+                    disabled = disabled_optional_plugin(bad_val)
+                    if disabled is not None:
+                        pack = disabled["pack"]
+                        clean_msg = (
+                            f"{self.prog}: unknown command {bad_val!r}; it belongs to the "
+                            f"optional {pack!r} source pack, which is currently disabled. "
+                            f"Enable it with `proviso plugin enable {pack}` "
+                            f"(or set PROVISO_ENABLED_PACKS={pack})."
+                        )
+                    else:
+                        cand_set = set(sub_act.choices)
+                        cand_set.update(sp.name for sp in all_specs(include_optional=True))
+                        did_you_mean = _close_matches(bad_val, sorted(cand_set))
+                        if did_you_mean:
+                            clean_msg = (
+                                f"{self.prog}: unknown command {bad_val!r}. "
+                                f"Did you mean: {', '.join(did_you_mean)}?"
+                            )
+                            disabled_notes: list[str] = []
+                            for cand in did_you_mean:
+                                d_info = disabled_optional_plugin(cand)
+                                if d_info is not None:
+                                    d_pack = d_info["pack"]
+                                    disabled_notes.append(
+                                        f"{cand!r} belongs to the disabled optional {d_pack!r} pack "
+                                        f"(enable with `proviso plugin enable {d_pack}` "
+                                        f"or set PROVISO_ENABLED_PACKS={d_pack})"
+                                    )
+                            if disabled_notes:
+                                clean_msg += " Note: " + "; ".join(disabled_notes) + "."
+                        else:
+                            clean_msg = (
+                                f"{self.prog}: unknown command {bad_val!r}. "
+                                f"Run `{self.prog} --help` to see available commands."
+                            )
+                else:
+                    valid_sub = sorted(sub_act.choices)
+                    did_you_mean = _close_matches(bad_val, valid_sub)
+                    if did_you_mean:
+                        clean_msg = (
+                            f"{self.prog}: unknown command {bad_val!r}. "
+                            f"Did you mean: {', '.join(did_you_mean)}?"
+                        )
+                    else:
+                        clean_msg = (
+                            f"{self.prog}: unknown command {bad_val!r} "
+                            f"(valid: {', '.join(valid_sub)})."
+                        )
+            else:
+                choices: list[str] = []
+                for act in self._actions:
+                    if not act.choices:
+                        continue
+                    labels = set(act.option_strings) | {act.dest}
+                    if act.metavar:
+                        labels.add(str(act.metavar))
+                    if arg_label in labels or any(tok in labels for tok in arg_label.split("/")):
+                        choices = [str(c) for c in act.choices]
+                        break
+                if choices:
+                    did_you_mean = _close_matches(bad_val, choices)
+                    if did_you_mean:
+                        clean_msg = f"{message}. Did you mean: {', '.join(did_you_mean)}?"
+        else:
+            m_unrec = _UNRECOGNIZED_ARGS_RE.match(message)
+            if m_unrec:
+                parsers_to_check: list[argparse.ArgumentParser] = [self]
+                cur_p: argparse.ArgumentParser = self
+                ns = getattr(self, "_last_namespace", None)
+                while ns is not None:
+                    cur_sub = next(
+                        (act for act in cur_p._actions if isinstance(act, argparse._SubParsersAction)),
+                        None,
+                    )
+                    if cur_sub is None or not cur_sub.dest:
+                        break
+                    chosen = getattr(ns, cur_sub.dest, None)
+                    if chosen and chosen in cur_sub.choices:
+                        cur_p = cur_sub.choices[chosen]
+                        parsers_to_check.append(cur_p)
+                    else:
+                        break
+                known_flags: list[str] = []
+                for pr in parsers_to_check:
+                    for act in pr._actions:
+                        if act.help is argparse.SUPPRESS:
+                            continue
+                        for fl in act.option_strings:
+                            if fl.startswith("--") and fl not in known_flags:
+                                known_flags.append(fl)
+                for tok in m_unrec.group(1).split():
+                    if tok.startswith("-"):
+                        flag_name = tok.split("=", 1)[0]
+                        for cand in _close_matches(flag_name, known_flags):
+                            if cand not in did_you_mean:
+                                did_you_mean.append(cand)
+                if did_you_mean:
+                    clean_msg = f"{message}. Did you mean: {', '.join(did_you_mean)}?"
+
+        if json_mode:
+            print(json.dumps({
+                "outcome": "UsageError",
+                "mechanism": Blocker.USAGE_ERROR.value,
+                "message": clean_msg,
+                "did_you_mean": did_you_mean,
+            }, indent=2))
+            self.exit(EXIT_USAGE)
+
+        self.print_usage(sys.stderr)
+        if is_subcommand_error:
+            self.exit(EXIT_USAGE, f"{clean_msg}\n")
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {clean_msg}\n")
+
+
 def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     """Build the top-level ArgumentParser and dynamic plugin map."""
-    p = argparse.ArgumentParser(prog="proviso",
-                                description="Federated research client with typed outcomes.")
+    p = _ProvisoArgumentParser(prog="proviso",
+                               description="Federated research client with typed outcomes.")
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--no-cache", action="store_true")
@@ -474,7 +646,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                         "window, a shared 429 block or backoff) instead of returning "
                         "RateLimited; an hour/day window or session cap still "
                         "returns at once. Default 0: do not wait")
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     def _limit(sp, default=25):
         sp.add_argument("--limit", type=int, default=default,
@@ -738,16 +910,20 @@ def main(argv=None) -> int:
                 else:
                     print(msg, file=sys.stderr)
                 return EXIT_USAGE
-    a = p.parse_args(_argv)
-    from .core.env import resolve_flag_aliases
-    resolve_flag_aliases(a, (
-        ("pack", "beat_alias", "--pack", "--beat"),
-        ("packs", "beats_alias", "--packs", "--beats"),
-    ))
-    if a.wait_max < 0:
-        p.error("--wait-max must be 0 or more seconds")
-    if getattr(a, "cmd", None) == "extract" and a.max_chars is not None and a.max_chars < 0:
-        p.error("--max-chars must be 0 or more")
+    _json_err_tok = _CLI_JSON_ERRORS.set("--json" in _head)
+    try:
+        a = p.parse_args(_argv)
+        from .core.env import resolve_flag_aliases
+        resolve_flag_aliases(a, (
+            ("pack", "beat_alias", "--pack", "--beat"),
+            ("packs", "beats_alias", "--packs", "--beats"),
+        ))
+        if a.wait_max < 0:
+            p.error("--wait-max must be 0 or more seconds")
+        if getattr(a, "cmd", None) == "extract" and a.max_chars is not None and a.max_chars < 0:
+            p.error("--max-chars must be 0 or more")
+    finally:
+        _CLI_JSON_ERRORS.reset(_json_err_tok)
 
     if a.cmd == "feedback":
         # Before `Store()` below: logging friction must not open or create a store.
@@ -1112,7 +1288,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             set_pack_enabled,
         )
         from .core.conformance import check_all_sources, check_source
-        from .core.investigate import _invoke_plugin_run
+        from .core.investigate import invoke_source_spec
         if a.plugin_cmd in ("enable", "disable"):
             enable = a.plugin_cmd == "enable"
             try:
@@ -1232,8 +1408,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 ok_k, ok_v = raw_opt.split("=", 1)
                 extra_opts[ok_k.strip().replace("-", "_")] = ok_v
             return _emit(
-                _invoke_plugin_run(
-                    spec.run,
+                invoke_source_spec(
+                    spec,
                     a.query,
                     limit=a.limit or 20,
                     store=store,
