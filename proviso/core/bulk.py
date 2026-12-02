@@ -39,6 +39,8 @@ from .http import (
     _check_redirect_ssrf,
     _private_hosts_allowed,
     _validate_public_target_for_proxy,
+    SsrfGuardUnavailable,
+    client_uses_proxy,
     DEFAULT_TRANSPORT,
     Transport,
     active_transport,
@@ -572,7 +574,8 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
         if progress_cb:
             progress_cb(f"[{source}] using cached {dest.name} ({dest.stat().st_size} bytes)")
         return dest, None
-    priv_allowed = _private_hosts_allowed(source=source)
+    # No SearXNG exemption here: bulk downloads never target the SearXNG daemon.
+    priv_allowed = _private_hosts_allowed()
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:
@@ -658,7 +661,7 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
         client = get_pooled_client(allow_private=priv_allowed)
         cur_url = url
         for hop in range(11):
-            if not priv_allowed and getattr(client, "_mounts", None):
+            if not priv_allowed and client_uses_proxy(client):
                 _validate_public_target_for_proxy(cur_url)
             with client.stream("GET", cur_url, timeout=timeout,
                                headers={"User-Agent": "proviso"}) as r:
@@ -680,6 +683,11 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
                         cur_url = next_url
                         continue
                 return _consume_response(r)
+    except SsrfGuardUnavailable as e:
+        return None, AccessBlocker(
+            query=query,
+            coverage=Coverage(queried=[source], errored={source: "ssrf-guard"}),
+            mechanism=Blocker.FORBIDDEN, url=url, detail=f"Refusing to send unguarded: {e}")
     except _SsrfBlockedError as e:
         return None, AccessBlocker(
             query=query,

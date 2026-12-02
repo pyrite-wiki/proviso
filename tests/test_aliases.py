@@ -44,6 +44,7 @@ def test_every_proviso_variable_in_the_source_has_an_alias():
         "PROVISO_EXCLUSIONS_DIR",
         "PROVISO_EXCLUSIONS_URL",
         "PROVISO_SAFETY_CLASSIFIER",
+        "PROVISO_REGEX_TIMEOUT_S",
         *(f"PROVISO_{src}_MAX_AGE_S" for src in ("SANCTIONS", "FARA", "ICIJ", "FEC", "BROKERS", "EXCLUSIONS")),
     }
     assert not missing, f"no EVIDENCE_* alias decided for {sorted(missing)}"

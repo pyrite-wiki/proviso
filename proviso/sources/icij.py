@@ -50,6 +50,15 @@ from ..core.limits import Limiter
 from ..core.registry import spec_bounds
 from ..core.results import AccessBlocker, Blocker, Coverage, RateLimited, Result
 from ..core.store import Store, open_store
+from ..core.ziplimits import (DEFAULT_MEMBER_CAP, DEFAULT_TOTAL_CAP, ZipBudget, open_member,
+                              read_member)
+
+#: Caps for the streamed bulk index (#58), set far above the real Offshore
+#: Leaks release (whose download is itself capped at 500 MB compressed) so a
+#: zip bomb is refused before it fills the disk through SQLite. Hitting one is
+#: an AccessBlocker, never an absence; raise it if a genuine release ever does.
+BULK_MEMBER_CAP = 2 * 1024 * 1024 * 1024
+BULK_TOTAL_CAP = 4 * 1024 * 1024 * 1024
 
 _DEFAULT_HTTP_FETCH = fetch
 
@@ -151,8 +160,10 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
             csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
             if not csv_names:
                 raise ValueError("ICIJ zip archive contained no CSV files")
+            budget = ZipBudget(DEFAULT_TOTAL_CAP, label="ICIJ ZIP")
             for cname in csv_names:
-                text = zf.read(cname).decode("utf-8-sig", errors="replace")
+                text = read_member(zf, cname, member_cap=DEFAULT_MEMBER_CAP, budget=budget,
+                                   label="ICIJ ZIP").decode("utf-8-sig", errors="replace")
                 if "\x00" in text:
                     raise ValueError(f"ICIJ CSV entry {cname!r} contains NUL bytes")
                 try:
@@ -287,8 +298,10 @@ def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path, *,
         with conn:
             conn.execute("DELETE FROM icij_nodes")
             conn.execute("DELETE FROM icij_relationships")
+            budget = ZipBudget(BULK_TOTAL_CAP, label="ICIJ bulk ZIP")
             for cname in csv_names:
-                with zf.open(cname) as raw_fh:
+                with open_member(zf, cname, member_cap=BULK_MEMBER_CAP, budget=budget,
+                                 label="ICIJ bulk ZIP") as raw_fh:
                     text_fh = io.TextIOWrapper(raw_fh, encoding="utf-8-sig", errors="replace", newline="")
                     try:
                         reader = csv.DictReader(text_fh)

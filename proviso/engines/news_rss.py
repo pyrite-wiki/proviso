@@ -6,6 +6,7 @@ session's 200-call WebSearch budget was gone.
 """
 from __future__ import annotations
 
+import re
 from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
@@ -13,6 +14,11 @@ from ..core.limits import Limiter
 from ..core.results import Result
 from ..core.source import RecognizedEmpty, run_source
 from ..core.store import Store
+
+#: Same guard as `sources.sanctions` uses for the UN feed (#58): an RSS feed
+#: never needs a DTD, so any DOCTYPE/ENTITY declaration is refused before the
+#: parser sees it (entity-expansion "billion laughs", external entities).
+_XML_DANGEROUS_DECL_RE = re.compile(r"<!\s*(?:doctype|entity)\b", re.I)
 
 ENDPOINT = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 INDEX_ORIGIN = "google"
@@ -35,6 +41,9 @@ def _parse(body: str) -> list[Result]:
     tells you a story exists and who ran it. Get the citable URL elsewhere --
     `web` usually has the same story with a clean link.
     """
+    probe = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else (body or "")
+    if _XML_DANGEROUS_DECL_RE.search(probe):
+        raise ValueError("RSS/XML rejected: unsafe DOCTYPE/ENTITY declaration")
     try:
         root = ET.fromstring(body)
     except ET.ParseError as e:

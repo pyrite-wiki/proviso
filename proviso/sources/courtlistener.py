@@ -837,11 +837,24 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
             norm_since = _norm_date(since)
             filtered = [e for e in filtered if not e["date_filed"] or e["date_filed"] >= norm_since]
         if grep_pattern:
+            # Agent-supplied regex: bounded by one time budget across all
+            # entries (#58). A runaway pattern is a usage error, never an
+            # empty filter (which would read as "no such entry").
+            from ..core import userregex
+            rx = userregex.compile_user_pattern(grep_pattern)
             try:
-                rx = re.compile(grep_pattern, re.I)
-            except re.error:
-                rx = re.compile(re.escape(grep_pattern), re.I)
-            filtered = [e for e in filtered if rx.search(e["description"])]
+                with userregex.shared_budget():
+                    filtered = [e for e in filtered
+                                if userregex.search(rx, e["description"] or "", pattern=grep_pattern)]
+            except userregex.PatternTooExpensive as exc:
+                return AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[SOURCE], errored={SOURCE: "pattern-too-expensive"},
+                                      elapsed_ms=int((time.time() - t0) * 1000)),
+                    mechanism=Blocker.USAGE_ERROR,
+                    url=docket_url or search_url,
+                    detail=str(exc),
+                )
 
         entries_source = "docket-page" if full_entries else "recap_documents (partial)"
         probes = [Probe(
