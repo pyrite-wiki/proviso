@@ -726,12 +726,26 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         "</CONSOLIDATED_LIST>"
     )
 
+    _sanc_by_list = {
+        "ofac": _ofac_csv,
+        "eu": _eu_csv,
+        "uk": _uk_csv,
+        "un": _un_xml,
+    }
+
     def _sanc_dl(url, dest, **kw):
-        if "SDN.CSV" in url or "ofac" in str(dest):
+        # Match on the destination filename stem rather than `str(dest)`:
+        # `tempfile.mkdtemp()` parent directories randomly contain "uk" or "un"
+        # (~1% of runs), which previously misrouted EU/UN downloads to the
+        # wrong stub file and caused parse errors.
+        stem = pathlib.Path(dest).stem.lower()
+        if stem in _sanc_by_list:
+            return _sanc_by_list[stem], None
+        if "SDN.CSV" in url:
             return _ofac_csv, None
-        if "UK-Sanctions-List" in url or "uk" in str(dest):
+        if "UK-Sanctions-List" in url:
             return _uk_csv, None
-        if "consolidated.xml" in url or "un" in str(dest):
+        if "consolidated.xml" in url:
             return _un_xml, None
         return _eu_csv, None
 
