@@ -139,3 +139,59 @@ def test_mcp_resources_resolve_from_bundled_package_skills(tmp_path, monkeypatch
     assert len(contents) == 1 and contents[0]["mimeType"] == "text/markdown"
     assert "VerifiedAbsence" in contents[0]["text"]
     assert not db_path.exists()
+
+
+def _pep440_to_semver(v: str) -> str:
+    import re
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?", v)
+    assert m, f"Unsupported version format: {v!r}"
+    base, pre, num = m.groups()
+    tag = {"a": "alpha", "b": "beta", "rc": "rc"}.get(pre or "")
+    return f"{base}-{tag}.{num}" if tag else base
+
+
+def test_packaging_manifests_version_and_mcp_registry_parity():
+    """#16: pyproject, package __version__, server.json, plugin manifests, scripts, and README match."""
+    import re
+    import proviso
+    from proviso.cli import build_parser
+
+    raw_pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib
+        py_data = tomllib.loads(raw_pyproject)
+        py_ver = py_data["project"]["version"]
+        scripts = py_data["project"]["scripts"]
+    except ImportError:  # Python 3.10
+        m = re.search(r'^version\s*=\s*"([^"]+)"', raw_pyproject, re.M)
+        assert m
+        py_ver = m.group(1)
+        scripts = {
+            "proviso": "proviso.cli:cli" if 'proviso = "proviso.cli:cli"' in raw_pyproject else "",
+            "proviso-mcp": "proviso.mcp_server:main" if 'proviso-mcp = "proviso.mcp_server:main"' in raw_pyproject else "",
+        }
+
+    assert py_ver == proviso.__version__
+    expected_semver = _pep440_to_semver(proviso.__version__)
+
+    srv = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))
+    plug = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    mkt = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+
+    assert srv["version"] == expected_semver
+    assert srv["packages"][0]["version"] == expected_semver
+    assert plug["version"] == expected_semver
+    assert mkt["plugins"][0]["version"] == expected_semver
+    assert scripts["proviso"] == "proviso.cli:cli"
+    assert scripts["proviso-mcp"] == "proviso.mcp_server:main"
+
+    # server.json `packageArguments[0]` must stay a valid CLI subcommand
+    arg0 = srv["packages"][0]["packageArguments"][0]["value"]
+    assert arg0 == "mcp"
+    parser, _dyn = build_parser()
+    parsed = parser.parse_args([arg0, "--list-tools"])
+    assert parsed.cmd == "mcp" and parsed.list_tools is True
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "<!-- mcp-name: io.github.pyrite-wiki/proviso -->" in readme
+    assert "uvx" in readme and "proviso" in readme

@@ -1,0 +1,90 @@
+name: publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e '.[test,fast]'
+      - name: Verify version manifest parity
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+          import proviso
+
+          py_ver = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          assert py_ver == proviso.__version__, (py_ver, proviso.__version__)
+
+          def pep440_to_semver(v: str) -> str:
+              m = re.fullmatch(r"(\d+\.\d+\.\d+)(?:(a|b|rc)(\d+))?", v)
+              assert m, f"Unsupported version format: {v!r}"
+              base, pre, num = m.groups()
+              tag = {"a": "alpha", "b": "beta", "rc": "rc"}.get(pre or "")
+              return f"{base}-{tag}.{num}" if tag else base
+
+          expected_semver = pep440_to_semver(py_ver)
+          srv = json.loads(Path("server.json").read_text())
+          plug = json.loads(Path(".claude-plugin/plugin.json").read_text())
+          mkt = json.loads(Path(".claude-plugin/marketplace.json").read_text())
+          assert srv["version"] == expected_semver, (srv["version"], expected_semver)
+          assert srv["packages"][0]["version"] == expected_semver
+          assert plug["version"] == expected_semver
+          assert mkt["plugins"][0]["version"] == expected_semver
+
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+              assert py_ver == tag_ver, (py_ver, tag_ver)
+          PY
+      - run: python -m pytest
+      - run: python -m proviso.cli plugin check --all-optional
+      - name: Build sdist and wheel
+        run: |
+          pip install --quiet build
+          python -m build
+      - name: Smoke-test installed wheel entrypoints outside repo
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install --no-deps dist/*.whl
+          (cd /tmp && /tmp/wheel-venv/bin/proviso mcp --list-tools > /dev/null)
+          (cd /tmp && /tmp/wheel-venv/bin/proviso skill install --dir /tmp/wheel-skills)
+          test -f /tmp/wheel-skills/SKILL.md
+          test -f /tmp/wheel-skills/references/sources.md
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | (cd /tmp && /tmp/wheel-venv/bin/proviso mcp) | grep -q '"protocolVersion"'
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | (cd /tmp && /tmp/wheel-venv/bin/proviso-mcp) | grep -q '"protocolVersion"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/proviso
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

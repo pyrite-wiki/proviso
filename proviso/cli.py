@@ -1322,6 +1322,12 @@ def main(argv=None) -> int:
             res = mcp_server.call_mcp_tool(a.call, call_args)
             print(json.dumps(res, indent=2, default=str))
             return EXIT_USAGE if res.get("isError") else 0
+        if a.wait_max > 0:
+            with Store() as mcp_store:
+                mcp_lim = Limiter(mcp_store)
+                mcp_lim.wait_for_spacing = True
+                mcp_lim.wait_max_s = a.wait_max
+                return mcp_server.serve_stdio(store=mcp_store, limiter=mcp_lim)
         return mcp_server.serve_stdio()
 
     store = Store()

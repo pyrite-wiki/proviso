@@ -204,3 +204,53 @@ def test_cli_proviso_mcp_is_lazy_store_and_handles_invalid_jsonrpc(tmp_path):
     assert fb_file.is_file()
     assert by_id[4]["result"]["isError"] is True
     assert by_id[None]["error"]["code"] == -32600
+
+
+def test_proviso_mcp_subcommand_and_proviso_mcp_script_behave_identically(tmp_path):
+    """#16: `proviso mcp` and `proviso-mcp` expose identical schemas, versions, and lazy --list-tools."""
+    import proviso
+
+    env = _sub_env(tmp_path)
+    list_proc = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "mcp", "--list-tools"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert list_proc.returncode == 0, list_proc.stderr
+    assert not (tmp_path / "home" / ".proviso" / "store.db").exists()
+    listed = json.loads(list_proc.stdout)
+    assert len(listed) >= 10
+
+    payload = "\n".join([
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "proviso_doctor", "arguments": {}}}),
+    ]) + "\n"
+
+    p_cli = subprocess.run(
+        [sys.executable, "-m", "proviso.cli", "mcp"],
+        input=payload,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    p_mcp = subprocess.run(
+        [sys.executable, "-m", "proviso.mcp_server"],
+        input=payload,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_cli.returncode == 0, p_cli.stderr
+    assert p_mcp.returncode == 0, p_mcp.stderr
+
+    cli_by_id = {r["id"]: r for r in (json.loads(ln) for ln in p_cli.stdout.splitlines() if ln.strip())}
+    mcp_by_id = {r["id"]: r for r in (json.loads(ln) for ln in p_mcp.stdout.splitlines() if ln.strip())}
+    assert cli_by_id[1]["result"]["serverInfo"]["version"] == proviso.__version__
+    assert cli_by_id[1] == mcp_by_id[1]
+    assert cli_by_id[2] == mcp_by_id[2]
+    assert cli_by_id[3] == mcp_by_id[3]

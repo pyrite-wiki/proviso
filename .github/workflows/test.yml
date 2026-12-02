@@ -44,3 +44,6 @@ jobs:
           pip install --force-reinstall --no-deps dist/*.whl
           python -m proviso.cli --version
           python -m proviso.cli --json doctor > /dev/null
+          proviso mcp --list-tools > /dev/null
+          rm -rf /tmp/skill-smoke && proviso skill install --dir /tmp/skill-smoke
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n' | (cd /tmp && proviso-mcp) | grep -q '"protocolVersion"'
