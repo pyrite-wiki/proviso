@@ -120,7 +120,7 @@ def test_ecosystem_manifests_and_oss_docs_exist_and_parse():
     assert market_json["plugins"][0]["name"] == "proviso"
 
     server_json = json.loads((ROOT / "server.json").read_text())
-    assert server_json["packages"][0]["identifier"] == "proviso"
+    assert server_json["packages"][0]["identifier"] == "proviso-research"  # PyPI distribution (the "proviso" PyPI name is an unrelated project)
     assert server_json["packages"][0]["transport"]["type"] == "stdio"
 
     for doc in ("SECURITY.md", "CHANGELOG.md", "docs/architecture.md", "docs/adding-a-source.md"):
@@ -195,3 +195,15 @@ def test_packaging_manifests_version_and_mcp_registry_parity():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "<!-- mcp-name: io.github.pyrite-wiki/proviso -->" in readme
     assert "uvx" in readme and "proviso" in readme
+
+
+def test_pypi_distribution_name_and_uvx_alias():
+    """The PyPI name `proviso` belongs to an unrelated project, so we ship as `proviso-research`
+    with a same-named console script so `uvx proviso-research mcp` (server.json) resolves."""
+    import tomllib
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    proj = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    assert proj["name"] == "proviso-research"
+    assert proj["scripts"]["proviso-research"] == "proviso.cli:cli"
+    assert proj["scripts"]["proviso"] == "proviso.cli:cli"

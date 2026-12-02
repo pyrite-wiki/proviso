@@ -6,12 +6,12 @@
     "url": "https://github.com/pyrite-wiki/proviso",
     "source": "github"
   },
-  "version": "0.1.0-alpha.2",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "proviso",
-      "version": "0.1.0-alpha.2",
+      "identifier": "proviso-research",
+      "version": "0.2.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
