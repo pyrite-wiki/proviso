@@ -39,7 +39,7 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 - **Due Diligence & Compliance:** Screen counterparties, corporate LEI hierarchies, debarments, PACs, lobbying ties, and sanctions lists across `sec`, `gleif`, `exclusions` (SAM.gov Exclusions), `sanctions` (OFAC + EU + UK + UN), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
 - **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `fedreg`, `usaspending`, `samgov`, `nonprofit`, and opt-in `oscn` (`us-state-local`).
 - **Academic & Regulatory Research:** Cross-check retracted literature, grants, environmental citations, and safety recalls via `openalex`, `crossref`, `epa`, `openfda`, and `cfpb`.
-- **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
+- **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), open-source advisories/lockfiles + EPSS (`osv`), public package registries (`packages` on PyPI/npm/crates.io), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
 
 ---
 

@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 from dataclasses import dataclass, field
 import ipaddress
+import os
 from pathlib import Path
 import re
 import shutil
@@ -244,37 +245,86 @@ class _SsrfSafeNetworkBackend(httpcore.SyncBackend):
 _CLIENT_LOCK = threading.Lock()
 _POOLED_CLIENT: httpx.Client | None = None
 _PRIVATE_POOLED_CLIENT: httpx.Client | None = None
+_POOLED_ENV_SIG: tuple[str, ...] | None = None
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+
+
+def _proxy_env_sig() -> tuple[str, ...]:
+    return tuple(os.environ.get(k, "") for k in _PROXY_ENV_KEYS)
+
+
+def _validate_public_target_for_proxy(url: str) -> None:
+    """Enforce SSRF + DNS-rebinding checks before routing via a proxy mount."""
+    bad_url, why = is_blocked_private_url(url)
+    if bad_url:
+        raise _SsrfBlockedError(f"Blocked non-public URL ({why})")
+    parsed = urlsplit(str(url or "").strip())
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise _SsrfBlockedError("Blocked non-public URL (missing hostname)")
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise _SsrfBlockedError(f"Blocked non-public URL (invalid port: {exc})") from exc
+    port = parsed_port or (443 if (parsed.scheme or "").lower() == "https" else 80)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        _resolve_public_ips(host, port)
 
 
 def _build_pooled_client(*, ssrf_guard: bool) -> httpx.Client:
-    transport = httpx.HTTPTransport(
-        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
-    )
-    if ssrf_guard:
-        transport._pool = httpcore.ConnectionPool(
+    limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
+    client = httpx.Client(limits=limits, follow_redirects=False)
+    if ssrf_guard and isinstance(getattr(client, "_transport", None), httpx.HTTPTransport):
+        client._transport._pool = httpcore.ConnectionPool(
             ssl_context=httpx.create_ssl_context(),
             max_connections=20,
             max_keepalive_connections=10,
             network_backend=_SsrfSafeNetworkBackend(),
         )
-    return httpx.Client(transport=transport, follow_redirects=False)
+    return client
 
 
 def get_pooled_client(*, allow_private: bool = False) -> httpx.Client:
     """Return a shared, connection-pooled `httpx.Client` (SSRF-pinned by default)."""
-    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT
+    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT, _POOLED_ENV_SIG
     with _CLIENT_LOCK:
+        cur_sig = _proxy_env_sig()
+        if _POOLED_ENV_SIG is not None and cur_sig != _POOLED_ENV_SIG:
+            for c in (_POOLED_CLIENT, _PRIVATE_POOLED_CLIENT):
+                if c is not None and not c.is_closed:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+            _POOLED_CLIENT = None
+            _PRIVATE_POOLED_CLIENT = None
+            _POOLED_ENV_SIG = None
         if allow_private:
             if _PRIVATE_POOLED_CLIENT is None or _PRIVATE_POOLED_CLIENT.is_closed:
                 _PRIVATE_POOLED_CLIENT = _build_pooled_client(ssrf_guard=False)
+                _POOLED_ENV_SIG = cur_sig
             return _PRIVATE_POOLED_CLIENT
         if _POOLED_CLIENT is None or _POOLED_CLIENT.is_closed:
             _POOLED_CLIENT = _build_pooled_client(ssrf_guard=True)
+            _POOLED_ENV_SIG = cur_sig
         return _POOLED_CLIENT
 
 
 def _close_pooled_clients() -> None:
-    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT
+    global _POOLED_CLIENT, _PRIVATE_POOLED_CLIENT, _POOLED_ENV_SIG
     for c in (_POOLED_CLIENT, _PRIVATE_POOLED_CLIENT):
         if c is not None and not c.is_closed:
             try:
@@ -283,6 +333,7 @@ def _close_pooled_clients() -> None:
                 pass
     _POOLED_CLIENT = None
     _PRIVATE_POOLED_CLIENT = None
+    _POOLED_ENV_SIG = None
 
 
 atexit.register(_close_pooled_clients)
@@ -334,6 +385,8 @@ def _stream_request(
 
     for hop in range(max_redirects + 1):
         check_cancelled()
+        if not allow_private and getattr(client, "_mounts", None):
+            _validate_public_target_for_proxy(cur_url)
         req_kwargs: dict[str, Any] = {"headers": cur_headers, "timeout": timeout}
         if cur_json is not None and cur_method == "POST":
             req_kwargs["json"] = cur_json
@@ -711,26 +764,40 @@ def _curl_verified_fetch(url: str, hdrs: dict, timeout: float, *, binary: bool =
         if proc.returncode != 0:
             return None
         raw_out = proc.stdout
-        sep = raw_out.find(b"\r\n\r\n")
-        sep_len = 4
-        if sep < 0:
-            sep = raw_out.find(b"\n\n")
-            sep_len = 2
-        if sep < 0:
-            return None
-        hdr_block = raw_out[:sep].decode("iso-8859-1", errors="replace").splitlines()
-        body_bytes = raw_out[sep + sep_len:]
+        hdr_block: list[str] = []
+        body_bytes = b""
+        status = 0
+        for _ in range(5):
+            sep_rn = raw_out.find(b"\r\n\r\n")
+            sep_n = raw_out.find(b"\n\n")
+            if sep_rn >= 0 and (sep_n < 0 or sep_rn < sep_n):
+                sep, sep_len = sep_rn, 4
+            elif sep_n >= 0:
+                sep, sep_len = sep_n, 2
+            else:
+                return None
+            hdr_block = raw_out[:sep].decode("iso-8859-1", errors="replace").splitlines()
+            body_bytes = raw_out[sep + sep_len:]
+            if not hdr_block:
+                return None
+            status_parts = hdr_block[0].split(None, 2)
+            try:
+                status = int(status_parts[1])
+            except (IndexError, ValueError):
+                return None
+            is_intermediate = (
+                (100 <= status < 200)
+                or (status == 200 and "connection established" in hdr_block[0].lower())
+            )
+            trimmed_body = body_bytes.lstrip(b"\r\n")
+            if is_intermediate and trimmed_body.startswith(b"HTTP/"):
+                raw_out = trimmed_body
+                continue
+            break
         if len(body_bytes) > max_bytes:
             raise _ResponseTooLargeError(
                 f"Response size ({len(body_bytes)} bytes) exceeds {max_bytes // (1024 * 1024)} MB safety cap"
             )
-        if not hdr_block:
-            return None
-        status_parts = hdr_block[0].split(None, 2)
-        try:
-            status = int(status_parts[1])
-        except (IndexError, ValueError):
-            return None
         resp_hdrs: dict[str, str] = {}
         for ln in hdr_block[1:]:
             if ":" in ln:

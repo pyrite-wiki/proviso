@@ -1099,3 +1099,72 @@ def _run_exclusions(
             cache_dir=_cache_dir_opt(cache_dir),
             use_cache=use_cache,
         )
+
+
+def _run_packages(
+    query: str = "",
+    *,
+    registry: str | None = None,
+    ecosystem: str | None = None,
+    limit: int = 10,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import packages
+
+    reg = registry if registry not in (None, "") else ecosystem
+    cap = max(1, int(limit or 10))
+    with _transport_ctx(transport):
+        return packages.search(
+            query,
+            registry=reg,
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )
+
+
+def _run_osv(
+    query: str = "",
+    *,
+    ecosystem: str | None = None,
+    registry: str | None = None,
+    version: str | None = None,
+    vuln_id: str | None = None,
+    id: str | None = None,
+    lockfile: str | None = None,
+    no_epss: Any = None,
+    epss: Any = None,
+    limit: int = 25,
+    store: Any = None,
+    limiter: Any = None,
+    use_cache: bool = True,
+    transport: Any = None,
+) -> Outcome:
+    from ..sources import osv
+
+    eco = ecosystem if ecosystem not in (None, "") else registry
+    adv_id = vuln_id if vuln_id not in (None, "") else id
+    if no_epss is not None and _as_bool(no_epss, False):
+        use_epss = False
+    elif epss is not None:
+        use_epss = _as_bool(epss, True)
+    else:
+        use_epss = True
+    cap = max(1, int(limit or 25))
+    with _transport_ctx(transport):
+        return osv.search(
+            query,
+            ecosystem=eco,
+            version=version,
+            vuln_id=adv_id,
+            lockfile=lockfile,
+            epss=use_epss,
+            limit=cap,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+        )

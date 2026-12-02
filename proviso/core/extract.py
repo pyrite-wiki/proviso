@@ -476,6 +476,7 @@ IDENTIFIERS = {
                       r"|\b\d+\s+O\.S\.\s*§*\s*\d+\b",
     "naics_psc":      r"\bNAICS\s*:?\s*\d{6}\b|\bPSC\s*:?\s*[A-Z]\d{3}\b",
     "cve":            r"\bCVE-\d{4}-\d{4,7}\b",
+    "ghsa":           r"\bGHSA-[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}-[a-zA-Z0-9]{4}\b",
     "orcid":          r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b",
     # ISO 17442 20-char Legal Entity Identifier (checksum-filtered inside `identifiers()`).
     "lei":            r"\b(?=[0-9A-Z]{18}\d{2}\b)(?=[0-9A-Z]*[A-Z])[0-9A-Z]{18}\d{2}\b",
