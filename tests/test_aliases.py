@@ -154,12 +154,16 @@ def test_beat_flag_on_sources_and_beats_on_sources(capsys):
 
 def test_beat_flag_on_plugin_init(tmp_path):
     """Subprocess: `plugin init` registers a plugin, which would leak into this process."""
-    import os
     import subprocess
     import sys
+    from _env import clean_subprocess_env
     out_dir = tmp_path / "plugins"
-    env = {**os.environ, "HOME": str(tmp_path), "PROVISO_DB": str(tmp_path / "s.db"),
-           "PROVISO_ARCHIVE": str(tmp_path / "ar")}
+    env = clean_subprocess_env(
+        tmp_path,
+        HOME=str(tmp_path),
+        PROVISO_DB=str(tmp_path / "s.db"),
+        PROVISO_ARCHIVE=str(tmp_path / "ar"),
+    )
     root = str(Path(proviso.__file__).resolve().parent.parent)
     r = subprocess.run(
         [sys.executable, "-m", "proviso.cli", "plugin", "init", "mysrc", "--driver", "rest",
@@ -306,15 +310,19 @@ def test_all_specs_beat_keyword(capsys):
 
 def test_scaffold_manifest_beat_keyword(tmp_path):
     """Subprocess: scaffolding registers a plugin, which would leak into this process."""
-    import os
     import subprocess
     import sys
+    from _env import clean_subprocess_env
     code = (
         "from proviso.core.registry import scaffold_manifest;"
         f"p = scaffold_manifest('scaf', driver='rest', endpoint='https://example.com/api',"
         f" beat='mypack', target_dir={str(tmp_path)!r}); print(p)")
-    env = {**os.environ, "HOME": str(tmp_path), "PROVISO_DB": str(tmp_path / "s.db"),
-           "PROVISO_ARCHIVE": str(tmp_path / "ar")}
+    env = clean_subprocess_env(
+        tmp_path,
+        HOME=str(tmp_path),
+        PROVISO_DB=str(tmp_path / "s.db"),
+        PROVISO_ARCHIVE=str(tmp_path / "ar"),
+    )
     root = str(Path(proviso.__file__).resolve().parent.parent)
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=root)
     assert r.returncode == 0, r.stderr

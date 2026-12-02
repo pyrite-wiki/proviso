@@ -231,8 +231,10 @@ WORKER = textwrap.dedent("""
 
 
 def test_many_processes_lose_no_entries_and_tear_no_lines(tmp_path):
+    from _env import clean_subprocess_env
+
     d, workers, rounds = tmp_path / "archive", 12, 15
-    env = {**os.environ, "PYTHONPATH": str(ROOT), "PROVISO_ARCHIVE": str(tmp_path / "unused")}
+    env = clean_subprocess_env(tmp_path, PYTHONPATH=str(ROOT), PROVISO_ARCHIVE=str(tmp_path / "unused"))
     procs = [subprocess.Popen([sys.executable, "-c", WORKER, str(d), str(w), str(rounds)],
                               env=env, stderr=subprocess.PIPE) for w in range(workers)]
     for p in procs:

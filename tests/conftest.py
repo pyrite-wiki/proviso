@@ -15,10 +15,55 @@ the two tests that assert on spacing itself opt out with @pytest.mark.real_spaci
 from __future__ import annotations
 
 from dataclasses import replace
+import ipaddress
+import socket
 
 import pytest
 
 import proviso.core.limits as limits_mod
+
+_AF_UNIX = getattr(socket, "AF_UNIX", None)
+
+
+def _is_loopback_host(host: object) -> bool:
+    """Return True only for literal loopback IPs (127.0.0.0/8, ::1) or 'localhost'.
+
+    Never performs DNS resolution: any other hostname is treated as non-loopback.
+    """
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="replace")
+    if not isinstance(host, str):
+        return False
+    raw = host.strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    if raw.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_loopback
+    return False
+
+
+def _format_address(address: object) -> str:
+    if isinstance(address, tuple) and len(address) >= 2:
+        return f"{address[0]}:{address[1]}"
+    return repr(address)
+
+
+def _check_connect_target(sock: socket.socket | None, address: object) -> None:
+    if sock is not None and _AF_UNIX is not None and sock.family == _AF_UNIX:
+        return
+    if isinstance(address, tuple) and len(address) >= 1 and _is_loopback_host(address[0]):
+        return
+    raise RuntimeError(
+        f"test attempted a real network connection to {_format_address(address)}"
+    )
 
 
 def pytest_configure(config):
@@ -26,6 +71,41 @@ def pytest_configure(config):
         "markers",
         "real_spacing: keep min_interval_s as configured (for tests that "
         "assert on the spacing policy itself)")
+    config.addinivalue_line(
+        "markers",
+        "allow_network: allow real outbound network connections (opt out of "
+        "the autouse socket guard)")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch, request):
+    """Block outbound connections to non-loopback addresses unless opted out."""
+    if request.node.get_closest_marker("allow_network"):
+        return
+
+    orig_connect = socket.socket.connect
+    orig_connect_ex = socket.socket.connect_ex
+    orig_create_connection = socket.create_connection
+
+    def _guarded_connect(self, address):
+        _check_connect_target(self, address)
+        return orig_connect(self, address)
+
+    def _guarded_connect_ex(self, address):
+        _check_connect_target(self, address)
+        return orig_connect_ex(self, address)
+
+    def _guarded_create_connection(address, *args, **kwargs):
+        _check_connect_target(None, address)
+        return orig_create_connection(address, *args, **kwargs)
+
+    _guarded_connect._proviso_socket_guard = True
+    _guarded_connect_ex._proviso_socket_guard = True
+    _guarded_create_connection._proviso_socket_guard = True
+
+    monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _guarded_connect_ex)
+    monkeypatch.setattr(socket, "create_connection", _guarded_create_connection)
 
 
 @pytest.fixture(autouse=True)
