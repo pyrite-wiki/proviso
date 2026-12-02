@@ -200,6 +200,7 @@ proviso plugin check --all-optional
 
 - **[docs/architecture.md](docs/architecture.md):** Epistemic contract, `ASKED`/`counts` guarantees, SQLite atomic rate limiter, SSRF/DNS-rebinding transport, `extract` internals, and human-in-the-loop gates.
 - **[docs/feedback.md](docs/feedback.md):** Logging usability friction privately (`FEEDBACK.local.md`, `proviso feedback`) and reporting it publicly, redacted.
+- **[docs/coming-from-evidence-search.md](docs/coming-from-evidence-search.md):** Switching from evidence-search: legacy store fallback, `proviso store migrate`, and the old names that still work.
 - **[docs/adding-a-source.md](docs/adding-a-source.md):** Declarative Socrata/ArcGIS/REST plugins, `--discover`, Python entry points (`proviso.plugin_api`), and 6-point conformance testing.
 - **[SECURITY.md](SECURITY.md):** Vulnerability reporting and SSRF/sandbox threat model.
 - **[CHANGELOG.md](CHANGELOG.md):** Release history.

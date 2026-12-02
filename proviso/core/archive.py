@@ -13,27 +13,39 @@ import secrets
 import time
 from pathlib import Path
 
-from .store import _resolve
+from .store import _resolve, announce_legacy, check_store_aliases, resolve_location
 
 try:
     import fcntl
 except ImportError:          # not POSIX: no advisory lock, link() still refuses to replace
     fcntl = None
 
-#: Where retrieved documents land. Override with PROVISO_ARCHIVE.
+#: Where retrieved documents land. Override with PROVISO_ARCHIVE. A legacy
+#: evidence-search archive is used in place when it is the only one; see
+#: store.resolve_location.
 _INITIAL_DEFAULT_ARCHIVE = _resolve("PROVISO_ARCHIVE", "archive")
 DEFAULT_ARCHIVE = _INITIAL_DEFAULT_ARCHIVE
 MANIFEST = "MANIFEST-proviso.txt"
+LEGACY_MANIFEST = "MANIFEST-evidence-search.txt"
 
 
-def default_archive_path() -> Path:
-    """Resolve the active archive directory dynamically while honoring monkeypatches."""
-    explicit = os.environ.get("PROVISO_ARCHIVE")
-    if explicit:
-        return Path(explicit)
+def archive_location():
+    """The active archive location and why, honouring monkeypatched DEFAULT_ARCHIVE."""
+    from .store import Location
+    if os.environ.get("PROVISO_ARCHIVE"):
+        return resolve_location("PROVISO_ARCHIVE", "archive")
     if DEFAULT_ARCHIVE != _INITIAL_DEFAULT_ARCHIVE:
-        return Path(DEFAULT_ARCHIVE)
-    return _resolve("PROVISO_ARCHIVE", "archive")
+        return Location(Path(DEFAULT_ARCHIVE), "DEFAULT_ARCHIVE override")
+    return resolve_location("PROVISO_ARCHIVE", "archive")
+
+
+def default_archive_path(announce: bool = True) -> Path:
+    """Resolve the active archive directory dynamically while honoring monkeypatches."""
+    loc = archive_location()
+    if announce:
+        check_store_aliases("PROVISO_ARCHIVE", loc)
+        announce_legacy(loc)
+    return loc.path
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -43,8 +55,24 @@ def sha256_bytes(data: bytes) -> str:
 #: Serialises check-place-append across processes. Dot-prefixed, so no archived
 #: document can take its name (leading dots are stripped from filenames).
 LOCK = ".MANIFEST-proviso.lock"
+LEGACY_LOCK = ".MANIFEST-evidence-search.lock"
 _MAX_NAME = 180     # bytes; leaves room for ".<sha256>" inside a 255-byte component
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _names(root: Path) -> tuple[str, str]:
+    """(manifest, lock) names for an archive directory.
+
+    An archive that evidence-search wrote has `MANIFEST-evidence-search.txt`.
+    Proviso keeps appending to that file rather than start a second manifest
+    beside it: two manifests would split one provenance chain, and `verify`
+    would report every earlier file as unrecorded. The lock name follows the
+    manifest so an old and a new process still exclude each other.
+    """
+    if (not os.path.lexists(root / MANIFEST)
+            and os.path.lexists(root / LEGACY_MANIFEST)):
+        return LEGACY_MANIFEST, LEGACY_LOCK
+    return MANIFEST, LOCK
 
 
 def safe_name(filename: str) -> str:
@@ -59,7 +87,7 @@ def safe_name(filename: str) -> str:
     s = "".join("_" if (c in "/\\" or ord(c) < 32 or ord(c) == 127) else c
                 for c in str(filename))
     s = s.lstrip(". ").rstrip() or "unnamed"
-    if s == MANIFEST:
+    if s in (MANIFEST, LEGACY_MANIFEST):
         s = "_" + s
     if len(s.encode()) > _MAX_NAME:
         stem, ext = os.path.splitext(s)
@@ -90,7 +118,7 @@ def _locked(root: Path):
     if fcntl is None:
         yield
         return
-    fd = os.open(root / LOCK, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o644)
+    fd = os.open(root / _names(root)[1], os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -162,7 +190,7 @@ def archive(data: bytes, filename: str, url: str, method: str,
     with _locked(root):
         # Open the manifest first: if it cannot be written, archive nothing
         # rather than leave bytes on disk that no manifest line accounts for.
-        mfd = os.open(root / MANIFEST, os.O_RDWR | os.O_APPEND | os.O_CREAT | _NOFOLLOW, 0o644)
+        mfd = os.open(root / _names(root)[0], os.O_RDWR | os.O_APPEND | os.O_CREAT | _NOFOLLOW, 0o644)
         try:
             target, existing = _place(root, name, data, digest)
             if target.parent != root or target.name in ("", ".", ".."):
@@ -198,7 +226,7 @@ def verify(archive_dir: Path | None = None) -> dict:
     rep = {"archive": str(root), "entries": 0, "ok": 0, "malformed": 0,
            "missing": [], "mismatched": [], "unrecorded": []}
     try:
-        text = (root / MANIFEST).read_text(errors="replace")
+        text = (root / _names(root)[0]).read_text(errors="replace")
     except OSError:
         text = ""
     seen: dict[str, str | None] = {}
@@ -224,7 +252,8 @@ def verify(archive_dir: Path | None = None) -> dict:
     if root.is_dir():
         rep["unrecorded"] = sorted(
             n for n in os.listdir(root)
-            if n not in seen and n != MANIFEST and not n.startswith("."))
+            if n not in seen and n not in (MANIFEST, LEGACY_MANIFEST)
+            and not n.startswith("."))
     return rep
 
 

@@ -17,16 +17,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .env import env_get
 from .. import __version__, build_commit
 from ..engines import web as _web
-from .archive import default_archive_path
+from .archive import archive_location
 from . import archive as _archive
 from . import gates as _gates
 from .browser import CDP_ENV, load_user_hosts
 from .bulk import bulk_root
 from .limits import LimitsConfigError, load_overrides
 from .registry import all_specs, available_optional_plugins, plugin_load_errors, plugins_dir
-from .store import Store, default_db_path
+from .store import Store, db_location
 
 _KNOWN_KEY_VARS = (
     "BRAVE_API_KEY",
@@ -49,7 +50,7 @@ _BULK_SOURCES = (
 
 
 def _env_set(name: str) -> bool:
-    return bool((os.environ.get(name) or "").strip())
+    return bool((env_get(name) or "").strip())
 
 
 def _read_db_summary_ro(db_path: Path, store: Store | None) -> tuple[list[dict], list[dict]]:
@@ -128,12 +129,12 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         if not item.get("enabled")
     ]
 
-    db_path = (
-        Path(store.path)
-        if store is not None and str(store.path) != ":memory:"
-        else default_db_path()
-    )
-    archive_dir = default_archive_path()
+    explicit_store = store is not None and str(store.path) != ":memory:"
+    db_loc = db_location()
+    db_path = Path(store.path) if explicit_store else db_loc.path
+    db_why = "store passed by the caller" if explicit_store else db_loc.why
+    archive_loc = archive_location()
+    archive_dir = archive_loc.path
     plug_dir = plugins_dir()
 
     db_exists = db_path.exists()
@@ -162,7 +163,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     for src, env_vars in _BULK_SOURCES:
         chosen = env_vars[0]
         for ev in env_vars:
-            if (os.environ.get(ev) or "").strip():
+            if (env_get(ev) or "").strip():
                 chosen = ev
                 break
         root = bulk_root(src, chosen)
@@ -233,6 +234,11 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         notes.append(
             f"SQLite store is {db_bytes // (1024 * 1024)} MB; run `proviso store prune` to reclaim expired cache and call rows."
         )
+    if (db_loc.legacy and not explicit_store) or archive_loc.legacy:
+        notes.append(
+            "Using a legacy evidence-search store in place (nothing at ~/.proviso); "
+            "legacy store support is removed in 0.3.0. Run `proviso store migrate --dry-run`, then `proviso store migrate`, to copy it."
+        )
     if not _env_set("PROVISO_CONTACT_EMAIL") and not _env_set("PROVISO_SEC_UA"):
         notes.append(
             "Set PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA) to your own contact address "
@@ -263,6 +269,10 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         "source_keys": source_keys,
         "storage": {
             "db_path": str(db_path),
+            "db_why": db_why,
+            "db_legacy": db_loc.legacy and not explicit_store,
+            "archive_why": archive_loc.why,
+            "archive_legacy": archive_loc.legacy,
             "db_exists": db_exists,
             "db_bytes": db_bytes,
             "archive_dir": str(archive_dir),
@@ -314,6 +324,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"db:       {st['db_path']} "
         + (f"({st['db_bytes']} bytes)" if st["db_exists"] else "(not yet initialized)")
     )
+    lines.append(f"  in use: {st['db_why']}")
     ah = report["archive_health"]
     lines.append(
         f"archive:  {st['archive_dir']} "
@@ -324,6 +335,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             else "(not yet created)"
         )
     )
+    lines.append(f"  in use: {st['archive_why']}")
     bins = ", ".join(
         f"{k}={'ok' if v else 'missing'}" for k, v in report["binaries"].items()
     )

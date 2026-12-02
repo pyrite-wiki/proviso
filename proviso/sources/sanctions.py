@@ -40,6 +40,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+from ..core.env import env_get
 from ..core.bulk import bulk_lock, bulk_root, download_bulk_file, open_index_db
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
@@ -169,7 +170,7 @@ def similarity_score(query_norm: str, target_norm: str) -> float:
 
 
 def _cache_dir() -> Path:
-    if (os.environ.get("PROVISO_SANCTIONS_CACHE") or "").strip():
+    if (env_get("PROVISO_SANCTIONS_CACHE") or "").strip():
         return bulk_root(SOURCE, "PROVISO_SANCTIONS_CACHE")
     return bulk_root(SOURCE, "PROVISO_SANCTIONS_DIR")
 

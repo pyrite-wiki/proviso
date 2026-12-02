@@ -789,7 +789,9 @@ def main(argv=None) -> int:
     pls = pl.add_subparsers(dest="plugin_cmd", required=True)
     pll = pls.add_parser("list", help="list all built-in, entry-point, and declarative manifest plugins")
     pll.add_argument("--pack", help="filter registered sources and plugins by pack slug (e.g. us-state-local)")
+    pll.add_argument("--beat", dest="beat_alias", help=argparse.SUPPRESS)  # deprecated alias of --pack
     pll.add_argument("--packs", action="store_true", help="list available source pack slugs and descriptions")
+    pll.add_argument("--beats", dest="beats_alias", action="store_true", help=argparse.SUPPRESS)  # deprecated alias of --packs
     pll.add_argument("--available", action="store_true", help="list shipped optional source-pack plugins (enabled and disabled)")
     plc = pls.add_parser("check", help="run 6-point epistemic-manifest and absence-safety conformance suite")
     plc.add_argument("source", nargs="?", default=None, help="optional source/plugin name to check (default: all)")
@@ -819,6 +821,7 @@ def main(argv=None) -> int:
     pli.add_argument("--search-field", dest="search_field", help="default column name for text queries")
     pli.add_argument("--summary", help="one-line description for `proviso sources`")
     pli.add_argument("--pack", help="optional pack subfolder & metadata tag (e.g. us-state-local)")
+    pli.add_argument("--beat", dest="beat_alias", help=argparse.SUPPRESS)  # deprecated alias of --pack
     pli.add_argument("--discover", action="store_true",
                      help="fetch Socrata/ArcGIS schema metadata to auto-populate fields and summary")
     pli.add_argument("--dir", dest="target_dir",
@@ -888,7 +891,9 @@ def main(argv=None) -> int:
     sr = sub.add_parser("sources", help="show the source manifest catalog and epistemic boundaries")
     sr.add_argument("source", nargs="?", default=None, help="optional source name to inspect")
     sr.add_argument("--pack", help="filter sources by pack slug (e.g. courts-legal, us-state-local)")
+    sr.add_argument("--beat", dest="beat_alias", help=argparse.SUPPRESS)  # deprecated alias of --pack
     sr.add_argument("--packs", action="store_true", help="list available source pack slugs and descriptions")
+    sr.add_argument("--beats", dest="beats_alias", action="store_true", help=argparse.SUPPRESS)  # deprecated alias of --packs
     sr.add_argument("--brief", action="store_true",
                     help="compact summary table (name, tier, driver, auth, summary) without full boundaries")
     fb = sub.add_parser(
@@ -905,6 +910,12 @@ def main(argv=None) -> int:
 
     stp = sub.add_parser("store", help="maintain the local SQLite cache, call ledger, and stored records")
     stps = stp.add_subparsers(dest="store_cmd", required=True)
+    stpm = stps.add_parser(
+        "migrate",
+        help="copy a legacy evidence-search store (ledger, gates, archive) into ~/.proviso; never moves it")
+    stpm.add_argument("--to", metavar="PATH", help="destination directory (default ~/.proviso)")
+    stpm.add_argument("--dry-run", action="store_true",
+                      help="show what would be copied and verified; write nothing")
     stpr = stps.add_parser("prune", help="delete expired cache rows, old call timestamps, and optional old records")
     stpr.add_argument("--calls-older-than", dest="calls_older_than", default="7d",
                       help="prune call ledger rows older than duration (default: 7d)")
@@ -971,6 +982,11 @@ def main(argv=None) -> int:
             _idx += 1
     _argv = _hoisted + _rest + _tail
     a = p.parse_args(_argv)
+    from .core.env import resolve_flag_aliases
+    resolve_flag_aliases(a, (
+        ("pack", "beat_alias", "--pack", "--beat"),
+        ("packs", "beats_alias", "--packs", "--beats"),
+    ))
     if a.wait_max < 0:
         p.error("--wait-max must be 0 or more seconds")
 
@@ -991,6 +1007,37 @@ def main(argv=None) -> int:
             print(json.dumps({"path": res["path"], "created": res["created"]}, indent=2))
         else:
             print(f"Appended to {res['path']}")
+        return 0
+
+    if a.cmd == "store" and a.store_cmd == "migrate":
+        # Before `Store()` below: opening the default store would create the
+        # very target this command refuses to overwrite.
+        from pathlib import Path
+        from .core import migrate as _migrate
+        try:
+            rep = _migrate.migrate(Path(a.to) if a.to else None, dry_run=a.dry_run)
+        except _migrate.MigrationError as e:
+            print(f"store migrate: {e}", file=sys.stderr)
+            return EXIT_NO_LOCAL_DATA if e.code == "no-legacy" else (
+                EXIT_USAGE if e.code == "target-exists" else EXIT_INTERNAL_ERROR)
+        if a.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            verb = "Would copy" if rep["dry_run"] else "Copied"
+            print(f"{verb} {rep['files']} file(s), {rep['bytes']} bytes, to {rep['to']}")
+            print(f"  store:   {rep['from']['db'] or '(none)'}")
+            print(f"  archive: {rep['from']['archive'] or '(none)'} ({rep['archive_files']} files)")
+            if rep["tables"]:
+                print("  rows:    " + ", ".join(f"{k}={v}" for k, v in rep["tables"].items()))
+            for item in rep["copy"]:
+                print(f"  {item['from']} -> {item['to']}")
+            if rep["dry_run"]:
+                print("Dry run: nothing was written.")
+            else:
+                print("Verified: file hashes and row counts match. The legacy store was not touched.")
+                if rep["to"] != str(Path.home() / ".proviso"):
+                    print(f"Point Proviso at it: PROVISO_DB={rep['to']}/store.db "
+                          f"PROVISO_ARCHIVE={rep['to']}/archive")
         return 0
 
     if a.cmd == "doctor":

@@ -22,6 +22,7 @@ import httpcore
 import httpx
 import httpx._api as _httpx_api
 
+from .env import env_get
 from .results import AccessBlocker, Blocker, RateLimited
 
 _ORIG_HTTPX_GET = _httpx_api.get
@@ -40,12 +41,12 @@ _PRIVATE_ENV = "PROVISO_ALLOW_PRIVATE_HOSTS"
 
 def contact_email() -> str:
     """Return configured polite contact email (`PROVISO_CONTACT_EMAIL` or ``bob@example.com``)."""
-    return (os.environ.get(CONTACT_EMAIL_ENV) or DEFAULT_CONTACT_EMAIL).strip()
+    return (env_get(CONTACT_EMAIL_ENV) or DEFAULT_CONTACT_EMAIL).strip()
 
 
 def sec_user_agent() -> str:
     """Return the SEC fair-access User-Agent (`PROVISO_SEC_UA` or declared mailto UA)."""
-    explicit = (os.environ.get("PROVISO_SEC_UA") or "").strip()
+    explicit = (env_get("PROVISO_SEC_UA") or "").strip()
     if explicit:
         return explicit
     return f"proviso/0.1 (mailto:{contact_email()})"
@@ -63,7 +64,7 @@ def _is_sec_host(url: str) -> bool:
 def _private_hosts_allowed(allow_private: bool = False, *, source: str = "") -> bool:
     if allow_private or source == "searxng":
         return True
-    return (os.environ.get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes")
+    return (env_get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes")
 
 
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")

@@ -18,6 +18,7 @@ import re
 import time
 from pathlib import Path
 
+from .env import env_get
 from .archive import archive
 from .results import AwaitingHuman, GateType, Hit, Result, Coverage
 from .store import Store
@@ -47,7 +48,7 @@ def open_gate(store: Store, *, source: str, url: str, query: str,
               requested_by: str | None = None) -> AwaitingHuman:
     """Park a job at a human gate and return the handoff."""
     req = (requested_by if requested_by is not None
-           else os.environ.get("PROVISO_TASK") or "").strip()
+           else env_get("PROVISO_TASK") or "").strip()
     payload = {
         "url": url, "query": query, "gate_type": gate_type.value,
         "capture": capture or [], "instructions": instructions,
