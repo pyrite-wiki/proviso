@@ -387,6 +387,25 @@ def effective_policy(source: str) -> tuple[Policy, str | None]:
     return replace(base, windows=list(windows)), origin
 
 
+def max_configured_window_s() -> float:
+    """Return the largest rate-limit window (seconds) across built-ins and overrides."""
+    max_w = 0.0
+    for pol in (*POLICIES.values(), DEFAULT_POLICY, HOST_POLICY):
+        for w_s, _ in pol.windows:
+            if w_s > max_w:
+                max_w = float(w_s)
+        if pol.session_max is not None and pol.session_window_s > max_w:
+            max_w = float(pol.session_window_s)
+    try:
+        for windows, _origin in load_overrides().values():
+            for w_s, _ in windows:
+                if w_s > max_w:
+                    max_w = float(w_s)
+    except LimitsConfigError:
+        pass
+    return max_w
+
+
 _HTTP_STATUS = re.compile(r"^HTTP (\d{3})\b")
 
 #: Mechanisms that describe THIS REQUEST, not the health of the source.

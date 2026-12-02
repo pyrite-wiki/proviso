@@ -158,10 +158,12 @@ CREATE TABLE IF NOT EXISTS cache (
     key TEXT PRIMARY KEY, source TEXT NOT NULL, payload TEXT NOT NULL,
     fetched_at REAL NOT NULL, expires_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_cache_expires ON cache(expires_at) WHERE expires_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS calls (
     id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_calls_source_at ON calls(source, at);
+CREATE INDEX IF NOT EXISTS idx_calls_at ON calls(at);
 -- Full upstream records, verbatim.
 --
 -- The cache stores what we EMIT; this stores what we RECEIVED. Those diverged
@@ -286,7 +288,7 @@ def looks_degenerate(rows) -> bool:
     return False
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 
 class Store:
@@ -297,6 +299,7 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.execute("PRAGMA journal_mode=WAL")  # concurrent workers
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        self._auto_prune_every: int = 128
         uv_row = self.conn.execute("PRAGMA user_version").fetchone()
         has_calls = self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'"
@@ -578,54 +581,78 @@ class Store:
                     f"{source}: upstream said stop ({row[1] or 'HTTP 429'}) -- shared "
                     f"block for every process, {int(left) + 1}s left"), "blocked"
 
-            # Spacing and the session cap are read BEFORE claiming: they are
-            # properties of prior traffic, not of this claim.
-            if min_interval_s:
-                row = self.conn.execute(
-                    "SELECT MAX(at) FROM calls WHERE source=?", (source,)).fetchone()
-                last = row[0] if row and row[0] else None
-                if last is not None and (gap := now - last) < min_interval_s:
-                    self.conn.execute("ROLLBACK")
-                    return False, round(min_interval_s - gap, 3), (
-                        f"{source}: min interval {min_interval_s}s "
-                        f"({round(min_interval_s - gap, 2)}s remaining)"), "spacing"
-
+            # Validate spacing, session cap, and ALL rate-limit windows BEFORE
+            # INSERT using one covering-index scan over `idx_calls_source_at`,
+            # avoiding dirty-page writes + WAL rollback churn on refused calls.
+            spans: list[float] = []
+            if min_interval_s > 0:
+                spans.append(float(min_interval_s))
             if session_max is not None:
-                used, oldest = self.conn.execute(
-                    "SELECT COUNT(*), MIN(at) FROM calls WHERE source=? AND at > ?",
-                    (source, now - session_window_s)).fetchone()
-                if used >= session_max:
+                spans.append(float(session_window_s))
+            for w_s, _ in windows:
+                spans.append(float(w_s))
+
+            if spans:
+                select_exprs = ["MAX(at)"]
+                sql_args: list[float | str] = []
+                if session_max is not None:
+                    s_cut = now - session_window_s
+                    select_exprs.append("COUNT(CASE WHEN at > ? THEN 1 END)")
+                    select_exprs.append("MIN(CASE WHEN at > ? THEN at END)")
+                    sql_args.extend([s_cut, s_cut])
+                for w_s, _ in windows:
+                    w_cut = now - w_s
+                    select_exprs.append("COUNT(CASE WHEN at > ? THEN 1 END)")
+                    select_exprs.append("MIN(CASE WHEN at > ? THEN at END)")
+                    sql_args.extend([w_cut, w_cut])
+
+                sql = f"SELECT {', '.join(select_exprs)} FROM calls WHERE source = ? AND at > ?"
+                sql_args.extend([source, now - max(spans)])
+                stats = self.conn.execute(sql, sql_args).fetchone()
+                idx = 1
+
+                if min_interval_s > 0:
+                    last = stats[0] if stats and stats[0] else None
+                    if last is not None and (gap := now - last) < min_interval_s:
+                        self.conn.execute("ROLLBACK")
+                        return False, round(min_interval_s - gap, 3), (
+                            f"{source}: min interval {min_interval_s}s "
+                            f"({round(min_interval_s - gap, 2)}s remaining)"), "spacing"
+
+                if session_max is not None:
+                    used = int(stats[idx] or 0)
+                    oldest = stats[idx + 1]
+                    idx += 2
+                    if used >= session_max:
+                        self.conn.execute("ROLLBACK")
+                        retry = max(1.0, (oldest + session_window_s) - now) if oldest else None
+                        return False, retry, (
+                            f"session cap {session_max} reached for {source} "
+                            f"in the last {int(session_window_s)}s"), "session"
+
+                worst = None
+                for window_s, max_calls in windows:
+                    prior_count = int(stats[idx] or 0)
+                    prior_oldest = stats[idx + 1]
+                    idx += 2
+                    if prior_count >= max_calls:
+                        eff_oldest = min(prior_oldest, now) if prior_oldest is not None else now
+                        retry = max(1.0, (eff_oldest + window_s) - now)
+                        if worst is None or retry > worst[0]:
+                            worst = (
+                                retry,
+                                f"{source}: {prior_count}/{max_calls} calls in {int(window_s)}s window",
+                                f"window:{window_s:g}",
+                            )
+                if worst is not None:
                     self.conn.execute("ROLLBACK")
-                    # When the oldest call leaves the window, one slot reopens.
-                    retry = max(1.0, (oldest + session_window_s) - now) if oldest else None
-                    return False, retry, (
-                        f"session cap {session_max} reached for {source} "
-                        f"in the last {int(session_window_s)}s"), "session"
+                    return False, worst[0], worst[1], worst[2]
 
-            self.conn.execute("INSERT INTO calls (source, at) VALUES (?,?)", (source, now))
-
-            # Validate AFTER claiming: the count now includes our own row, so
-            # concurrent claimants cannot all see themselves as under the line.
-            #
-            # Every window is checked and the one that reopens LAST is the one
-            # reported. Reporting the first breach told a caller to come back in
-            # 40s for the minute window when the hour window had 50 minutes to
-            # run -- and a caller willing to wait slept for nothing.
-            worst = None
-            for window_s, max_calls in windows:
-                n, oldest = self.conn.execute(
-                    "SELECT COUNT(*), MIN(at) FROM calls WHERE source=? AND at > ?",
-                    (source, now - window_s)).fetchone()
-                if n > max_calls:
-                    retry = max(1.0, (oldest + window_s) - now) if oldest else window_s
-                    if worst is None or retry > worst[0]:
-                        worst = (retry, f"{source}: {n - 1}/{max_calls} calls in "
-                                        f"{int(window_s)}s window", f"window:{window_s:g}")
-            if worst is not None:
-                self.conn.execute("ROLLBACK")
-                return False, worst[0], worst[1], worst[2]
-
+            cur = self.conn.execute("INSERT INTO calls (source, at) VALUES (?,?)", (source, now))
+            call_id = int(cur.lastrowid or 0)
             self.conn.execute("COMMIT")
+            if self._auto_prune_every > 0 and call_id > 0 and call_id % self._auto_prune_every == 0:
+                self._maybe_opportunistic_prune(now, extra_max_window_s=max(spans, default=0.0))
             return True, None, "", ""
         except Exception:
             try:
@@ -633,6 +660,25 @@ class Store:
             except sqlite3.OperationalError:
                 pass
             raise
+
+    def _maybe_opportunistic_prune(self, now: float, *, extra_max_window_s: float = 0.0) -> None:
+        """Bounded post-COMMIT ledger maintenance (never blocks or fails a reservation)."""
+        from .limits import max_configured_window_s
+
+        retention_s = max(7 * 86400.0, max_configured_window_s(), float(extra_max_window_s))
+        try:
+            self.conn.execute("DELETE FROM blocks WHERE until <= ?", (now,))
+            self.conn.execute(
+                "DELETE FROM calls WHERE id IN (SELECT id FROM calls WHERE at <= ? LIMIT 500)",
+                (now - retention_s,),
+            )
+            self.conn.execute(
+                "DELETE FROM cache WHERE key IN ("
+                "SELECT key FROM cache WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 200)",
+                (now,),
+            )
+        except sqlite3.Error:
+            pass
 
     def count_calls(self, source: str, window_s: float) -> int:
         row = self.conn.execute(
