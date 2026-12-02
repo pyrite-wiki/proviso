@@ -2,26 +2,58 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 
+from _env import clean_subprocess_env
 from proviso.core.archive import archive as archive_bytes
 
 
 def _sub_env(tmp_path: Path, **extra: str) -> dict[str, str]:
-    env = os.environ.copy()
-    env["PROVISO_DB"] = str(tmp_path / "sub_store.db")
-    env["PROVISO_ARCHIVE"] = str(tmp_path / "sub_archive")
-    env["PROVISO_PLUGINS_DIR"] = str(tmp_path / "plugins")
-    env["PROVISO_LIMITS_FILE"] = str(tmp_path / "limits.conf")
-    env.pop("SEARXNG_URL", None)
-    env.pop("BRAVE_API_KEY", None)
-    env.pop("SERPER_API_KEY", None)
-    env.pop("TAVILY_API_KEY", None)
-    env.update(extra)
-    return env
+    defaults = {
+        "PROVISO_DB": str(tmp_path / "sub_store.db"),
+        "PROVISO_ARCHIVE": str(tmp_path / "sub_archive"),
+        "PROVISO_PLUGINS_DIR": str(tmp_path / "plugins"),
+        "PROVISO_LIMITS_FILE": str(tmp_path / "limits.conf"),
+    }
+    defaults.update(extra)
+    return clean_subprocess_env(tmp_path, **defaults)
+
+
+def test_subprocess_env_does_not_leak_parent_tokens(tmp_path, monkeypatch):
+    """Parent developer tokens must never leak into child subprocesses."""
+    monkeypatch.setenv("COURTLISTENER_TOKEN", "fake-cl-parent-token")
+    monkeypatch.setenv("SOCRATA_APP_TOKEN", "fake-socrata-parent-token")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-parent-key")
+
+    env = _sub_env(tmp_path)
+    assert "COURTLISTENER_TOKEN" not in env
+    assert "SOCRATA_APP_TOKEN" not in env
+    assert "GEMINI_API_KEY" not in env
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os; "
+                "print(json.dumps({k: os.environ.get(k) for k in "
+                "('COURTLISTENER_TOKEN', 'SOCRATA_APP_TOKEN', 'GEMINI_API_KEY')}))"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    seen = json.loads(proc.stdout)
+    assert seen == {
+        "COURTLISTENER_TOKEN": None,
+        "SOCRATA_APP_TOKEN": None,
+        "GEMINI_API_KEY": None,
+    }
 
 
 def test_cli_subprocess_doctor_sources_and_archive_verify(tmp_path):

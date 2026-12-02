@@ -149,6 +149,16 @@ def _arcgis(**kw):
                         "anything", field="OWNER", **kw)
 
 
+def _rest_manifest(**kw):
+    from proviso.sources import rest_manifest
+    return rest_manifest.query(
+        "anything",
+        endpoint="https://api.example.gov/v1/search",
+        not_searched=["records outside the example API"],
+        **kw,
+    )
+
+
 def _kev(**kw):
     from proviso.sources import kev
     return kev.search("anything", **kw)
@@ -323,6 +333,7 @@ ENTRY_POINTS = [
     ("openalex.search", _openalex),
     ("socrata.query", _socrata),
     ("arcgis.query", _arcgis),
+    ("rest_manifest.query", _rest_manifest),
     ("kev.search", _kev),
     ("crtsh.search", _crtsh),
     ("epa.search", _epa),
@@ -346,19 +357,85 @@ ENTRY_POINTS = [
 ]
 
 
+# Entry-point labels that are explicitly permitted to raise ValueError /
+# KeyError / TypeError / AttributeError on malformed or non-answer payloads.
+# Raising exits non-zero (never VerifiedAbsence), so it does not violate the
+# core invariant, but allowing crashes silently would let a new source "pass"
+# the sweep by accident. Empty today because every current entry point turns
+# malformed/non-answer payloads into a structured outcome rather than raising;
+# any new entry point that starts raising will fail until added deliberately.
+RAISES_ON_GARBAGE: set[str] = set()
+
+# Declarative manifest plugins (JSON manifests with no Python module of their
+# own) execute through one of these three shared drivers. Coverage by the
+# driver's entry point is accepted for any manifest spec, though shipped
+# manifests may also have direct `.run` rows in ENTRY_POINTS.
+_MANIFEST_DRIVER_ENTRY_POINTS = {
+    "socrata": "socrata.query",
+    "arcgis": "arcgis.query",
+    "rest": "rest_manifest.query",
+}
+
+# Sources or entry-point labels explicitly excluded from the absence sweep,
+# with a reason for each entry. Empty today: every registered built-in and
+# optional source is swept.
+NOT_SWEPT: set[str] = set()
+
+
 def test_every_registered_source_is_in_entry_points():
-    """The registry and ENTRY_POINTS must never drift apart."""
+    """The registry (including optional packs) and ENTRY_POINTS must never drift apart."""
     from proviso.core.registry import all_specs
-    covered_prefixes = {label.split(".")[0] for label, _ in ENTRY_POINTS}
+
+    labels = [label for label, _ in ENTRY_POINTS]
+    covered_labels = set(labels)
+    assert len(labels) == len(covered_labels), "Duplicate labels in ENTRY_POINTS"
+    assert RAISES_ON_GARBAGE <= covered_labels, (
+        f"Unknown labels in RAISES_ON_GARBAGE: {sorted(RAISES_ON_GARBAGE - covered_labels)}"
+    )
+    covered_prefixes = {label.split(".")[0] for label in covered_labels}
     alias_map = {
         "news": "news_rss",
         "propublica": "propublica_disclosures",
         "fedreg": "federal_register",
     }
-    for spec in all_specs():
-        mod_name = alias_map.get(spec.name, spec.name)
-        assert mod_name in covered_prefixes, (
-            f"Registered source {spec.name!r} ({mod_name}) has no entry in ENTRY_POINTS")
+    known_names: set[str] = set()
+    known_probe_labels: set[str] = set()
+    for spec in all_specs(include_optional=True):
+        known_names.add(spec.name)
+        if spec.name in NOT_SWEPT:
+            continue
+        # Declarative manifest plugins (REST, Socrata, ArcGIS) have no Python
+        # module of their own; accept coverage by their own entry point OR by
+        # their driver's entry point in ENTRY_POINTS.
+        if spec.manifest is not None:
+            driver_ep = _MANIFEST_DRIVER_ENTRY_POINTS.get(spec.driver)
+            assert (
+                spec.name in covered_prefixes
+                or (driver_ep is not None and driver_ep in covered_labels)
+            ), (
+                f"Manifest source {spec.name!r} (driver={spec.driver!r}) has no "
+                f"direct entry and driver entry {driver_ep!r} is missing from ENTRY_POINTS"
+            )
+            continue
+
+        # Built-in and optional Python sources: check every declared entry point
+        # (conformance_probes) individually, or fall back to module prefix when
+        # a spec declares no probes so a new source still fails the check.
+        if spec.conformance_probes:
+            for probe in spec.conformance_probes:
+                known_probe_labels.add(probe.label)
+                assert probe.label in covered_labels or probe.label in NOT_SWEPT, (
+                    f"Registered entry point {probe.label!r} on source {spec.name!r} "
+                    f"has no entry in ENTRY_POINTS"
+                )
+        else:
+            mod_name = alias_map.get(spec.name, spec.name)
+            assert mod_name in covered_prefixes, (
+                f"Registered source {spec.name!r} ({mod_name}) has no entry in ENTRY_POINTS"
+            )
+
+    stale_not_swept = NOT_SWEPT - (known_names | known_probe_labels)
+    assert not stale_not_swept, f"Stale entries in NOT_SWEPT: {sorted(stale_not_swept)}"
 
 
 @pytest.fixture
@@ -458,7 +535,11 @@ def test_malformed_success_payload_is_never_an_absence(label, call, monkeypatch)
 
     try:
         out = call(use_cache=False)
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        assert label in RAISES_ON_GARBAGE, (
+            f"{label} raised {type(exc).__name__}({exc!r}) on malformed payload "
+            f"but is not in RAISES_ON_GARBAGE"
+        )
         return
     assert not isinstance(out, VerifiedAbsence), (
         f"{label} certified an absence over an unreadable payload: {out}")
@@ -523,7 +604,11 @@ def test_wellformed_non_answer_is_never_an_absence(label, call, body, monkeypatc
 
     try:
         out = call(use_cache=False)
-    except (ValueError, KeyError, TypeError, AttributeError):
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        assert label in RAISES_ON_GARBAGE, (
+            f"{label} raised {type(exc).__name__}({exc!r}) on non-answer payload "
+            f"but is not in RAISES_ON_GARBAGE"
+        )
         return
     assert not isinstance(out, VerifiedAbsence), (
         f"{label} certified an absence over a non-answer: {out.claim()}")
@@ -557,6 +642,7 @@ def test_every_absence_states_its_scope(label, call, monkeypatch):
         "openalex.search": '{"meta": {"count": 0}, "results": []}',
         "socrata.query": '[{"count": "0"}]',
         "arcgis.query": '{"features": []}',
+        "rest_manifest.query": '{"results": []}',
         "kev.search": '{"title": "CISA KEV", "vulnerabilities": []}',
         "crtsh.search": '[]',
         "epa.search": '{"Results": {"QueryRows": "0", "Facilities": []}}',
