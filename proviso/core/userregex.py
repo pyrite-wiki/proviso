@@ -15,13 +15,18 @@ naming the pattern. It never becomes an empty match list, which would read as
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import time
+
 import regex
 
 from .env import env_get
 
-#: Seconds one pattern may spend over one document (all of its matches). A
-#: literal or simple alternation over 50 MB finishes in about a second; only a
-#: pathological pattern comes near this.
+#: Seconds of matching allowed per request: one `extract_target` call (every
+#: pattern, both grep passes) or one docket filter. A literal or simple
+#: alternation over 50 MB finishes in about a second; only a pathological
+#: pattern comes near this.
 DEFAULT_TIMEOUT_S = 10.0
 _TIMEOUT_ENV = "PROVISO_REGEX_TIMEOUT_S"
 
@@ -49,6 +54,41 @@ def timeout_s() -> float:
     return val if val > 0 else DEFAULT_TIMEOUT_S
 
 
+# (deadline, total budget) of the enclosing `shared_budget()`, if any.
+_DEADLINE: contextvars.ContextVar[tuple[float, float] | None] = contextvars.ContextVar(
+    "proviso_regex_deadline", default=None)
+
+
+@contextlib.contextmanager
+def shared_budget(total_s: float | None = None):
+    """Make every match inside the block draw on ONE deadline.
+
+    Nested blocks reuse the outer deadline, so a caller that wraps a whole
+    request cannot be given more time by an inner helper.
+    """
+    if _DEADLINE.get() is not None:
+        yield
+        return
+    total = timeout_s() if total_s is None else total_s
+    tok = _DEADLINE.set((time.monotonic() + total, total))
+    try:
+        yield
+    finally:
+        _DEADLINE.reset(tok)
+
+
+def _budget(budget_s: float | None) -> tuple[float, float]:
+    """`(seconds for this call, total budget to report)`."""
+    if budget_s is not None:
+        return budget_s, budget_s
+    shared = _DEADLINE.get()
+    if shared is None:
+        t = timeout_s()
+        return t, t
+    deadline, total = shared
+    return max(0.001, deadline - time.monotonic()), total
+
+
 def compile_user_pattern(pattern: str):
     """Compile case-insensitively; an invalid regex is searched as a literal."""
     try:
@@ -59,16 +99,16 @@ def compile_user_pattern(pattern: str):
 
 def finditer(rx, text: str, *, pattern: str, budget_s: float | None = None):
     """Yield matches of `rx` over `text`, raising `PatternTooExpensive` past the budget."""
-    budget = timeout_s() if budget_s is None else budget_s
+    budget, total = _budget(budget_s)
     try:
         yield from rx.finditer(text, timeout=budget)
     except TimeoutError as exc:
-        raise PatternTooExpensive(pattern, budget) from exc
+        raise PatternTooExpensive(pattern, total) from exc
 
 
 def search(rx, text: str, *, pattern: str, budget_s: float | None = None):
-    budget = timeout_s() if budget_s is None else budget_s
+    budget, total = _budget(budget_s)
     try:
         return rx.search(text, timeout=budget)
     except TimeoutError as exc:
-        raise PatternTooExpensive(pattern, budget) from exc
+        raise PatternTooExpensive(pattern, total) from exc

@@ -574,7 +574,8 @@ def download_bulk_file(url: str, dest: Path, *, source: str, query: str,
         if progress_cb:
             progress_cb(f"[{source}] using cached {dest.name} ({dest.stat().st_size} bytes)")
         return dest, None
-    priv_allowed = _private_hosts_allowed(source=source, url=url)
+    # No SearXNG exemption here: bulk downloads never target the SearXNG daemon.
+    priv_allowed = _private_hosts_allowed()
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:

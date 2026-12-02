@@ -149,28 +149,82 @@ def _searxng_origin() -> tuple[str, int] | None:
     return (host, port) if host else None
 
 
+def _env_private_allowed() -> bool:
+    return (env_get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes")
+
+
+def _host_is_non_public(host: str, port: int) -> bool:
+    """True only when `host` is provably non-public (a private literal or name,
+    or a name that resolves to a non-public address). A DNS failure is False."""
+    literal = f"[{host}]" if ":" in host else host
+    if is_blocked_private_url(f"http://{literal}/")[0]:
+        return True
+    try:
+        _resolve_public_ips(host, port)
+    except _SsrfBlockedError:
+        return True
+    except httpx.ConnectError:
+        return False
+    return False
+
+
+def _searxng_exempt(source: str, url: str) -> bool:
+    """The `searxng` private-network exemption (#57).
+
+    Granted only when `url` is the host and port of the operator-configured
+    `SEARXNG_URL` (default `127.0.0.1:8888`) AND that host is itself
+    non-public. A public SearXNG gets the normal guarded path, so a public or
+    compromised instance cannot use the exemption to redirect into the private
+    network. Callers that use the exemption must also refuse off-origin
+    redirects (see `_stream_request(same_origin_only=True)`).
+    """
+    if source != "searxng" or not url:
+        return False
+    configured = _searxng_origin()
+    if configured is None:
+        return False
+    try:
+        _scheme, host, port = _origin_tuple(url)
+    except ValueError:
+        return False
+    if (host, port) != configured:
+        return False
+    return _host_is_non_public(host, port)
+
+
 def _private_hosts_allowed(allow_private: bool = False, *, source: str = "", url: str = "") -> bool:
     """True when a request may target a non-public host.
 
     Three ways, all explicit: the caller passed `allow_private`; the operator
-    set `PROVISO_ALLOW_PRIVATE_HOSTS=1`; or this is the `searxng` source
-    talking to the SearXNG instance the operator configured. That last
-    exception (#57) covers only the host and port of `SEARXNG_URL` (default
-    `127.0.0.1:8888`): a `--base` naming any other private address -- which an
-    agent can supply -- is blocked like every other source.
+    set `PROVISO_ALLOW_PRIVATE_HOSTS=1`; or `_searxng_exempt` -- the `searxng`
+    source talking to the private SearXNG instance the operator configured.
+    A `--base` naming any other private address (which an agent can supply)
+    is blocked like every other source.
     """
-    if allow_private:
+    if allow_private or _env_private_allowed():
         return True
-    if (env_get(_PRIVATE_ENV) or "").strip().lower() in ("1", "true", "yes"):
-        return True
-    if source == "searxng" and url:
-        configured = _searxng_origin()
-        try:
-            _scheme, host, port = _origin_tuple(url)
-        except ValueError:
-            return False
-        return configured is not None and (host, port) == configured
-    return False
+    return _searxng_exempt(source, url)
+
+
+def _searxng_same_origin_only(allow_private: bool, source: str, url: str) -> bool:
+    """True when private access rests only on the SearXNG exemption, so every
+    redirect must stay on the configured origin."""
+    return not allow_private and not _env_private_allowed() and _searxng_exempt(source, url)
+
+
+def _check_same_origin(resp: Any, original_url: str, query: str) -> AccessBlocker | None:
+    """For the SearXNG exemption: every hop and the final URL must share `original_url`'s origin."""
+    origin = _origin_tuple(original_url)
+    candidates = [str(getattr(h, "url", "") or "") for h in (getattr(resp, "history", None) or ())]
+    candidates.append(str(getattr(resp, "url", "") or ""))
+    for cand in candidates:
+        if cand and _origin_tuple(cand) != origin:
+            return AccessBlocker(
+                query=query, mechanism=Blocker.FORBIDDEN, url=original_url,
+                detail=(f"Blocked off-origin redirect from the private SearXNG instance "
+                        f"(to {_origin_tuple(cand)[1]!r}); only same-origin redirects are allowed"),
+            )
+    return None
 
 
 _CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
@@ -671,8 +725,13 @@ def _stream_request(
     allow_private: bool,
     json_body: dict[str, Any] | None = None,
     max_redirects: int = 10,
+    same_origin_only: bool = False,
 ) -> _StreamResponse:
-    """Execute an HTTP request via the pooled streaming client with manual SSRF-checked redirects."""
+    """Execute an HTTP request via the pooled streaming client with manual SSRF-checked redirects.
+
+    `same_origin_only` (set for the SearXNG private exemption) refuses any
+    redirect that leaves the origin of `url`.
+    """
     client = get_pooled_client(allow_private=allow_private)
     cur_url = url
     cur_method = method
@@ -696,6 +755,11 @@ def _stream_request(
                     raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects")
                 else:
                     next_url = urljoin(str(r.url or cur_url), loc)
+                    if same_origin_only and _origin_tuple(next_url) != _origin_tuple(url):
+                        raise _SsrfBlockedError(
+                            "Blocked off-origin redirect from the private SearXNG instance "
+                            f"(to {_origin_tuple(next_url)[1]!r}); only same-origin redirects are allowed"
+                        )
                     if not allow_private:
                         bad_redir, why = is_blocked_private_url(next_url)
                         if bad_redir:
@@ -1009,20 +1073,35 @@ class _CurlResponse:
     history: list[Any] = field(default_factory=list)
 
 
+class CurlHeaderError(ValueError):
+    """A request header that cannot be written safely for curl's `-H @file`.
+
+    The message names the header, never its value (which may be a secret).
+    """
+
+
 def _write_curl_header_file(hdrs: dict) -> str | None:
     """Write `hdrs` one per line to a fresh 0600 temp file for curl's `-H @file`.
 
     Returns the path (the caller deletes it), or None when there are no
-    headers. A name or value carrying CR/LF is dropped rather than allowed to
-    inject a second header line.
+    headers. Surrounding whitespace is stripped (an API key read from a file
+    often ends in a newline). A CR/LF left INSIDE a name or value would inject
+    a second header line, so it raises `CurlHeaderError` naming the header --
+    silently dropping it would send the request unauthenticated.
     """
     import tempfile
 
     lines = []
     for k, v in hdrs.items():
-        ks, vs = str(k), str(v)
-        if not ks or any(c in ks + vs for c in "\r\n"):
+        ks, vs = str(k).strip(), str(v).strip()
+        if not ks:
             continue
+        if any(c in ks + vs for c in "\r\n"):
+            safe_name = ks.replace("\r", "\\r").replace("\n", "\\n")
+            raise CurlHeaderError(
+                f"request header {safe_name!r} contains a line break inside its "
+                "name or value; refusing to send it (fix the configured value)"
+            )
         lines.append(f"{ks}: {vs}\n")
     if not lines:
         return None
@@ -1270,6 +1349,7 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
             max_bytes=max_bytes,
         )
     priv_allowed = _private_hosts_allowed(allow_private, source=source, url=url)
+    same_origin = _searxng_same_origin_only(allow_private, source, url)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:
@@ -1295,6 +1375,7 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
                 timeout=timeout,
                 max_bytes=max_bytes,
                 allow_private=priv_allowed,
+                same_origin_only=same_origin,
             )
     except SsrfGuardUnavailable as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url,
@@ -1306,13 +1387,22 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
     except httpx.ConnectError as e:
         msg = str(e)
         r = None
-        if "CERTIFICATE_VERIFY_FAILED" in msg and "unable to get local issuer certificate" in msg:
+        # Not for the SearXNG exemption: curl's hop-by-hop redirects are not
+        # same-origin-checked, and a private instance has no AIA gap to bridge.
+        if (not same_origin and "CERTIFICATE_VERIFY_FAILED" in msg
+                and "unable to get local issuer certificate" in msg):
             try:
                 r = _curl_verified_fetch(
                     url, hdrs, timeout, binary=binary, max_bytes=max_bytes, allow_private=priv_allowed,
                 )
             except _SsrfBlockedError as ssrf_err:
                 return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url, detail=str(ssrf_err))
+            except CurlHeaderError as hdr_err:
+                return None, AccessBlocker(
+                    query=query,
+                    coverage=Coverage(queried=[source], errored={source: "bad-header"}),
+                    mechanism=Blocker.USAGE_ERROR, url=url,
+                    detail=f"{hdr_err}. Nothing was searched. THIS IS NOT AN ABSENCE.")
             except _ResponseTooLargeError as size_err:
                 return None, AccessBlocker(query=query, mechanism=Blocker.SERVER_ERROR, url=url, detail=str(size_err))
             except httpx.ConnectError as dns_err:
@@ -1348,6 +1438,10 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
 
     if not priv_allowed:
         redir_blk = _check_redirect_ssrf(r, url, query)
+        if redir_blk is not None:
+            return None, redir_blk
+    elif same_origin:
+        redir_blk = _check_same_origin(r, url, query)
         if redir_blk is not None:
             return None, redir_blk
 
@@ -1441,6 +1535,7 @@ def post_json(
             max_bytes=max_bytes,
         )
     priv_allowed = _private_hosts_allowed(allow_private, source=source, url=url)
+    same_origin = _searxng_same_origin_only(allow_private, source, url)
     if not priv_allowed:
         bad_url, reason = is_blocked_private_url(url)
         if bad_url:
@@ -1472,6 +1567,7 @@ def post_json(
                 max_bytes=max_bytes,
                 allow_private=priv_allowed,
                 json_body=payload,
+                same_origin_only=same_origin,
             )
     except SsrfGuardUnavailable as e:
         return None, AccessBlocker(query=query, mechanism=Blocker.FORBIDDEN, url=url,
@@ -1506,6 +1602,10 @@ def post_json(
 
     if not priv_allowed:
         redir_blk = _check_redirect_ssrf(r, url, query)
+        if redir_blk is not None:
+            return None, redir_blk
+    elif same_origin:
+        redir_blk = _check_same_origin(r, url, query)
         if redir_blk is not None:
             return None, redir_blk
 

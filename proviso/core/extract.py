@@ -18,6 +18,7 @@ parts that matter.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import importlib.util
 import inspect
@@ -563,33 +564,6 @@ def savings(raw: str, extracted: str) -> dict:
             "saved_est": r - e,
             "reduction_pct": pct,
             "expanded": e > r}
-
-
-def extract_target(target: str, **kwargs: Any) -> dict:
-    """Fetch a URL or read a local file and extract fields/grep/tables/text.
-
-    Shared by both `proviso extract` (CLI) and `proviso_extract` (MCP)
-    so rate-limit accounting, CDP ungated-JS rendering fallback, PDF/OCR reads,
-    and visibility checks behave identically. Keyword arguments are those of
-    `_extract_target_impl`.
-
-    A `--grep` pattern that exhausts its matching time budget (#58) returns a
-    USAGE_ERROR outcome naming the pattern, never an empty match list.
-    """
-    from . import userregex
-    from .results import AccessBlocker, Blocker, Coverage
-    try:
-        return _extract_target_impl(target, **kwargs)
-    except userregex.PatternTooExpensive as exc:
-        return {
-            "outcome": AccessBlocker(
-                query=target,
-                coverage=Coverage(queried=["extract"], errored={"extract": "pattern-too-expensive"}),
-                mechanism=Blocker.USAGE_ERROR,
-                url=target,
-                detail=str(exc),
-            )
-        }
 
 
 def _extract_target_impl(
@@ -1168,6 +1142,41 @@ def _extract_target_impl(
         "archived": archived_rec,
         "stats": stats,
     }
+
+
+@functools.wraps(_extract_target_impl)
+def extract_target(target: str, **kwargs: Any) -> dict:
+    """Fetch a URL or read a local file and extract fields/grep/tables/text.
+
+    Shared by both `proviso extract` (CLI) and `proviso_extract` (MCP)
+    so rate-limit accounting, CDP ungated-JS rendering fallback, PDF/OCR reads,
+    and visibility checks behave identically. Keyword arguments are those of
+    `_extract_target_impl` (its signature is carried by `functools.wraps`).
+
+    Every `--grep` pattern, in both the preview pass and the final pass, draws
+    on ONE regex time budget per call (#58). A call that exhausts it returns a
+    USAGE_ERROR outcome naming the pattern, never an empty match list.
+    """
+    from . import userregex
+    from .results import AccessBlocker, Blocker, Coverage
+    try:
+        with userregex.shared_budget():
+            return _extract_target_impl(target, **kwargs)
+    except userregex.PatternTooExpensive as exc:
+        return {
+            "outcome": AccessBlocker(
+                query=target,
+                coverage=Coverage(queried=["extract"], errored={"extract": "pattern-too-expensive"}),
+                mechanism=Blocker.USAGE_ERROR,
+                url=target,
+                detail=str(exc),
+            )
+        }
+
+
+# `wraps` copied the implementation's name (and its docstring); restore the public name.
+extract_target.__name__ = "extract_target"
+extract_target.__qualname__ = "extract_target"
 
 
 def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, Any]:

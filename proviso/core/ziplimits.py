@@ -120,12 +120,16 @@ def open_member(zf: zipfile.ZipFile, name: str, *, member_cap: int,
 
 def read_member(zf: zipfile.ZipFile, name: str, *, member_cap: int = DEFAULT_MEMBER_CAP,
                 budget: ZipBudget | None = None, label: str = "ZIP archive") -> bytes:
-    """Read one member fully into memory under the per-member and total caps."""
-    out = bytearray()
+    """Read one member fully into memory under the per-member and total caps.
+
+    Chunks are joined once at the end, rather than growing a `bytearray` (with
+    its reallocation slack) and then copying all of it again into `bytes`.
+    """
+    chunks: list[bytes] = []
     with open_member(zf, name, member_cap=member_cap, budget=budget, label=label) as fh:
         while True:
             chunk = fh.read(_CHUNK)
             if not chunk:
                 break
-            out.extend(chunk)
-    return bytes(out)
+            chunks.append(chunk)
+    return b"".join(chunks)

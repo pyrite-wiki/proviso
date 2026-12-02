@@ -212,6 +212,43 @@ def test_extract_target_reports_expensive_pattern_as_usage_error(monkeypatch, ki
     assert "too expensive" in out.detail and "NOT AN ABSENCE" in out.detail
 
 
+def test_extract_target_keeps_signature():
+    import inspect
+    params = inspect.signature(core_extract.extract_target).parameters
+    assert "grep_patterns" in params and "store" in params
+    assert core_extract.extract_target.__name__ == "extract_target"
+
+
+def test_extract_target_shares_one_regex_deadline_across_patterns(monkeypatch, kit, tmp_path):
+    st, lim = kit
+    monkeypatch.setenv("PROVISO_MCP_EXTRACT_ROOTS", str(tmp_path))
+    doc = tmp_path / "doc.txt"
+    doc.write_text("alpha beta gamma " * 50)
+    seen: list = []
+    real = userregex.finditer
+
+    def _spy(rx, text, *, pattern, budget_s=None):
+        seen.append(userregex._DEADLINE.get())
+        return real(rx, text, pattern=pattern, budget_s=budget_s)
+
+    monkeypatch.setattr(userregex, "finditer", _spy)
+    core_extract.extract_target(str(doc), store=st, limiter=lim,
+                                grep_patterns=["alpha", "beta", "gamma"])
+    assert len(seen) >= 3
+    assert seen[0] is not None and all(d is seen[0] for d in seen)
+
+
+def test_shared_budget_is_drawn_down(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(userregex.time, "monotonic", lambda: clock[0])
+    with userregex.shared_budget(10.0):
+        assert userregex._budget(None) == (10.0, 10.0)
+        clock[0] += 7.5
+        assert userregex._budget(None) == (2.5, 10.0)
+        with userregex.shared_budget(10.0):      # nested: no fresh allowance
+            assert userregex._budget(None)[0] == 2.5
+
+
 def test_docket_grep_catastrophic_pattern_is_usage_error(monkeypatch, kit):
     st, lim = kit
     monkeypatch.setenv("PROVISO_REGEX_TIMEOUT_S", "0.5")
@@ -259,16 +296,48 @@ def test_curl_fallback_never_puts_header_values_on_argv(monkeypatch):
     monkeypatch.setattr(http_mod.subprocess, "run", _fake_run)
     resp = http_mod._curl_verified_fetch(
         "https://93.184.216.34/doc",
-        {"X-Api-Key": secret, "Authorization": f"Bearer {secret}", "Accept": "text/plain",
-         "X-Evil": "a\r\nInjected: yes"},
+        # A key read from a file often ends in a newline: it is stripped, not dropped.
+        {"X-Api-Key": secret + "\n", "Authorization": f"Bearer {secret}", "Accept": "text/plain"},
         timeout=10, max_bytes=4096,
     )
     assert resp is not None and resp.status_code == 200
     assert not any(secret in str(arg) for arg in seen["cmd"])
     assert seen["mode"] == 0o600
     assert f"X-Api-Key: {secret}\n" in seen["file"]
-    assert "Injected" not in seen["file"]
+    assert f"Authorization: Bearer {secret}\n" in seen["file"]
     assert not os.path.exists(seen["path"]), "header file must be deleted after curl runs"
+
+
+def test_curl_fallback_refuses_embedded_line_break_naming_header_not_value(monkeypatch):
+    secret = "sk-live-SECRET-1234567890"
+    ran: list = []
+    monkeypatch.setattr(http_mod.shutil, "which", lambda _: "/usr/bin/curl")
+    monkeypatch.setattr(http_mod.subprocess, "run", lambda *a, **kw: ran.append(a))
+    with pytest.raises(http_mod.CurlHeaderError) as ei:
+        http_mod._curl_verified_fetch("https://93.184.216.34/doc",
+                                      {"X-Api-Key": f"{secret}\r\nInjected: yes"},
+                                      timeout=10, max_bytes=4096)
+    assert "X-Api-Key" in str(ei.value) and secret not in str(ei.value)
+    assert ran == [], "curl must not run with a header it could not write safely"
+
+
+def test_fetch_reports_bad_curl_header_as_usage_error(monkeypatch):
+    secret = "sk-live-SECRET-1234567890"
+
+    def _tls_gap(*a, **kw):
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+
+    monkeypatch.setattr(http_mod, "_stream_request", _tls_gap)
+    monkeypatch.setattr(http_mod.shutil, "which", lambda _: "/usr/bin/curl")
+    ran: list = []
+    monkeypatch.setattr(http_mod.subprocess, "run",
+                        lambda *a, **kw: ran.append(a) or type("P", (), {"returncode": 7, "stdout": b""})())
+    body, out = http_mod.fetch("https://93.184.216.34/doc", source="web",
+                               headers={"X-Api-Key": f"{secret}\nX: y"})
+    assert body is None and isinstance(out, AccessBlocker)
+    assert out.mechanism is Blocker.USAGE_ERROR
+    assert "X-Api-Key" in out.detail and secret not in out.detail
+    assert ran == []
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +460,72 @@ def test_searxng_private_exception_is_limited_to_configured_host(monkeypatch):
     body, out = http_mod.fetch("http://10.0.0.7:6379/", source="searxng")
     assert isinstance(out, AccessBlocker)
     assert calls == ["http://10.0.0.7:8888/search?q=x"]
+
+
+def _mock_pool(monkeypatch, handler):
+    """Serve the pooled client from an httpx.MockTransport; record allow_private."""
+    asked: list[bool] = []
+
+    def _client(*, allow_private=False):
+        asked.append(allow_private)
+        return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    monkeypatch.setattr(http_mod, "get_pooled_client", _client)
+    return asked
+
+
+def test_public_searxng_redirect_to_metadata_is_blocked(monkeypatch):
+    monkeypatch.delenv("PROVISO_ALLOW_PRIVATE_HOSTS", raising=False)
+    monkeypatch.setenv("SEARXNG_URL", "https://searx.example.org")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, type=0: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))])
+    hits: list[str] = []
+
+    def _handler(req):
+        hits.append(str(req.url))
+        if req.url.host == "searx.example.org":
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data/"})
+        return httpx.Response(200, text="iam-credentials")
+
+    asked = _mock_pool(monkeypatch, _handler)
+    body, out = http_mod.fetch("https://searx.example.org/search?q=x", source="searxng")
+    assert body is None and isinstance(out, AccessBlocker)
+    assert out.mechanism is Blocker.FORBIDDEN
+    assert asked == [False], "a public SearXNG must use the guarded client"
+    assert not any("169.254" in h for h in hits)
+
+
+def test_private_searxng_off_origin_redirect_is_blocked(monkeypatch):
+    monkeypatch.delenv("PROVISO_ALLOW_PRIVATE_HOSTS", raising=False)
+    monkeypatch.setenv("SEARXNG_URL", "http://10.0.0.7:8888")
+    hits: list[str] = []
+
+    def _handler(req):
+        hits.append(str(req.url))
+        if req.url.path == "/search":
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/"})
+        return httpx.Response(200, text="iam-credentials")
+
+    asked = _mock_pool(monkeypatch, _handler)
+    body, out = http_mod.fetch("http://10.0.0.7:8888/search?q=x", source="searxng")
+    assert body is None and isinstance(out, AccessBlocker)
+    assert out.mechanism is Blocker.FORBIDDEN and "off-origin" in out.detail
+    assert asked == [True]
+    assert hits == ["http://10.0.0.7:8888/search?q=x"]
+
+
+def test_private_searxng_same_origin_redirect_still_works(monkeypatch):
+    monkeypatch.delenv("PROVISO_ALLOW_PRIVATE_HOSTS", raising=False)
+    monkeypatch.setenv("SEARXNG_URL", "http://10.0.0.7:8888")
+
+    def _handler(req):
+        if req.url.path == "/search":
+            return httpx.Response(302, headers={"location": "/search/"})
+        return httpx.Response(200, json={"results": []})
+
+    _mock_pool(monkeypatch, _handler)
+    body, out = http_mod.fetch("http://10.0.0.7:8888/search?q=x", source="searxng")
+    assert out is None and '"results"' in body
 
 
 # ---------------------------------------------------------------------------
