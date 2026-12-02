@@ -149,8 +149,17 @@ def test_mcp_server_subprocess_stdio_pipes(tmp_path):
 
     responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     assert [r["id"] for r in responses] == [1, 2, 3, 4]
+    assert "VerifiedAbsence" in responses[0]["result"]["instructions"]
+    assert not (tmp_path / "home" / ".proviso" / "store.db").exists()
     resp_tools = {t["name"] for t in responses[1]["result"]["tools"]}
-    assert {"proviso_sources", "proviso_search", "proviso_gate_list", "proviso_gate_get"} <= resp_tools
+    assert {
+        "proviso_sources",
+        "proviso_search",
+        "proviso_gate_list",
+        "proviso_gate_get",
+        "proviso_feedback",
+        "proviso_pack_manage",
+    } <= resp_tools
 
     web_brief = json.loads(responses[2]["result"]["content"][0]["text"])
     assert web_brief["name"] == "web"

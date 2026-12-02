@@ -125,3 +125,17 @@ def test_ecosystem_manifests_and_oss_docs_exist_and_parse():
 
     for doc in ("SECURITY.md", "CHANGELOG.md", "docs/architecture.md", "docs/adding-a-source.md"):
         assert (ROOT / doc).is_file(), f"Missing OSS file {doc}"
+
+
+def test_mcp_resources_resolve_from_bundled_package_skills(tmp_path, monkeypatch):
+    """#7: MCP resources resolve cleanly from packaged proviso/_skills even without repo-root skills/."""
+    from proviso import mcp_server
+
+    db_path = tmp_path / "never-created-by-resources.db"
+    monkeypatch.setenv("PROVISO_DB", str(db_path))
+
+    assert mcp_server.skill_asset_dir() == (ROOT / "proviso" / "_skills" / "proviso-usage")
+    contents = mcp_server.read_mcp_resource("proviso://skill/proviso-usage")
+    assert len(contents) == 1 and contents[0]["mimeType"] == "text/markdown"
+    assert "VerifiedAbsence" in contents[0]["text"]
+    assert not db_path.exists()

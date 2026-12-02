@@ -1256,11 +1256,9 @@ def main(argv=None) -> int:
         if a.skill_cmd == "install":
             from pathlib import Path as _SkillPath
             import shutil as _shutil
+            from .mcp_server import skill_asset_dir
 
-            pkg_root = _SkillPath(__file__).resolve().parent
-            repo_skill = pkg_root.parent / "skills" / "proviso-usage"
-            bundled_skill = pkg_root / "_skills" / "proviso-usage"
-            src_dir = repo_skill if (repo_skill / "SKILL.md").is_file() else bundled_skill
+            src_dir = skill_asset_dir()
             if not (src_dir / "SKILL.md").is_file():
                 print("skill install: bundled proviso-usage skill not found", file=sys.stderr)
                 return EXIT_INTERNAL_ERROR

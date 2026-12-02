@@ -82,6 +82,79 @@ def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
 
 PROTOCOL_VERSION = "2025-03-26"
 
+MCP_INSTRUCTIONS = (
+    "proviso is an evidentiary public-records research server. Follow this contract strictly:\n"
+    "1. Five typed Outcomes (every Outcome returns with isError=false via `outcome`): "
+    "`Hit` (records found), `VerifiedAbsence` (bounded zero-result proof), `AccessBlocker` "
+    "(403/404/WAF/SPA/bad-id -- NEVER an absence), `RateLimited` (budget/429/incomplete coverage "
+    "-- check `proviso_limits`, do not tight-loop), and `AwaitingHuman` (CAPTCHA/login gate with "
+    "`resume_token`; inspect via `proviso_gate_get`).\n"
+    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (exact query string + params; "
+    "`exact_match_supported=false` means token/fuzzy match) bounded by `not_searched` and `caveats`. "
+    "Never state an unqualified negative.\n"
+    "3. Counts & phrases: cite `total_matches` only when present (`counts=true`), never `len(results)` "
+    "trimmed by `limit`. Pass `options={\"exact\": true}` (or quote `'\"Phrase\"'`) on `sec`/`courtlistener`.\n"
+    "4. Discovery & bulk: call `proviso_sources(source=...)` before passing `options`; check `bulk_ready` "
+    "(`proviso_investigate` skips cold bulk sources unless `include_cold_bulk=true` or warmed via "
+    "`proviso bulk warm`). Toggle optional packs with `proviso_pack_manage`, configure SEC contact info with "
+    "`proviso config set contact-email`, and log friction via `proviso_feedback`.\n"
+    "5. Verbatim extraction: use `proviso_extract` for quotes/IDs/PDFs (check `provenance.source==\"ocr\"`). "
+    "Never bypass walls. Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
+)
+
+MCP_RESOURCES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "proviso://skill/proviso-usage",
+        "proviso-usage",
+        "Epistemic contract, typed Outcome rules, CLI/MCP workflows, and verbatim extraction guide (SKILL.md).",
+        "SKILL.md",
+    ),
+    (
+        "proviso://references/sources",
+        "proviso-sources-reference",
+        "Per-source syntax, identifier formats, counting rules, and caveats across built-in and optional sources.",
+        "references/sources.md",
+    ),
+)
+
+
+def skill_asset_dir() -> Path:
+    """Return bundled `_skills/proviso-usage` (or repo `skills/proviso-usage` in editable checkouts)."""
+    pkg_root = Path(__file__).resolve().parent
+    bundled = pkg_root / "_skills" / "proviso-usage"
+    if (bundled / "SKILL.md").is_file():
+        return bundled
+    return pkg_root.parent / "skills" / "proviso-usage"
+
+
+def list_mcp_resources() -> list[dict[str, Any]]:
+    """Return MCP resource descriptors exposed via `resources/list`."""
+    return [
+        {
+            "uri": uri,
+            "name": name,
+            "description": desc,
+            "mimeType": "text/markdown",
+        }
+        for uri, name, desc, _rel in MCP_RESOURCES
+    ]
+
+
+def read_mcp_resource(uri: str) -> list[dict[str, Any]]:
+    """Read an allowlisted MCP markdown resource without initializing store.db."""
+    base = skill_asset_dir()
+    for res_uri, _name, _desc, rel_path in MCP_RESOURCES:
+        if uri == res_uri:
+            target = base / rel_path
+            if not target.is_file():
+                raise FileNotFoundError(f"Bundled resource file missing: {rel_path}")
+            return [{
+                "uri": res_uri,
+                "mimeType": "text/markdown",
+                "text": target.read_text(encoding="utf-8"),
+            }]
+    raise KeyError(uri)
+
 
 def list_mcp_tools() -> list[dict[str, Any]]:
     """Return MCP tool definitions exposing proviso capabilities."""
@@ -761,12 +834,45 @@ def handle_jsonrpc_message(
             "id": msg_id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": True}},
+                "capabilities": {"tools": {"listChanged": True}, "resources": {}},
                 "serverInfo": {"name": "proviso", "version": __version__},
+                "instructions": MCP_INSTRUCTIONS,
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": list_mcp_resources()}}
+    if method == "resources/templates/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resourceTemplates": []}}
+    if method == "resources/read":
+        params = message.get("params") or {}
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if not isinstance(uri, str) or not uri.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: 'uri' string is required"},
+            }
+        try:
+            contents = read_mcp_resource(uri.strip())
+        except KeyError:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32002,
+                    "message": f"Resource not found: {uri}",
+                    "data": {"uri": uri},
+                },
+            }
+        except FileNotFoundError as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32603, "message": f"Internal error: {e}"},
+            }
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"contents": contents}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": list_mcp_tools()}}
     if method == "tools/call":

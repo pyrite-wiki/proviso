@@ -253,10 +253,60 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
     """Phase 2 MCP server handles JSON-RPC lifecycle, tool dispatch, and stdio transport."""
     s, L = _kit(tmp_path)
 
-    # 1. Initialize + ping + notifications + unknown method
+    # 1. Initialize + instructions + resources + ping + notifications + unknown method
     init_resp = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     assert init_resp["result"]["protocolVersion"] == mcp_server.PROTOCOL_VERSION
     assert init_resp["result"]["serverInfo"]["name"] == "proviso"
+    assert init_resp["result"]["capabilities"] == {"tools": {"listChanged": True}, "resources": {}}
+    instr = init_resp["result"]["instructions"]
+    assert 800 <= len(instr) <= 1600
+    for term in (
+        "Hit",
+        "VerifiedAbsence",
+        "AccessBlocker",
+        "RateLimited",
+        "AwaitingHuman",
+        "not_searched",
+        "total_matches",
+        "proviso_sources",
+        "bulk_ready",
+        "proviso_pack_manage",
+        "proviso_feedback",
+        "proviso://skill/proviso-usage",
+        "proviso://references/sources",
+    ):
+        assert term in instr
+
+    res_list = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 101, "method": "resources/list"})
+    res_uris = {r["uri"]: r for r in res_list["result"]["resources"]}
+    assert set(res_uris) == {"proviso://skill/proviso-usage", "proviso://references/sources"}
+    assert all(r["mimeType"] == "text/markdown" for r in res_uris.values())
+
+    tmpl_list = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 102, "method": "resources/templates/list"})
+    assert tmpl_list["result"] == {"resourceTemplates": []}
+
+    root_dir = pathlib.Path(__file__).resolve().parent.parent
+    r_skill = mcp_server.handle_jsonrpc_message({
+        "jsonrpc": "2.0", "id": 103, "method": "resources/read",
+        "params": {"uri": "proviso://skill/proviso-usage"},
+    })
+    assert r_skill["result"]["contents"][0]["text"] == (
+        root_dir / "proviso" / "_skills" / "proviso-usage" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    r_refs = mcp_server.handle_jsonrpc_message({
+        "jsonrpc": "2.0", "id": 104, "method": "resources/read",
+        "params": {"uri": "proviso://references/sources"},
+    })
+    assert r_refs["result"]["contents"][0]["text"] == (
+        root_dir / "proviso" / "_skills" / "proviso-usage" / "references" / "sources.md"
+    ).read_text(encoding="utf-8")
+    for bad_uri in ("proviso://skill/nope", "proviso://../../etc/passwd"):
+        r_bad = mcp_server.handle_jsonrpc_message({
+            "jsonrpc": "2.0", "id": 105, "method": "resources/read", "params": {"uri": bad_uri},
+        })
+        assert r_bad["error"]["code"] == -32002
+    r_missing = mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 106, "method": "resources/read", "params": {}})
+    assert r_missing["error"]["code"] == -32602
 
     assert mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     assert mcp_server.handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})["result"] == {}

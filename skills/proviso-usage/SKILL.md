@@ -38,6 +38,8 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 ### 1. Preflight, Discovery & Optional Source Packs
 
 - **Health & config check:** `$CS doctor` (keys, extraction binaries `pdftotext`/`tesseract`, SQLite DB size, contact email config, plugin errors).
+- **SEC & polite-pool identity:** `$CS config set contact-email <email>` (persists `0600` `~/.proviso/config.json` without creating `store.db`).
+- **Local bulk indexes (`fara`, `sanctions`, `icij`, `brokers`, `fec`):** `$CS bulk status` (read-only) and `$CS bulk warm` (pre-warms `fara`, `sanctions`, `icij`; `investigate` skips cold bulk indexes safely as `ColdBulkSkipped` unless warmed or passed `--include-cold-bulk`).
 - **Maintenance:** `$CS store prune --calls-older-than 7d --vacuum` to reclaim old ledger timestamps and cache space.
 - **Inspect sources & options before querying:**
   - `$CS sources --brief` (compact table of active sources)
@@ -57,12 +59,15 @@ Exit codes **below `10`** (`1` uncaught exception, `2` usage error, `3` no local
 $CS --wait web "detention contract"                           # keyless Mwmbl default (or Brave/Serper/Tavily/SearXNG)
 $CS web "detention audit" --provider brave --freshness pw
 $CS investigate "CoreCivic" --domain corecivic.com            # multi-source sweep + CIK/EIN/UEI/domain pivots
+$CS investigate "CoreCivic" --include-cold-bulk               # include cold bulk indexes in this sweep
 $CS usaspending "Booz Allen Hamilton" --count                 # real federal contract total
 $CS usaspending "GEO Group" --agency ICE --sum                # obligated dollar sum across pages
 $CS samgov "detention" --active-only                          # pre-award solicitations, RFIs, J&As
 $CS courtlistener '"CoreCivic"' --type r                      # quoted phrase for real docket count
+$CS courtlistener "Purdue Pharma" --exact                     # auto-quote multi-word phrase on CourtListener
 $CS courtlistener --docket dcd:1:26-cv-01352                  # full docket entries + Last Updated bound
 $CS sec '"CoreCivic"' --forms 10-K,10-Q,8-K                   # SEC EDGAR full-text (exact phrase requires quotes)
+$CS sec "CoreCivic" --exact                                   # auto-quote exact-phrase EFTS search
 $CS sec --company CXW --forms 8-K                             # submissions by CIK, ticker, or name
 $CS fedreg "immigration detention" --type rule                # Federal Register rules/notices (real count)
 $CS lda --client "Purdue Pharma" --year 2008                  # Senate LD-1/LD-2 filings (1999-present)
@@ -87,10 +92,13 @@ See [references/sources.md](references/sources.md) for per-source syntax, traps,
 ### 4. MCP Tools Quick Map
 
 When connected via `proviso mcp` / `proviso-mcp`:
-- `proviso_sources`: Defaults to `brief=True` when listing all sources; pass `source="<name>"` for full `options` schema and `not_searched` scope.
-- `proviso_search`: Pass `source`, `query` (or `options={...}` for filter-only queries like `sec --cik` or `usaspending --idv`). Unknown `options` fail closed as `AccessBlocker(wrong-identifier-type)`.
-- `proviso_investigate`: Defaults to `compact=True` (pivots + top 3 hits per source; pass `compact=False` for full objects).
-- `proviso_extract`: Strips chrome and iXBRL hidden metadata, extracts tables cleanly, reads PDFs verbatim, and reports `truncated` / `total_chars` / `returned_chars` (`max_chars=12000` default; `0` for unlimited).
+- `proviso_sources`: Defaults to `brief=True` when listing all sources (includes `bulk_ready` on `driver == "bulk"`); pass `source="<name>"` for full `options` schema and `not_searched` scope.
+- `proviso_search`: Pass `source`, `query` (or `options={...}` for filter-only queries like `sec --cik` or `usaspending --idv`; `options={"exact": true}` on `sec`/`courtlistener`). Unknown `options` fail closed as `AccessBlocker(wrong-identifier-type)`.
+- `proviso_investigate`: Defaults to `compact=True` (pivots + top 3 hits per source; skips cold bulk sources unless `include_cold_bulk=True` or warmed via `proviso bulk warm`; pass `compact=False` for full objects).
+- `proviso_extract`: Strips chrome and iXBRL hidden metadata, extracts tables cleanly, reads PDFs verbatim, and reports `truncated` / `total_chars` / `returned_chars` (`max_chars=12000` default; `0` for unlimited). Every Outcome returns with `isError=false`.
+- `proviso_gate_list` / `proviso_gate_get`: Inspect pending, completed (`state="done"` with cached `Outcome`), or cancelled gates by `resume_token`.
+- `proviso_pack_manage` / `proviso_feedback`: Toggle opt-in packs or append private `0600` usability friction notes without creating `store.db`.
+- **Resources (`resources/list`, `resources/read`):** Read `proviso://skill/proviso-usage` (`SKILL.md`) and `proviso://references/sources` (`references/sources.md`) on demand.
 
 ## `extract` — Verbatim Quotes, Tables & PDFs
 
@@ -101,6 +109,7 @@ $CS extract <url-or-file> --grep "DEFENDANT" --grep "DISMISS|JUDGMENT"
 $CS extract <url-or-file> --ids                # PIIDs, dockets, UEI, CAGE, EIN, dollar figures
 $CS extract <url-or-file> --tables --text
 $CS extract <url-or-file> --text --max-chars 12000
+$CS extract <url-or-file> --text --no-truncate  # disable terminal cap
 ```
 
 - **PDFs:** Reads embedded text layer verbatim when present (`PDF text layer`). If scanned without embedded text, falls back to OCR unless `--no-ocr` is set and marks output `source: OCR (...) -- NOT verbatim`. Verify OCR'd identifiers before citing.
@@ -109,7 +118,7 @@ $CS extract <url-or-file> --text --max-chars 12000
 ## Walls, 404s, Public-Records Browser Tier & Scope Limits
 
 - **Allow-listed browser tier (`$CS hosts`):** Only state/county public-records portals and configured allow-listed hosts can use `browser` or `extract --browser`. If blocked on a non-allow-listed commercial/publisher domain (or behind Cloudflare/paywall), record the `AccessBlocker` and stop on that source — never bypass walls.
-- **Human gates:** When an allow-listed host triggers a human challenge, `AwaitingHuman` returns a `resume_token`. Clear gates manually in `$CS gate ui`, list via `$CS gate list`, or dismiss test/stale gates via `$CS gate cancel <token>`.
+- **Human gates:** When an allow-listed host triggers a human challenge, `AwaitingHuman` returns a `resume_token`. Clear gates manually in `$CS gate ui`, list via `$CS gate list --state all`, inspect via `$CS gate get <token>`, resume from saved HTML with `$CS gate resume <token> --file <saved.html>` (parses + warms cache automatically), or dismiss stale gates via `$CS gate cancel <token>`.
 - **HTTP 404:** Usually `AccessBlocker` (`wrong path` vs upstream outage) unless a source explicitly declares 404 as absence (`fedreg`, `samgov` detail, `nonprofit` EIN, `openfda`). Never report a generic 404 as non-existence.
 - **Out of scope:** Publication-coverage volume counts ("how many articles has Site X ever published about Y") are outside this tool's epistemic contract — never extrapolate site search totals into a census.
 
