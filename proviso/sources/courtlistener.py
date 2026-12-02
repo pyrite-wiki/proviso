@@ -27,7 +27,13 @@ from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, absence_meta, replay_cached,
                             verified_absence)
-from ..core.source import RecognizedEmpty, json_rows, run_source
+from ..core.source import (
+    RecognizedEmpty,
+    ensure_exact_phrase,
+    is_single_quoted_phrase,
+    json_rows,
+    run_source,
+)
 from ..core.store import CachePoisoned, Store, cache_key, open_store
 
 API = "https://www.courtlistener.com/api/rest/v4"
@@ -194,27 +200,30 @@ def _parse(body: str, query: str = "", store=None) -> list[Result]:
 
 def search(query: str, kind: str = "r", court: str | None = None,
            store: Store | None = None, limiter: Limiter | None = None,
-           use_cache: bool = True, cursor: str | None = None):
+           use_cache: bool = True, cursor: str | None = None,
+           *, exact: bool = False):
     """Search. kind: r=RECAP dockets, rd=documents, o=opinions, p=people."""
     with open_store(store) as store:
-        url = f"{API}/search/?q={quote(query)}&type={kind}"
+        eff_query = ensure_exact_phrase(query, exact)
+        is_exact = is_single_quoted_phrase(eff_query)
+        url = f"{API}/search/?q={quote(eff_query)}&type={kind}"
         if court:
             url += f"&court={court}"
         if cursor:
             url += f"&cursor={quote(cursor)}"
         return run_source(
-            query, source=SOURCE, url=url,
+            eff_query, source=SOURCE, url=url,
             searched=f"courtlistener search (type={kind})",
-            parse=lambda b: _parse(b, query, store), store=store, limiter=limiter, use_cache=use_cache,
+            parse=lambda b: _parse(b, eff_query, store), store=store, limiter=limiter, use_cache=use_cache,
             corpus=("CourtListener: federal + some state courts. RECAP holds only what a user "
                     "has purchased from PACER and uploaded."),
-            exact_match_supported=query.strip().startswith('"'),
+            exact_match_supported=is_exact,
             not_searched=["state courts absent from CourtListener",
                           "PACER documents nobody has purchased into RECAP",
                           "sealed and expunged matters"],
-            caveats=([] if query.strip().startswith('"') else
+            caveats=([] if is_exact else
                      ["UNQUOTED query: CourtListener tokenises, so this searched for the WORDS, "
-                      "not the phrase. Re-run quoted before relying on this negative."]),
+                      "not the phrase. Re-run with `--exact` (or quoted) before relying on this negative."]),
             cache_params={"kind": kind, "court": court, "cursor": cursor}, headers=_headers(),
         )
 

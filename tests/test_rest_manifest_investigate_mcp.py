@@ -521,3 +521,72 @@ def test_no_python310_incompatible_fstring_backslashes():
                                 bad.append(f"{py.relative_to(root)}:{node.lineno}: {seg}")
     assert not bad, "Python 3.10-incompatible backslash inside f-string expression:\n" + "\n".join(bad)
 
+
+def test_exact_phrase_cli_mcp_and_investigate_entity_quoting(tmp_path, monkeypatch, capsys):
+    """#9: CLI --exact, MCP options.exact, and run_investigation auto-quote multi-word entities on sec/courtlistener."""
+    from proviso.cli import EXIT_VERIFIED_ABSENCE
+    seen: list[tuple[str, str]] = []
+
+    def _fake_fetch(url, *, source, query="", **kw):
+        seen.append((source, url))
+        if source == "sec":
+            return json.dumps({"hits": {"total": {"value": 0}, "hits": []}}), None
+        if source == "courtlistener":
+            return json.dumps({"count": 0, "results": []}), None
+        return "{}", None
+
+    from proviso.core import conformance as _conf
+    saved = _conf.patch_fetch_targets(_fake_fetch)
+    monkeypatch.setenv("PROVISO_DB", str(tmp_path / "exact_cli.db"))
+    try:
+        # CLI --exact
+        rc_sec = main(["--json", "sec", "Purdue Pharma", "--exact"])
+        assert rc_sec == EXIT_VERIFIED_ABSENCE
+        sec_j = json.loads(capsys.readouterr().out)
+        assert sec_j["asked"][0]["query"] == '"Purdue Pharma"'
+        assert sec_j["asked"][0]["exact_match_supported"] is True
+
+        rc_cl = main(["--json", "courtlistener", "Purdue Pharma", "--exact"])
+        assert rc_cl == EXIT_VERIFIED_ABSENCE
+        cl_j = json.loads(capsys.readouterr().out)
+        assert cl_j["asked"][0]["query"] == '"Purdue Pharma"'
+
+        # MCP options={"exact": True}
+        with Store(tmp_path / "exact_mcp.db") as st:
+            res = mcp_server.call_mcp_tool(
+                "proviso_search",
+                {"source": "sec", "query": "CoreCivic Holdings", "use_cache": False, "options": {"exact": True}},
+                store=st, limiter=Limiter(st),
+            )
+            assert res["isError"] is False
+            data = json.loads(res["content"][0]["text"])
+            assert data["asked"][0]["query"] == '"CoreCivic Holdings"'
+            assert data["asked"][0]["exact_match_supported"] is True
+
+            # run_investigation quotes multi-word entity automatically on sec/courtlistener
+            seen.clear()
+            rep = investigate.run_investigation(
+                "Purdue Pharma",
+                sources=["sec", "courtlistener"],
+                store=st,
+                limiter=Limiter(st),
+                use_cache=False,
+            )
+            assert rep["outcomes"]["sec"]["asked"][0]["query"] == '"Purdue Pharma"'
+            assert rep["outcomes"]["courtlistener"]["asked"][0]["query"] == '"Purdue Pharma"'
+            assert any("q=%22Purdue+Pharma%22" in u for src, u in seen if src == "sec")
+            assert any("q=%22Purdue%20Pharma%22" in u for src, u in seen if src == "courtlistener")
+
+            # Boolean query is NOT wrapped as a single phrase
+            seen.clear()
+            rep_bool = investigate.run_investigation(
+                "Purdue OR Sackler",
+                sources=["sec"],
+                store=st,
+                limiter=Limiter(st),
+                use_cache=False,
+            )
+            assert rep_bool["outcomes"]["sec"]["asked"][0]["query"] == "Purdue OR Sackler"
+    finally:
+        _conf._restore_fetches(saved)
+

@@ -232,7 +232,7 @@ def _run_single_source_with_store(
         cl_kind = str(_opt(ex, "type", "kind", default="r"))
         return courtlistener.search(
             query, cl_kind, ex.get("court"), store, limiter, use_cache,
-            cursor=ex.get("cursor"),
+            cursor=ex.get("cursor"), exact=bool(ex.get("exact", False)),
         )
 
     def _usaspending() -> Outcome:
@@ -465,6 +465,7 @@ def _run_single_source_with_store(
                 date_from=_opt(ex, "date_from", "from"),
                 date_to=_opt(ex, "date_to", "to"),
                 entity=ex.get("entity"),
+                exact=bool(ex.get("exact", False)),
                 page=int(ex.get("page") or 1),
                 limit=cap,
                 store=store,
@@ -762,6 +763,19 @@ def _run_batch(
     return {name: ordered[name] for name, _ in tasks}
 
 
+_PHRASE_CAPABLE_SOURCES: frozenset[str] = frozenset({"sec", "courtlistener"})
+_BOOL_QUERY_RE = re.compile(r"\b(?:AND|OR|NOT)\b")
+
+
+def _needs_entity_phrase_exact(query: str) -> bool:
+    q = (query or "").strip()
+    if len(q.split()) < 2:
+        return False
+    if q.startswith('"') or '"' in q or _BOOL_QUERY_RE.search(q):
+        return False
+    return True
+
+
 def run_investigation(
     query: str,
     *,
@@ -778,11 +792,12 @@ def run_investigation(
         active_limiter = limiter or Limiter(active_store)
 
         requested = list(sources) if sources else list(DEFAULT_SOURCES)
+        use_exact_entity = _needs_entity_phrase_exact(query)
         primary_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = [
             (
                 src,
-                lambda s, l, src=src: run_single_source(
-                    src, query, limit=limit, store=s, limiter=l, use_cache=use_cache
+                lambda s, l, src=src, src_extra=({"exact": True} if (use_exact_entity and src in _PHRASE_CAPABLE_SOURCES) else None): run_single_source(
+                    src, query, limit=limit, store=s, limiter=l, use_cache=use_cache, extra=src_extra
                 ),
             )
             for src in requested

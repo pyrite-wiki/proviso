@@ -28,7 +28,13 @@ from urllib.parse import quote, urlencode
 from ..core.http import SEC_DEFAULT_UA as DEFAULT_UA, fetch, sec_user_agent
 from ..core.limits import Limiter
 from ..core.results import AccessBlocker, Blocker, Coverage, Result
-from ..core.source import RecognizedEmpty, Unanswerable, run_source
+from ..core.source import (
+    RecognizedEmpty,
+    Unanswerable,
+    ensure_exact_phrase,
+    is_single_quoted_phrase,
+    run_source,
+)
 from ..core.store import Store, cache_key, open_store
 
 SOURCE = "sec"
@@ -155,12 +161,15 @@ _EFTS_NOT_SEARCHED = [
 
 def fulltext(query: str, *, forms: str | None = None,
              date_from: str | None = None, date_to: str | None = None,
-             entity: str | None = None, page: int = 1, limit: int = 25,
+             entity: str | None = None, exact: bool = False,
+             page: int = 1, limit: int = 25,
              store: Store | None = None, limiter: Limiter | None = None,
              use_cache: bool = True):
     """Search SEC EDGAR full text (EFTS) across filings from 2001 onward (#1)."""
     with open_store(store) as store:
-        params = [("q", query)]
+        eff_query = ensure_exact_phrase(query, exact)
+        is_exact = is_single_quoted_phrase(eff_query)
+        params = [("q", eff_query)]
         if forms:
             params.append(("forms", ",".join(f.strip().upper() for f in forms.split(",") if f.strip())))
         if date_from or date_to:
@@ -176,20 +185,19 @@ def fulltext(query: str, *, forms: str | None = None,
             params.append(("from", str((page - 1) * limit)))
 
         url = f"{EFTS_API}?{urlencode(params)}"
-        exact = query.strip().startswith('"') and query.strip().endswith('"')
         return run_source(
-            query, source=SOURCE, url=url,
+            eff_query, source=SOURCE, url=url,
             searched="sec edgar full-text search (EFTS, 2001+)",
-            parse=lambda b: _parse_efts(b, query, store),
+            parse=lambda b: _parse_efts(b, eff_query, store),
             headers=_headers(),
             store=store, limiter=limiter, use_cache=use_cache,
-            exact_match_supported=exact,
+            exact_match_supported=is_exact,
             corpus="SEC EDGAR Full-Text Search (EFTS): electronic SEC filings from 2001 to present.",
             not_searched=list(_EFTS_NOT_SEARCHED) + (
                 [f"form types other than {forms}"] if forms else []),
-            caveats=([] if exact else [
+            caveats=([] if is_exact else [
                 "UNQUOTED query: EFTS matches filings containing all terms anywhere in the document. "
-                "Quote the phrase (`'\"exact phrase\"'`) for an exact-phrase search."
+                "Pass `--exact` (or quote `'\"exact phrase\"'`) for an exact-phrase search."
             ]),
             cache_params={"mode": "fulltext", "forms": forms, "date_from": date_from,
                           "date_to": date_to, "entity": entity, "page": page},

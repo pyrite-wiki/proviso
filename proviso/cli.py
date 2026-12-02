@@ -314,7 +314,7 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
         if not a.query:
             print("courtlistener needs a query (or --docket <court>:<number>)", file=sys.stderr)
             return EXIT_USAGE
-        return _emit(courtlistener.search(a.query, a.type, a.court, store, limiter, use_cache, cursor=a.cursor),
+        return _emit(courtlistener.search(a.query, a.type, a.court, store, limiter, use_cache, cursor=a.cursor, exact=a.exact),
                      a.json or a.format == "json", a.limit)
 
     if a.cmd == "usaspending":
@@ -423,8 +423,8 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
             print("sec needs a query, --fulltext <query>, or --company <name|ticker|CIK>", file=sys.stderr)
             return EXIT_USAGE
         return _emit(sec_src.fulltext(q, forms=a.forms, date_from=a.date_from, date_to=a.date_to,
-                                      entity=a.entity, page=a.page, limit=a.limit, store=store,
-                                      limiter=limiter, use_cache=use_cache), a.json, a.limit)
+                                      entity=a.entity, exact=a.exact, page=a.page, limit=a.limit,
+                                      store=store, limiter=limiter, use_cache=use_cache), a.json, a.limit)
 
     if a.cmd == "fara":
         from .sources import fara as fara_src
@@ -520,6 +520,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                    help="--docket only: filter docket entries by regex")
     c.add_argument("--format", choices=["rich", "json"], default="rich",
                    help="json is equivalent to the global --json")
+    c.add_argument("--exact", action="store_true",
+                   help="wrap query in phrase quotes for exact-phrase matching")
     c.add_argument("--cursor",
                    help="next page: pass meta.next_cursor from a prior result "
                         "(v4 pages by cursor, not page number)")
@@ -648,6 +650,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     sc.add_argument("--entity", help="filter --fulltext to a CIK or entity name")
     sc.add_argument("--from", dest="date_from", help="filing date on/after YYYY-MM-DD")
     sc.add_argument("--to", dest="date_to", help="filing date on/before YYYY-MM-DD")
+    sc.add_argument("--exact", action="store_true",
+                    help="wrap full-text query in phrase quotes for exact-phrase EFTS matching")
     sc.add_argument("--page", type=int, default=1)
     _limit(sc)
 

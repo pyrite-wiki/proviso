@@ -35,6 +35,7 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "since": "YYYY-MM-DD lower bound for docket-watch entries",
         "grep": "regex filter for docket-watch entries (alias: docket_grep)",
         "docket_grep": "alias for grep",
+        "exact": "bool — wrap query in phrase quotes for exact-phrase matching",
         "cursor": "pagination cursor from prior meta.next_cursor",
     },
     "usaspending": {
@@ -110,6 +111,7 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "date_to": "YYYY-MM-DD filing date end (alias: to)",
         "from": "alias for date_from",
         "to": "alias for date_to",
+        "exact": "bool — wrap full-text query in phrase quotes for exact-phrase EFTS matching",
         "page": "int page number (default: 1)",
     },
     "sanctions": {
@@ -325,7 +327,7 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
                 "most state trial-court dockets",
             ),
             caveats=(
-                "Unquoted queries are tokenized and stemmed; quote multi-word names or phrases when counting.",
+                "Unquoted queries are tokenized and stemmed; pass `--exact` or quote multi-word names/phrases when counting.",
                 "In `--docket` watch mode, RECAP reflects the docket only as of its `Last Updated` timestamp, not real-time PACER.",
             ),
             exact_match_supported=None,
@@ -492,7 +494,7 @@ def build_builtin_specs(spec_cls: Any) -> list[Any]:
                 "pre-2001 paper filings not digitized in EDGAR EFTS",
             ),
             caveats=(
-                "Quote multi-word entity names in full-text search (`'\"CoreCivic\"'`) for exact phrase matching.",
+                "Pass `--exact` or quote multi-word entity names in full-text search (`'\"CoreCivic\"'`) for exact phrase matching.",
                 "Company-name lookup can match multiple CIKs (parent, subsidiary, historical registrant); verify the 10-digit CIK.",
             ),
             exact_match_supported=None,

@@ -779,3 +779,51 @@ def test_usaspending_post_4xx_is_not_labelled_server_error(monkeypatch):
     monkeypatch.setattr(u, "_post", lambda path, body, timeout=45.0: (None, ("status", "HTTP 503: down")))
     data, outcome = u._post_transport({})(u.API + "/x", source="usaspending", query="x")
     assert outcome.mechanism == Blocker.SERVER_ERROR
+
+
+def test_sec_and_courtlistener_exact_option_and_cache_isolation(tmp_path, monkeypatch):
+    """#9: --exact wraps multi-word phrases cleanly without double-quoting and isolates cache keys."""
+    from proviso.sources import courtlistener as cl, sec
+
+    seen_urls: list[str] = []
+
+    def _fake_fetch(url, *, source, query="", **kw):
+        seen_urls.append(url)
+        if source == "sec":
+            return json.dumps({"hits": {"total": {"value": 0}, "hits": []}}), None
+        return json.dumps({"count": 0, "results": []}), None
+
+    from proviso.core import conformance as _conf
+    saved = _conf.patch_fetch_targets(_fake_fetch)
+    s = Store(tmp_path / "exact.db")
+    try:
+        lim = Limiter(s)
+
+        # 1. sec unquoted vs exact=True (no cache bleed, proper URL encoding & Probe)
+        out_unq = sec.fulltext("Purdue Pharma", store=s, limiter=lim, use_cache=True)
+        assert isinstance(out_unq, VerifiedAbsence)
+        assert out_unq.probes[0].exact_match_supported is False
+        assert any("UNQUOTED" in c for c in out_unq.caveats)
+
+        out_ex = sec.fulltext("Purdue Pharma", exact=True, store=s, limiter=lim, use_cache=True)
+        assert isinstance(out_ex, VerifiedAbsence)
+        assert out_ex.coverage.cache_hits == 0
+        assert "q=%22Purdue+Pharma%22" in seen_urls[-1]
+        assert out_ex.probes[0].query == '"Purdue Pharma"'
+        assert out_ex.probes[0].exact_match_supported is True
+        assert not any("UNQUOTED" in c for c in out_ex.caveats)
+
+        # Already-quoted phrase + exact=True stays single-quoted and shares cache key
+        out_idemp = sec.fulltext('"Purdue Pharma"', exact=True, store=s, limiter=lim, use_cache=True)
+        assert out_idemp.coverage.cache_hits == 1
+        assert out_idemp.probes[0].query == '"Purdue Pharma"'
+
+        # 2. courtlistener exact=True
+        cl_out = cl.search("Force Science Institute", exact=True, store=s, limiter=lim, use_cache=False)
+        assert isinstance(cl_out, VerifiedAbsence)
+        assert "q=%22Force%20Science%20Institute%22" in seen_urls[-1]
+        assert cl_out.to_dict()["asked"][0]["query"] == '"Force Science Institute"'
+        assert cl_out.probes[0].exact_match_supported is True
+    finally:
+        _conf._restore_fetches(saved)
+        s.close()

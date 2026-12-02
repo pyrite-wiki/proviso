@@ -88,6 +88,23 @@ def json_rows(data, key: str = "results", total_key: str | None = "count"):
                                            if total_key and total is not None else ""))
 
 
+def is_single_quoted_phrase(query: str) -> bool:
+    """True when `query` is wrapped as a single exact phrase `"..."` with no inner quotes."""
+    q = (query or "").strip()
+    return len(q) >= 2 and q.startswith('"') and q.endswith('"') and '"' not in q[1:-1]
+
+
+def ensure_exact_phrase(query: str, exact: bool = False) -> str:
+    """Wrap `query` in double quotes when `exact=True`, avoiding nested `""...""` quotes."""
+    q = (query or "").strip()
+    if not exact or not q:
+        return query
+    if is_single_quoted_phrase(q):
+        return q
+    inner = q.strip('"').replace('"', " ").strip()
+    return f'"{inner}"' if inner else query
+
+
 def run_source(
     query: str,
     *,
