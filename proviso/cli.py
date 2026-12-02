@@ -202,6 +202,8 @@ def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
                     print(f"     {r.snippet[:140]}")
                 if r.meta.get("entity_caveat"):
                     print(f"     !! {r.meta['entity_caveat']}")
+            if outcome.not_searched:
+                print(f"NOT searched: {', '.join(outcome.not_searched)}")
         elif isinstance(outcome, VerifiedAbsence):
             asked = _asked_strings(outcome)
             if asked:

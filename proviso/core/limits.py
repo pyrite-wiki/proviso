@@ -201,10 +201,10 @@ POLICIES: dict[str, Policy] = {
         windows=[(60, 10), (3600, 60)], min_interval_s=1.0, index_origin="own-index",
         note="ICIJ Offshore Leaks bulk CSV/ZIP index in local SQLite.",
     ),
-    # Four-state data-broker registries (CA, VT, TX, OR) (#20).
+    # California data-broker registry (CA CPPA; VT/TX/OR have no bulk feed) (#20).
     "brokers": Policy(
         windows=[(60, 15), (3600, 120)], min_interval_s=1.0, index_origin="own-index",
-        note="CA, VT, TX, OR state data-broker registries indexed locally in SQLite.",
+        note="California CPPA data-broker registry indexed locally in SQLite (VT, TX, OR have no bulk feed).",
     ),
     # GDELT DOC 2.0 global news article discovery API (#6).
     "gdelt": Policy(
@@ -304,9 +304,6 @@ SOURCE_HOSTS: list[tuple[str, str, str]] = [
     ("www.consumerfinance.gov", "/data-research/consumer-complaints/", "cfpb"),
     ("offshoreleaks-data.icij.org", "", "icij"),
     ("cppa.ca.gov", "", "brokers"),
-    ("sos.vermont.gov", "", "brokers"),
-    ("www.sos.state.tx.us", "", "brokers"),
-    ("dfr.oregon.gov", "", "brokers"),
     ("api.gdeltproject.org", "", "gdelt"),
     ("api.mwmbl.org", "", "web"),
     ("api.search.brave.com", "", "web"),

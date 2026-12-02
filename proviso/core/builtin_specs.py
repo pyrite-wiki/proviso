@@ -216,9 +216,9 @@ SOURCE_OPTIONS: dict[str, dict[str, str]] = {
         "refresh": "bool — force bulk re-download",
     },
     "brokers": {
-        "state": "all | CA | VT | TX | OR",
+        "state": "all | CA (VT, TX, OR unavailable: JS-only apps with no bulk feed)",
         "exact": "bool — exact normalized name/DBA match",
-        "refresh": "bool — force state feed re-download",
+        "refresh": "bool — force CA broker CSV feed re-download",
     },
     "gdelt": {
         "domain": "restrict articles to domain",
@@ -1578,10 +1578,11 @@ def build_builtin_specs(
         _spec(
             name="brokers",
             policy_name="brokers",
-            summary="Four-state statutory data-broker registries (CA CPPA, VT SOS, TX SOS, OR DCBS)",
-            cli_help="State statutory data-broker registries (CA, VT, TX, OR)",
-            corpus="California CPPA, Vermont SOS, Texas SOS, and Oregon DCBS statutory data-broker registration lists indexed locally.",
+            summary="California statutory data-broker registry (CA CPPA; VT/TX/OR have no bulk feed)",
+            cli_help="California statutory data-broker registry (CA; VT/TX/OR unavailable: no bulk feed)",
+            corpus="California CPPA statutory data-broker registration list indexed locally.",
             not_searched=(
+                "Vermont, Texas and Oregon data-broker registries (no bulk feed; search them at https://bizfilings.vermont.gov/databrokersearch/Search, https://texas-sos.appianportalsgov.com/data-broker-registry, https://ordcbs.mylicense.com/Verification/Search.aspx?facility=Y)",
                 "Data brokers exempt under state revenue/record thresholds or operating solely with direct-relationship exemptions",
                 "U.S. states without a statutory data-broker registration law",
             ),
@@ -1596,9 +1597,14 @@ def build_builtin_specs(
             limit_default=25,
             trim_emit_limit=True,
             args=(
-                _A("--state", default="all", help="state code (CA, VT, TX, OR, or all)", option_help="all | CA | VT | TX | OR"),
+                _A(
+                    "--state",
+                    default="all",
+                    help="state code: CA or all (currently CA only; VT, TX, OR unavailable — JS-only apps with no bulk feed)",
+                    option_help="all | CA (VT, TX, OR unavailable: JS-only apps with no bulk feed)",
+                ),
                 _A("--exact", action="store_true", help="exact normalized name/DBA match only", option_help="bool — exact normalized name/DBA match"),
-                _A("--refresh", action="store_true", help="force re-download of state broker CSV feeds"),
+                _A("--refresh", action="store_true", help="force re-download of California broker CSV feed"),
                 _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
             ),
             run=_r._run_brokers,

@@ -1,8 +1,10 @@
-"""Four-state data-broker registries client (`proviso brokers`, Issue #20).
+"""California data-broker registry client (`proviso brokers`, Issue #20).
 
-Covers state regulator lists OF data brokers (California CPPA, Vermont SOS,
-Texas SOS, and Oregon DCBS) with DBA / legal-suffix normalization and explicit
-registry snapshot dating on `VerifiedAbsence`.
+Covers the California CPPA statutory data-broker registry with DBA /
+legal-suffix normalization and explicit registry snapshot dating on
+`VerifiedAbsence`. Vermont, Texas, and Oregon publish JS-only search apps
+with no bulk download (see `NO_BULK_FEED`) and are explicitly reported as
+unsearched or blocked (`Blocker.JS_ONLY`).
 """
 from __future__ import annotations
 
@@ -45,11 +47,33 @@ from ..core.results import AccessBlocker, Blocker, Coverage, RateLimited, Result
 from ..core.store import Store, open_store
 
 SOURCE = "brokers"
-STATE_FEEDS = {
+STATE_FEEDS: dict[str, str] = {
     "CA": "https://cppa.ca.gov/data_broker_registry/registry.csv",
-    "VT": "https://sos.vermont.gov/media/databrokers.csv",
-    "TX": "https://www.sos.state.tx.us/statdoc/data-brokers.csv",
-    "OR": "https://dfr.oregon.gov/business/reg/Documents/data-brokers.csv",
+}
+
+#: Verified 2026-12-02: Vermont, Texas, and Oregon publish their data-broker
+#: registries only as JS-only search apps with no bulk download (the old CSV
+#: URLs return 404). Each entry is `(official_page, search_url)`.
+NO_BULK_FEED: dict[str, tuple[str, str]] = {
+    "VT": (
+        "https://sos.vermont.gov/business-services/other-filings/data-broker",
+        "https://bizfilings.vermont.gov/databrokersearch/Search",
+    ),
+    "TX": (
+        "https://texas-sos.appianportalsgov.com/data-broker-registry",
+        "https://texas-sos.appianportalsgov.com/data-broker-registry",
+    ),
+    "OR": (
+        "https://dfr.oregon.gov/business/licensing/data-broker-registry",
+        "https://ordcbs.mylicense.com/Verification/Search.aspx?facility=Y",
+    ),
+}
+
+_STATE_NAMES: dict[str, str] = {
+    "CA": "California",
+    "VT": "Vermont",
+    "TX": "Texas",
+    "OR": "Oregon",
 }
 
 #: State registries take new data-broker registrations year-round (most land
@@ -68,15 +92,23 @@ _LEGAL_SUFFIX_RE = re.compile(
     re.I,
 )
 
+_NO_BULK_NOT_SEARCHED = (
+    "Vermont, Texas and Oregon data-broker registries "
+    "(no bulk feed; search them at "
+    + ", ".join(search_url for _page, search_url in NO_BULK_FEED.values())
+    + ")"
+)
+
 CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
     SOURCE,
-    corpus="California CPPA, Vermont SOS, Texas SOS, and Oregon DCBS data-broker registries.",
+    corpus="California CPPA statutory data-broker registration list indexed locally.",
     not_searched=(
-        "Data brokers exempt under state statutory thresholds (e.g. direct-relationship or revenue/record floors)",
-        "States without a statutory data-broker registry",
+        _NO_BULK_NOT_SEARCHED,
+        "Data brokers exempt under state revenue/record thresholds or operating solely with direct-relationship exemptions",
+        "U.S. states without a statutory data-broker registration law",
     ),
     caveats=(
-        "Data brokers frequently register under a holding company and operate consumer-facing sites under DBAs; check both legal names and DBA domains.",
+        "Data brokers frequently register under parent holding companies while operating consumer websites under DBAs.",
     ),
 )
 
@@ -316,16 +348,17 @@ def ensure_state_indexed(st_code: str, conn: sqlite3.Connection, cache_dir: Path
 
 
 def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, *,
-                   states: tuple[str, ...] = tuple(STATE_FEEDS),
+                   states: tuple[str, ...] | None = None,
                    force_refresh: bool = False, query: str = "brokers",
                    progress_cb=None):
-    """Ensure all `states` data-broker tables are indexed. Returns `(ok, first_err)`.
+    """Ensure indexed states in `STATE_FEEDS` are present and fresh. Returns `(ok, first_err)`.
 
-    Every state is attempted even after one fails, so a single unreachable
-    registry does not leave the others un-refreshed.
+    Every requested state in `STATE_FEEDS` is attempted even after one fails,
+    so a single unreachable registry does not leave the others un-refreshed.
     """
+    active_states = tuple(STATE_FEEDS) if states is None else tuple(st for st in states if st in STATE_FEEDS)
     first_err = None
-    for st_code in states:
+    for st_code in active_states:
         ok, err = ensure_state_indexed(
             st_code, conn, cache_dir, limiter,
             force_refresh=force_refresh, query=query, progress_cb=progress_cb,
@@ -335,7 +368,7 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
     if first_err is not None:
         return False, first_err
     if progress_cb:
-        progress_cb(f"[{SOURCE}] done ({', '.join(states)})")
+        progress_cb(f"[{SOURCE}] done ({', '.join(active_states)})")
     return True, None
 
 
@@ -352,7 +385,7 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
            refresh: bool = False, limit: int = 25, store: Store | None = None,
            limiter: Limiter | None = None, cache_dir: Path | None = None,
            use_cache: bool = True):
-    """Search state data-broker registrations (CA, VT, TX, OR)."""
+    """Search indexed state data-broker registrations (currently CA; VT/TX/OR have no bulk feed)."""
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
 
@@ -368,9 +401,49 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
             )
 
         st_filter = (state or "all").strip().upper()
-        searched = f"State data-broker registries ({st_filter}: {q_clean!r}, norm={q_norm!r})"
+        if st_filter in NO_BULK_FEED:
+            official_page, search_url = NO_BULK_FEED[st_filter]
+            st_name = _STATE_NAMES.get(st_filter, st_filter)
+            page_note = (
+                f" (official registry page: {official_page})"
+                if official_page != search_url
+                else ""
+            )
+            return AccessBlocker(
+                query=q_clean,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "no-bulk-feed"}),
+                mechanism=Blocker.JS_ONLY,
+                url=search_url,
+                detail=(
+                    f"{st_name} ({st_filter}) has no bulk data-broker download; its registry is a "
+                    f"JavaScript-only search app. Search it directly at {search_url}{page_note}. "
+                    "THIS IS NOT AN ABSENCE."
+                ),
+            )
+        if st_filter != "ALL" and st_filter not in STATE_FEEDS:
+            indexed = ", ".join(STATE_FEEDS)
+            no_bulk = ", ".join(NO_BULK_FEED)
+            return AccessBlocker(
+                query=q_clean,
+                coverage=Coverage(queried=[SOURCE], errored={SOURCE: "unsupported-state"}),
+                mechanism=Blocker.USAGE_ERROR,
+                url=STATE_FEEDS["CA"],
+                detail=(
+                    f"Unknown or unsupported broker registry state {st_filter!r}. "
+                    f"Indexed bulk feeds: {indexed} (or 'all'). "
+                    f"JS-only registries without a bulk feed: {no_bulk}. "
+                    "Nothing was searched. THIS IS NOT AN ABSENCE."
+                ),
+            )
+
+        target_states = tuple(STATE_FEEDS) if st_filter == "ALL" else (st_filter,)
+        states_label = ", ".join(target_states)
+        if target_states == ("CA",):
+            searched = f"California CPPA data-broker registry (CA: {q_clean!r}, norm={q_norm!r})"
+        else:
+            searched = f"State data-broker registries ({states_label}: {q_clean!r}, norm={q_norm!r})"
         cache_params = {
-            "state": st_filter,
+            "state": states_label,
             "exact_only": exact_only,
             "limit": limit,
             "cache_dir": str(cache_dir or ""),
@@ -379,7 +452,6 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
         conn = conn_for(cache_dir)
         degraded = None
         try:
-            target_states = tuple(STATE_FEEDS) if st_filter == "ALL" else (st_filter,)
             snap, fresh = _snapshot(conn, target_states)
             if (
                 not refresh
@@ -420,9 +492,9 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
                 clauses = ["(name_norm LIKE ? OR dba_norm LIKE ? OR LOWER(website) LIKE ?)"]
                 sql_params = [pat, pat, raw_pat]
 
-            if st_filter != "ALL":
-                clauses.append("state = ?")
-                sql_params.append(st_filter)
+            placeholders = ",".join("?" for _ in target_states)
+            clauses.append(f"state IN ({placeholders})")
+            sql_params.extend(target_states)
 
             where_sql = " AND ".join(clauses)
             matched = conn.execute(
@@ -437,8 +509,8 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
         finally:
             conn.close()
 
-        probe_params = {"normalized_variant": q_norm, "state": st_filter, "exact_only": exact_only}
-        endpoint = STATE_FEEDS.get(st_filter, STATE_FEEDS["CA"])
+        probe_params = {"normalized_variant": q_norm, "state": states_label, "exact_only": exact_only}
+        endpoint = STATE_FEEDS.get(target_states[0], STATE_FEEDS["CA"])
 
         results: list[Result] = []
         for st_c, nm, dba, reg_num, reg_dt, web, addr in matched:
@@ -485,4 +557,5 @@ def search(query: str, *, state: str = "all", exact_only: bool = False,
             exact_match_supported=True,
             cache_params=cache_params,
             degraded=degraded,
+            hit_not_searched=NOT_SEARCHED,
         )

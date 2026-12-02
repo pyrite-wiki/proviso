@@ -431,6 +431,8 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
                 entry["result_count"] = len(rows)
                 if out_d.get("caveats"):
                     entry["search_caveats"] = out_d["caveats"]
+                if out_d.get("not_searched"):
+                    entry["not_searched"] = out_d["not_searched"]
                 top_rows = []
                 for r in rows[:3]:
                     rmeta = r.get("meta") or {}
