@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from ..core.extract import is_valid_lei
 from ..core.http import fetch
@@ -469,6 +469,9 @@ def hierarchy(
         relationships = rec.get("relationships") if isinstance(rec, dict) and isinstance(rec.get("relationships"), dict) else {}
 
         def _fetch_rel_json(rel_url: str) -> tuple[dict | None, str | None]:
+            parsed_rel = urlsplit(rel_url)
+            if parsed_rel.scheme.lower() != "https" or (parsed_rel.hostname or "").lower() != "api.gleif.org":
+                return None, f"refused non-GLEIF relationship host {parsed_rel.hostname!r}"
             ck = cache_key(SOURCE, f"rel:{rel_url}")
             if use_cache:
                 cached = active_store.get_entry(ck)

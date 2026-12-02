@@ -36,7 +36,7 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 ## Who Uses Proviso
 
-- **Due Diligence & Compliance:** Screen counterparties, officers, PACs, lobbying ties, and sanctions lists across `sec`, `sanctions` (OFAC + EU), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
+- **Due Diligence & Compliance:** Screen counterparties, corporate LEI hierarchies, debarments, PACs, lobbying ties, and sanctions lists across `sec`, `gleif`, `exclusions` (SAM.gov Exclusions), `sanctions` (OFAC + EU + UK + UN), `icij`, `lda`, `fara`, `fec`, and state broker registries (`brokers`).
 - **Legal & Policy Research:** Search federal/state dockets, regulations, awards, and IRS 990 nonprofits across `courtlistener`, `fedreg`, `usaspending`, `samgov`, `nonprofit`, and opt-in `oscn` (`us-state-local`).
 - **Academic & Regulatory Research:** Cross-check retracted literature, grants, environmental citations, and safety recalls via `openalex`, `crossref`, `epa`, `openfda`, and `cfpb`.
 - **Security, OSINT & Investigations:** Inspect known exploited vulnerabilities (`kev`), Certificate Transparency logs (`crtsh`), archived URLs (`wayback`), Socrata/ArcGIS portals, and verbatim PDF/HTML extractions (`extract`).
@@ -185,7 +185,7 @@ proviso plugin check --all-optional
 
 - **Polite Contact Email (`PROVISO_CONTACT_EMAIL`):** Sent in `User-Agent` / `mailto=` headers to SEC EDGAR, Crossref, and OpenAlex (defaults to `bob@example.com`; set your own email for heavy runs, or override SEC specifically with `PROVISO_SEC_UA`).
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `COURTLISTENER_TOKEN` (higher RECAP limits), `SOCRATA_APP_TOKEN`.
-- **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `icij`, and `brokers` download official bulk CSV/ZIP feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
+- **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
 - **Optional Browser Escalation:** `pip install 'proviso[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
 

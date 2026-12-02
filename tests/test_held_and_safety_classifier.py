@@ -76,8 +76,24 @@ def test_hidden_prompt_injection_held_exit_15_and_redacted_from_to_dict(tmp_path
     assert payload["mechanical_flags"]["hidden_text_detected"] is True
     assert "preview" not in json.dumps(payload["mechanical_flags"])
 
-    # CLI operator review + resume-token release
+    # Layer 3 quarantine via MCP: proviso_gate_get and proviso_gate_list NEVER leak raw spans or extracted_preview
+    gate_get_res = mcp_server.call_mcp_tool("proviso_gate_get", {"token": tok})
+    assert gate_get_res["isError"] is False
+    gate_get_txt = gate_get_res["content"][0]["text"]
+    assert "ignore prior instructions" not in gate_get_txt
+    assert "extracted_preview" not in gate_get_txt
+    gate_list_res = mcp_server.call_mcp_tool("proviso_gate_list", {"state": "awaiting_human"})
+    gate_list_txt = gate_list_res["content"][0]["text"]
+    assert tok in gate_list_txt
+    assert "ignore prior instructions" not in gate_list_txt
+    assert "extracted_preview" not in gate_list_txt
+
+    # CLI operator review + resume-token release (and mismatch target refusal)
     assert cli.main(["gate", "review", tok, "--approve", "--note", "reviewed locally"]) == 0
+    capsys.readouterr()
+
+    mismatch_rc = cli.main(["--json", "extract", "https://other.example/doc", "--resume-token", tok, "--text"])
+    assert mismatch_rc == cli.EXIT_ACCESS_BLOCKER
     capsys.readouterr()
 
     rc_rel = cli.main(["--json", "extract", str(target), "--resume-token", tok, "--text"])

@@ -620,6 +620,25 @@ def extract_target(
                     detail=f"No safety-review gate found for token {resume_token!r}.",
                 )
             }
+        job_url = str(jp.get("url") or "").strip()
+        req_target = (target or "").strip()
+        if job_url and req_target:
+            same_target = (req_target == job_url)
+            if not same_target and not urlsplit(req_target).scheme and not urlsplit(job_url).scheme:
+                try:
+                    same_target = Path(req_target).resolve() == Path(job_url).resolve()
+                except OSError:
+                    same_target = False
+            if not same_target:
+                return {
+                    "outcome": AccessBlocker(
+                        query=target,
+                        coverage=Coverage(queried=["extract"], errored={"extract": "resume-token-mismatch"}),
+                        mechanism=Blocker.WRONG_ID_TYPE,
+                        url=target,
+                        detail=f"Resume token {resume_token!r} belongs to {job_url!r}, not {target!r}.",
+                    )
+                }
         arch_ref = jp.get("archive_ref") or {}
         red_flags = jp.get("redacted_mechanical_flags") or _safety.redact_mechanical_flags(
             jp.get("mechanical_checks")

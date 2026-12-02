@@ -187,7 +187,7 @@ def _handler(db_path=None):
             host = urlparse(f"//{self.headers.get('Host') or ''}").hostname or ""
             if host not in _LOOPBACK:
                 return False
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
                 return False
             origin = self.headers.get("Origin")

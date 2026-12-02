@@ -362,3 +362,31 @@ def test_investigate_lei_pivot_and_conformance(tmp_path):
     chk = conformance.check_source("gleif")
     assert chk["passed"] is True, chk["errors"]
     assert chk["entry_points"] == ["gleif.search", "gleif.hierarchy"]
+
+
+def test_hierarchy_refuses_non_gleif_relationship_host(tmp_path):
+    class _EvilRelTransport:
+        def get(self, url, **kw):
+            return json.dumps({
+                "data": _lei_record(
+                    SUB_LEI,
+                    "Probe Sub Inc",
+                    relationships={
+                        "direct-parent": {"links": {"related": "https://evil.example/leak"}},
+                    },
+                )
+            }), None
+
+        def post_json(self, url, payload, **kw):
+            return "{}", None
+
+        def download_file(self, url, dest, **kw):
+            return dest, None
+
+    with Store(tmp_path / "evilrel.db") as st, use_transport(_EvilRelTransport()):
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        out = gleif.hierarchy(SUB_LEI, store=st, limiter=lim, use_cache=False)
+    assert isinstance(out, Hit)
+    assert out.results[0].meta["direct_parent"] is None
+    assert "refused non-GLEIF relationship host" in str(out.results[0].meta.get("hierarchy_incomplete", ""))

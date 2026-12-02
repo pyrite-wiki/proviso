@@ -312,9 +312,13 @@ def _safety_card(g: dict, dupe: str) -> str:
                 and resolved.stat().st_size <= 2 * 1024 * 1024
             ):
                 b64 = base64.b64encode(resolved.read_bytes()).decode("ascii")
+                suf = resolved.suffix.lower()
+                mime = (
+                    "image/jpeg" if suf in (".jpg", ".jpeg") else ("image/webp" if suf == ".webp" else "image/png")
+                )
                 shot_html = (
                     f'<p class="hint">Rendered screenshot snapshot:</p>'
-                    f'<img src="data:image/png;base64,{e(b64)}" alt="Captured page screenshot" '
+                    f'<img src="data:{mime};base64,{e(b64)}" alt="Captured page screenshot" '
                     f'style="max-width:100%;border:1px solid var(--rule);margin-top:8px">'
                 )
         except OSError:

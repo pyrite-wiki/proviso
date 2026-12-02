@@ -80,9 +80,9 @@ Concise usage, epistemic limits, and real-world traps for all **28 built-in sour
 - **Flags:** `nonprofit "Donors Trust" --state NE --page 1`, `nonprofit --ein 52-2166327 --year 2024`.
 - **Traps & rules:** Name searches are fuzzy and prone to multi-EIN collisions (`entity_caveat` lists distinct EINs). Verify by EIN with `nonprofit --ein`. Public 990s redact Schedule B donor lists and report grants made (Schedule I), not grants received.
 
-### `sanctions` (OFAC SDN + EU Consolidated Financial Sanctions; `counts: true`)
-- **Flags:** `sanctions "Intellexa" --list ofac|eu|all --exact --threshold 0.85 --refresh --cache-dir --limit`.
-- **Traps & rules:** Local bulk SQLite index (`PROVISO_SANCTIONS_CACHE` / `PROVISO_SANCTIONS_DIR`) with optional FTS5 trigram pre-filtering. Hits carry `exact_match` vs `possible_match` (Jaro-Winkler >= 0.85). Neither list expands OFAC's 50% ownership rule for unnamed subsidiaries, nor UK OFSI / UN sanctions directly.
+### `sanctions` (OFAC SDN + EU + UK FCDO + UN Consolidated Lists; `counts: true`)
+- **Flags:** `sanctions "Intellexa" --list ofac|eu|uk|un|all --exact --threshold 0.85 --refresh --cache-dir --limit` (comma-separated lists supported, e.g. `--list uk,un`).
+- **Traps & rules:** Local bulk SQLite index (`PROVISO_SANCTIONS_CACHE` / `PROVISO_SANCTIONS_DIR`) with optional FTS5 trigram pre-filtering across OFAC SDN, EU Consolidated Financial Sanctions, UK FCDO Sanctions List, and UN Security Council Consolidated List. Hits carry `exact_match` vs `possible_match` (Jaro-Winkler >= 0.85) and per-list `source_date` / `sha256` freshness metadata. Does not automatically expand OFAC's 50% ownership rule for unnamed subsidiaries (cross-reference with `gleif` / `icij`).
 
 ### `icij` (ICIJ Offshore Leaks Bulk SQLite; `counts: false`)
 - **Flags:** `icij <query> --type entity|officer|intermediary|all --jurisdiction <str> --dataset <str> --refresh --cache-dir --limit`.

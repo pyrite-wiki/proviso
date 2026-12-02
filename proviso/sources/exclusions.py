@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -32,7 +33,6 @@ from ..core.bulk import (
     bulk_lock,
     check_bulk_cache,
     download_bulk_file,
-    file_sha256,
     finalize_bulk_query,
     inspect_bulk_status,
     mark_bulk_indexed,
@@ -52,7 +52,7 @@ from ..core.results import (
 )
 from ..core.source import RecognizedEmpty, Unanswerable, run_source
 from ..core.store import Store, open_store
-from .sanctions import normalize_name, similarity_score, token_sort_key
+from .sanctions import _fts_trigram_query, normalize_name, similarity_score, token_sort_key
 
 SOURCE = "exclusions"
 LISTFILES_URL = (
@@ -212,6 +212,11 @@ def _decode_payload_text(raw: bytes | str, filename: str = "") -> str:
                     csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
                     if not csv_names:
                         raise ValueError("SAM Exclusions ZIP archive contains no .csv file")
+                    zinfo = zf.getinfo(csv_names[0])
+                    if zinfo.file_size > 512 * 1024 * 1024:
+                        raise ValueError(
+                            f"SAM Exclusions ZIP member uncompressed size ({zinfo.file_size} bytes) exceeds 512 MB cap"
+                        )
                     data = zf.read(csv_names[0])
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"corrupt SAM Exclusions ZIP archive: {exc}") from exc
@@ -512,7 +517,12 @@ def ensure_indexed(
         override_url = (env_get("PROVISO_EXCLUSIONS_URL") or "").strip()
         if override_url:
             dl_url = override_url
-            fname = Path(urlsplit(dl_url).path).name or "SAM_Exclusions_Public_Extract_V2.ZIP"
+            raw_fname = Path(urlsplit(dl_url).path).name
+            fname = (
+                "SAM_Exclusions_Public_Extract_V2.ZIP"
+                if raw_fname in ("", ".", "..")
+                else raw_fname
+            )
         else:
             fname, disc_err = _discover_latest_filename(limiter, query or "exclusions:listfiles")
             if disc_err is not None:
@@ -546,8 +556,8 @@ def ensure_indexed(
         assert path is not None
 
         try:
-            digest = file_sha256(path)
             raw_bytes = path.read_bytes()
+            digest = hashlib.sha256(raw_bytes).hexdigest()
             entities, aliases = parse_exclusions_payload(raw_bytes, filename=path.name)
         except Exception as exc:
             return False, AccessBlocker(
@@ -677,6 +687,7 @@ def _search_live_v4(
     agency: str | None,
     classification: str | None,
     include_inactive: bool,
+    exact_only: bool = False,
     limit: int,
     store: Store,
     limiter: Limiter | None,
@@ -735,6 +746,9 @@ def _search_live_v4(
                 )
             return RecognizedEmpty("excludedEntity: [], totalRecords: 0")
 
+        exact_norm_q = normalize_name(query) if (exact_only and query.strip() and not (uei or cage)) else ""
+        q_sorted_live = token_sort_key(exact_norm_q) if exact_norm_q else ""
+
         out: list[Result] = []
         for item in rows:
             if not isinstance(item, dict):
@@ -750,6 +764,9 @@ def _search_live_v4(
             p_name = str(ident.get("name") or " ".join(
                 p for p in (ident.get("firstName"), ident.get("middleName"), ident.get("lastName")) if p
             ) or sam_num).strip()
+            p_norm = normalize_name(p_name)
+            if exact_norm_q and p_norm != exact_norm_q and token_sort_key(p_norm) != q_sorted_live:
+                continue
             cls_name = str(details.get("classificationType") or item.get("classification") or "Firm")
             act_dt = _normalize_date(str(act0.get("activateDate") or ""))
             term_dt = _normalize_date(str(act0.get("terminationDate") or ""))
@@ -757,7 +774,7 @@ def _search_live_v4(
                 "sam_number": sam_num or f"V4-{len(out)+1}",
                 "classification": cls_name,
                 "primary_name": p_name,
-                "norm_name": normalize_name(p_name),
+                "norm_name": p_norm,
                 "uei": str(ident.get("ueiSAM") or "").upper() or None,
                 "cage": str(ident.get("cageCode") or "").upper() or None,
                 "duns": str(ident.get("duns") or "") or None,
@@ -778,7 +795,19 @@ def _search_live_v4(
             }
             res = _row_to_result(row_dict, query=q_label, store=store)
             res.meta["total_matches"] = total
+            if exact_norm_q:
+                res.meta["match_quality"] = "exact_match"
+                res.meta["similarity"] = 1.0
             out.append(res)
+        if exact_norm_q and not out:
+            if total > len(rows):
+                raise Unanswerable(
+                    f"SAM.gov v4 Exclusions returned {len(rows)} of {total} candidate rows; "
+                    "cannot certify exact_only absence over a truncated page."
+                )
+            return RecognizedEmpty(
+                f"excludedEntity exact_only filter matched 0 of {total} v4 candidate record(s)"
+            )
         return out
 
     return run_source(
@@ -791,7 +820,7 @@ def _search_live_v4(
         limiter=limiter,
         use_cache=use_cache,
         headers={"X-Api-Key": api_key, "Accept": "application/json"},
-        exact_match_supported=True,
+        exact_match_supported=bool(uei or cage or (exact_only and query.strip())),
         corpus=_CORPUS,
         not_searched=list(_NOT_SEARCHED),
         caveats=list(_BASE_CAVEATS),
@@ -802,6 +831,7 @@ def _search_live_v4(
             "agency": (agency or "").upper(),
             "classification": classification or "",
             "include_inactive": include_inactive,
+            "exact_only": exact_only,
             "limit": limit,
         },
     )
@@ -879,6 +909,7 @@ def search(
                 agency=clean_agency,
                 classification=clean_cls,
                 include_inactive=include_inactive,
+                exact_only=exact_only,
                 limit=cap,
                 store=active_store,
                 limiter=active_limiter,
@@ -898,6 +929,7 @@ def search(
                 agency=clean_agency,
                 classification=clean_cls,
                 include_inactive=include_inactive,
+                exact_only=exact_only,
                 limit=cap,
                 store=active_store,
                 limiter=active_limiter,
@@ -977,53 +1009,79 @@ def search(
                     )
                 q_sorted = token_sort_key(q_norm)
                 has_fts = _fts_available(conn)
-                tokens = [t for t in q_norm.split() if len(t) >= 3]
+
+                def _full_scan_exclusions() -> list[sqlite3.Row]:
+                    scan_sql = (
+                        f"SELECT a.sam_number, a.alias_name, a.norm_name "
+                        f"FROM sam_exclusion_aliases a "
+                        f"JOIN sam_exclusions e ON e.sam_number = a.sam_number "
+                        f"{where_sql}"
+                    )
+                    if exact_only:
+                        scan_sql += (" AND " if where_sql else " WHERE ") + "length(a.norm_name) = ?"
+                        return conn.execute(scan_sql, [*args, len(q_norm)]).fetchall()
+                    return conn.execute(scan_sql, args).fetchall()
+
+                def _score_exclusion_aliases(rows_to_score: list[sqlite3.Row]) -> dict[str, tuple[str, float, str]]:
+                    scored: dict[str, tuple[str, float, str]] = {}
+                    for ar in rows_to_score:
+                        sam_n = str(ar["sam_number"])
+                        al_raw = str(ar["alias_name"])
+                        al_norm = str(ar["norm_name"])
+                        if al_norm == q_norm or token_sort_key(al_norm) == q_sorted:
+                            qual, sc = "exact_match", 1.0
+                        elif exact_only:
+                            continue
+                        else:
+                            sc = similarity_score(q_norm, al_norm)
+                            if sc < 0.85:
+                                continue
+                            qual = "possible_match"
+                        prev = scored.get(sam_n)
+                        if prev is None or sc > prev[1] or (sc == prev[1] and qual == "exact_match"):
+                            scored[sam_n] = (qual, sc, al_raw)
+                    return scored
+
                 cand_aliases: list[sqlite3.Row] = []
-                if has_fts and tokens and not exact_only:
-                    longest = max(tokens, key=len)[:8]
-                    fts_q = f'"{longest}"'
+                used_fts = False
+                tokens_all = [t for t in q_norm.split() if t]
+                fts_eligible = (
+                    has_fts
+                    and (
+                        (exact_only and len(q_norm) >= 3 and all(len(t) >= 3 for t in tokens_all))
+                        or (not exact_only and len(q_norm) >= 8)
+                    )
+                )
+                match_expr = _fts_trigram_query(q_norm) if fts_eligible else None
+                if match_expr:
                     try:
-                        cand_aliases = conn.execute(
-                            f"""
-                            SELECT a.sam_number, a.alias_name, a.norm_name
-                            FROM sam_exclusion_aliases_fts f
-                            JOIN sam_exclusion_aliases a ON a.sam_number = f.sam_number
-                            JOIN sam_exclusions e ON e.sam_number = a.sam_number
-                            {where_sql + (" AND " if where_sql else " WHERE ")}
-                            sam_exclusion_aliases_fts MATCH ?
-                            """,
-                            [*args, fts_q],
-                        ).fetchall()
+                        has_base = conn.execute("SELECT 1 FROM sam_exclusion_aliases LIMIT 1").fetchone()
+                        has_fts_rows = conn.execute("SELECT 1 FROM sam_exclusion_aliases_fts LIMIT 1").fetchone()
+                        if has_base and has_fts_rows:
+                            cand_aliases = conn.execute(
+                                f"""
+                                SELECT DISTINCT a.sam_number, a.alias_name, a.norm_name
+                                FROM sam_exclusion_aliases_fts f
+                                JOIN sam_exclusion_aliases a ON a.sam_number = f.sam_number
+                                JOIN sam_exclusions e ON e.sam_number = a.sam_number
+                                {where_sql + (" AND " if where_sql else " WHERE ")}
+                                sam_exclusion_aliases_fts MATCH ?
+                                """,
+                                [*args, match_expr],
+                            ).fetchall()
+                            used_fts = True
                     except sqlite3.Error:
                         cand_aliases = []
-                if not cand_aliases:
-                    cand_aliases = conn.execute(
-                        f"""
-                        SELECT a.sam_number, a.alias_name, a.norm_name
-                        FROM sam_exclusion_aliases a
-                        JOIN sam_exclusions e ON e.sam_number = a.sam_number
-                        {where_sql}
-                        """,
-                        args,
-                    ).fetchall()
+                        used_fts = False
 
-                best_by_sam: dict[str, tuple[str, float, str]] = {}
-                for ar in cand_aliases:
-                    sam_n = str(ar["sam_number"])
-                    al_raw = str(ar["alias_name"])
-                    al_norm = str(ar["norm_name"])
-                    if al_norm == q_norm or token_sort_key(al_norm) == q_sorted:
-                        qual, sc = "exact_match", 1.0
-                    elif exact_only:
-                        continue
-                    else:
-                        sc = similarity_score(q_norm, al_norm)
-                        if sc < 0.85:
-                            continue
-                        qual = "possible_match"
-                    prev = best_by_sam.get(sam_n)
-                    if prev is None or sc > prev[1] or (sc == prev[1] and qual == "exact_match"):
-                        best_by_sam[sam_n] = (qual, sc, al_raw)
+                if not used_fts:
+                    cand_aliases = _full_scan_exclusions()
+
+                best_by_sam = _score_exclusion_aliases(cand_aliases)
+                # Mirror sanctions.py: if OR'd trigram pre-filtering yielded 0 scored matches,
+                # fall back to a full scan so fuzzy/typo variants never become false negatives.
+                if used_fts and not best_by_sam:
+                    best_by_sam = _score_exclusion_aliases(_full_scan_exclusions())
 
                 if best_by_sam:
                     ph = ",".join("?" * len(best_by_sam))

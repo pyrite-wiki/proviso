@@ -90,22 +90,20 @@ PROTOCOL_VERSION = "2025-03-26"
 
 MCP_INSTRUCTIONS = (
     "proviso is an evidentiary public-records research server. Follow this contract strictly:\n"
-    "1. Five typed Outcomes (every Outcome returns with isError=false via `outcome`): "
-    "`Hit` (records found), `VerifiedAbsence` (bounded zero-result proof), `AccessBlocker` "
-    "(403/404/WAF/SPA/bad-id -- NEVER an absence), `RateLimited` (budget/429/incomplete coverage "
-    "-- check `proviso_limits`, do not tight-loop), and `AwaitingHuman` (CAPTCHA/login gate with "
-    "`resume_token`; inspect via `proviso_gate_get`).\n"
-    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (exact query string + params; "
-    "`exact_match_supported=false` means token/fuzzy match) bounded by `not_searched` and `caveats`. "
-    "Never state an unqualified negative.\n"
+    "1. Six Outcomes (all return with isError=false via `outcome`): `Hit`, `VerifiedAbsence` "
+    "(bounded zero-result proof), `AccessBlocker` (403/404/WAF/SPA/bad-id -- NEVER absence), "
+    "`RateLimited` (check `proviso_limits`, do not loop), `AwaitingHuman` (`resume_token`; inspect "
+    "via `proviso_gate_get`), and `Held` (safety quarantine with redacted flags + `resume_token`; "
+    "STOP for human review in `proviso gate ui` -- never bypass or self-approve).\n"
+    "2. Bounded negatives: `VerifiedAbsence` holds ONLY for `asked` (`exact_match_supported=false` "
+    "means fuzzy) bounded by `not_searched` and `caveats`. Never state an unqualified negative.\n"
     "3. Counts & phrases: cite `total_matches` only when present (`counts=true`), never `len(results)` "
     "trimmed by `limit`. Pass `options={\"exact\": true}` (or quote `'\"Phrase\"'`) on `sec`/`courtlistener`.\n"
-    "4. Discovery & bulk: call `proviso_sources(source=...)` before passing `options`; check `bulk_ready` "
-    "(`proviso_investigate` skips cold bulk sources unless `include_cold_bulk=true` or warmed via "
-    "`proviso bulk warm`). Toggle optional packs with `proviso_pack_manage`, configure SEC contact info with "
-    "`proviso config set contact-email`, and log friction via `proviso_feedback`.\n"
+    "4. Discovery & bulk: call `proviso_sources(source=...)` before `options`; check `bulk_ready` "
+    "(`proviso_investigate` skips cold bulk unless `include_cold_bulk=true` or `proviso bulk warm`). "
+    "Use `proviso_pack_manage` for optional packs and `proviso_feedback` to log friction.\n"
     "5. Verbatim extraction: use `proviso_extract` for quotes/IDs/PDFs (check `provenance.source==\"ocr\"`). "
-    "Never bypass walls. Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
+    "Read `proviso://skill/proviso-usage` and `proviso://references/sources` via `resources/read`."
 )
 
 MCP_RESOURCES: tuple[tuple[str, str, str, str], ...] = (
@@ -183,7 +181,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "proviso_search",
-            "description": "Search one registered source or plugin and return a typed Outcome (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman).",
+            "description": "Search one registered source or plugin and return a typed Outcome (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, Held).",
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True},
             "inputSchema": {
                 "type": "object",
@@ -674,6 +672,22 @@ def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
     return _text_result({"limits": rows})
 
 
+def _sanitize_job_for_mcp(job: dict[str, Any]) -> dict[str, Any]:
+    """Strip unredacted quarantine previews before returning safety-review jobs to MCP agents."""
+    from .core.safety import redact_mechanical_flags
+
+    out = dict(job)
+    payload = out.get("payload")
+    if isinstance(payload, dict) and payload.get("gate_type") == "safety-review":
+        sanitized = dict(payload)
+        sanitized["mechanical_checks"] = sanitized.get("redacted_mechanical_flags") or redact_mechanical_flags(
+            sanitized.get("mechanical_checks")
+        )
+        sanitized.pop("extracted_preview", None)
+        out["payload"] = sanitized
+    return out
+
+
 def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None = None) -> dict[str, Any]:
     params = dict(args or {})
     state = str(params.get("state") or "awaiting_human").strip().lower()
@@ -684,8 +698,10 @@ def _tool_gate_list(args: dict[str, Any] | None = None, *, store: Store | None =
         return _text_result({"gates": []})
     if store is None:
         with Store() as tmp_store:
-            return _text_result({"gates": _gates.list_gates(tmp_store, state=state, source=source)})
-    return _text_result({"gates": _gates.list_gates(store, state=state, source=source)})
+            gates = [_sanitize_job_for_mcp(g) for g in _gates.list_gates(tmp_store, state=state, source=source)]
+            return _text_result({"gates": gates})
+    gates = [_sanitize_job_for_mcp(g) for g in _gates.list_gates(store, state=state, source=source)]
+    return _text_result({"gates": gates})
 
 
 def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[str, Any]:
@@ -701,7 +717,7 @@ def _tool_gate_get(args: dict[str, Any], *, store: Store | None = None) -> dict[
         job = store.get_job(token)
     if not job:
         return _text_result({"error": f"No gate with token {token!r}"}, is_error=True)
-    return _text_result(job)
+    return _text_result(_sanitize_job_for_mcp(job))
 
 
 def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:

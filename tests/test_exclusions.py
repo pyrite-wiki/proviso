@@ -305,3 +305,67 @@ def test_investigate_uei_pivot_and_conformance(tmp_path, monkeypatch):
 
     chk = conformance.check_source("exclusions")
     assert chk["passed"] is True, chk["errors"]
+
+
+def test_fuzzy_fts_fallback_and_live_v4_exact_semantics(tmp_path, monkeypatch):
+    """Fuzzy FTS5 must not miss near-misses via full-scan fallback, and live v4 enforces exact_only / exact_match_supported."""
+    excl_dir = tmp_path / "fuzzy_excl"
+    monkeypatch.setenv("PROVISO_EXCLUSIONS_DIR", str(excl_dir))
+    monkeypatch.delenv("SAM_API_KEY", raising=False)
+
+    csv_custom = (
+        "Classification,Name,First,Middle,Last,Address 1,Address 2,City,State/Province,Country,Zip Code,"
+        "Unique Entity ID,Duns,CAGE,SAM Number,Excluding Agency,Exclusion Program,Exclusion Type,CT Code,"
+        "Active Date,Termination Date,Record Status,Cross-Reference,Additional Comments\n"
+        'Individual,,Mohammad,,Al-Rashid,,,Alexandria,VA,USA,22314,,,,S4MR3Q701,DOD,Reciprocal,Ineligible,01,01/15/2025,Indefinite,Active,,\n'
+        'Individual,,Mohammed,,Unrelated,,,Alexandria,VA,USA,22314,,,,S4MR3Q702,DOD,Reciprocal,Ineligible,01,01/15/2025,Indefinite,Active,,\n'
+    )
+    conn = exclusions.conn_for(excl_dir)
+    try:
+        ents, als = exclusions.parse_exclusions_payload(csv_custom, filename="custom.csv")
+        exclusions.index_exclusions_data(conn, ents, als, sha256="abc", filename="custom.csv")
+    finally:
+        conn.close()
+
+    with Store(tmp_path / "fuz.db") as st:
+        lim = limits.Limiter(st)
+        lim.wait_for_spacing = False
+        # Querying "Mohammed Al-Rashid" must match S4MR3Q701 even though S4MR3Q702 shares "Mohammed"
+        hit = exclusions.search("Mohammed Al-Rashid", cache_dir=excl_dir, store=st, limiter=lim, use_cache=False)
+        assert isinstance(hit, Hit)
+        assert any(r.meta.get("sam_number") == "S4MR3Q701" for r in hit.results)
+
+    # Live v4 exact_match_supported=False for name query, True for exact_only or uei
+    monkeypatch.setenv("SAM_API_KEY", "SECRET-KEY-TEST")
+    v4_multi = json.dumps({
+        "totalRecords": 1,
+        "excludedEntity": [{
+            "exclusionIdentification": {"samNumber": "S4MR3Q888", "name": "Alpha Beta Holdings LLC", "ueiSAM": "VG1HDQR1Y1P5"},
+            "exclusionDetails": {"classificationType": "Firm", "excludingAgencyCode": "GSA"},
+            "exclusionActions": {"listOfActions": [{"activateDate": "2025-01-15", "terminationDate": "Indefinite"}]},
+            "exclusionPrimaryAddress": {"city": "Boston", "stateOrProvinceCode": "MA", "countryCode": "USA"},
+        }],
+    })
+
+    class _V4ExactTransport:
+        def get(self, url, **kw):
+            return v4_multi, None
+
+        def post_json(self, url, payload, **kw):
+            return "{}", None
+
+        def download_file(self, url, dest, **kw):
+            return dest, None
+
+    with Store(tmp_path / "v4ex.db") as st2, use_transport(_V4ExactTransport()):
+        lim2 = limits.Limiter(st2)
+        lim2.wait_for_spacing = False
+        fuzzy_out = exclusions.search("Alpha Beta", live_api=True, store=st2, limiter=lim2, use_cache=False)
+        assert isinstance(fuzzy_out, Hit)
+        assert fuzzy_out.probes[0].exact_match_supported is False
+
+        exact_miss = exclusions.search(
+            "Alpha Beta", live_api=True, exact_only=True, store=st2, limiter=lim2, use_cache=False
+        )
+        assert isinstance(exact_miss, VerifiedAbsence)
+        assert exact_miss.probes[0].exact_match_supported is True
