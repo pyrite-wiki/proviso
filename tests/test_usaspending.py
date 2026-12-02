@@ -275,10 +275,13 @@ def test_detail_ignores_the_positional_query_and_says_so(monkeypatch, capsys):
 
 def test_detail_works_without_a_query():
     """The query became optional so the correct usage is also the simple one."""
-    from proviso.cli import main
+    from proviso.cli import build_parser
     import inspect
-    src = inspect.getsource(main)
+    src = inspect.getsource(build_parser)
     assert 'nargs="?"' in src
+    p, _ = build_parser()
+    ns = p.parse_args(["usaspending", "--detail", "277838719"])
+    assert ns.query is None and ns.detail == "277838719"
 
 
 def test_dollar_sum_honours_date_bounds(monkeypatch):
