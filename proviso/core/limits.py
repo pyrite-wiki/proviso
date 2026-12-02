@@ -618,8 +618,11 @@ class Limiter:
             # no mechanism; its detail ("HTTP 429", "timeout: ...") is the reason.
             reason = _mechanism_of(blocked) or _detail_of(blocked).split(":")[0].strip()
             self.note_failure(source, reason or "error")
-        except Exception:
-            pass
+        except Exception as e:  # never fail the caller's fetch over bookkeeping, but say so (#71)
+            from .env import warn_once
+            warn_once(f"limits:note_outcome:{type(e).__name__}",
+                      f"proviso: could not record a rate-limit outcome for {source!r} "
+                      f"({type(e).__name__}: {e}); backoff/429 state may be stale.")
 
     def _attempt(self, source: str, p: Policy, honor_backoff: bool):
         """One non-sleeping try: (allowed, retry_after_s, reason, kind)."""
