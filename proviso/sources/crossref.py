@@ -20,8 +20,8 @@ precisely the paper the worker wanted, with all four authors. So:
                       before citing, because a plausible near-miss is the
                       characteristic failure here.
 
-Crossref asks for a mailto in the User-Agent as a courtesy (the "polite pool"),
-which we send.
+Crossref asks for a mailto in the User-Agent for its "polite pool"; we send
+it when a contact email is configured, and use the anonymous pool otherwise.
 """
 from __future__ import annotations
 
@@ -29,7 +29,8 @@ import json
 import re
 from urllib.parse import quote
 
-from ..core.http import DEFAULT_CONTACT_EMAIL, contact_email
+from .. import __version__
+from ..core.http import contact_email
 from ..core.limits import Limiter
 from ..core.results import Blocker, Result
 from ..core.source import RecognizedEmpty, json_rows, run_source
@@ -37,12 +38,13 @@ from ..core.store import Store, open_store
 
 SOURCE = "crossref"
 API = "https://api.crossref.org"
-MAILTO = DEFAULT_CONTACT_EMAIL
-UA = f"proviso (mailto:{MAILTO})"
 
 
 def _headers() -> dict[str, str]:
-    return {"User-Agent": f"proviso (mailto:{contact_email()})"}
+    email = contact_email()
+    if email:
+        return {"User-Agent": f"proviso/{__version__} (mailto:{email})"}
+    return {"User-Agent": f"proviso/{__version__}"}
 
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[-._;()/:A-Za-z0-9]+\b")
 

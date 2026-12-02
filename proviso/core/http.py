@@ -26,7 +26,7 @@ import httpx
 import httpx._api as _httpx_api
 
 from .config import load_config
-from .env import check_cancelled, env_get
+from .env import check_cancelled, env_get, warn_once
 from .results import AccessBlocker, Blocker, Coverage, RateLimited
 
 _ORIG_HTTPX_GET = _httpx_api.get
@@ -36,8 +36,8 @@ _ORIG_HTTPX_STREAM = _httpx_api.stream
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 CONTACT_EMAIL_ENV = "PROVISO_CONTACT_EMAIL"
+# Kept solely to detect and reject explicitly configured placeholder identities.
 DEFAULT_CONTACT_EMAIL = "bob@example.com"
-SEC_DEFAULT_UA = f"proviso/0.1 (mailto:{DEFAULT_CONTACT_EMAIL})"
 
 MAX_FETCH_BYTES = 50 * 1024 * 1024
 _PRIVATE_ENV = "PROVISO_ALLOW_PRIVATE_HOSTS"
@@ -51,36 +51,78 @@ def _clean_header_token(val: str | None) -> str:
 
 
 def contact_email_info() -> tuple[str, str]:
-    """Return `(email, source)` where `source` is `'env'`, `'config'`, or `'default'`."""
+    """Return `(email, source)` where `source` is `'env'`, `'config'`, or `'unset'`.
+
+    An explicitly configured placeholder (`DEFAULT_CONTACT_EMAIL`) is treated as
+    unset and emits a one-time warning to stderr.
+    """
     env_val = _clean_header_token(env_get(CONTACT_EMAIL_ENV))
     if env_val:
-        return env_val, "env"
+        if env_val.lower() == DEFAULT_CONTACT_EMAIL:
+            warn_once(
+                "http:placeholder-contact-email",
+                f"Ignoring placeholder contact email ({DEFAULT_CONTACT_EMAIL}) in {CONTACT_EMAIL_ENV}; "
+                "set a real email with `proviso config set contact-email you@example.org` or "
+                f"`export {CONTACT_EMAIL_ENV}=you@example.org`.",
+            )
+        else:
+            return env_val, "env"
     cfg_val = _clean_header_token(str(load_config().get("contact_email") or ""))
     if cfg_val:
-        return cfg_val, "config"
-    return DEFAULT_CONTACT_EMAIL, "default"
+        if cfg_val.lower() == DEFAULT_CONTACT_EMAIL:
+            warn_once(
+                "http:placeholder-contact-email",
+                f"Ignoring placeholder contact email ({DEFAULT_CONTACT_EMAIL}) in config; "
+                "set a real email with `proviso config set contact-email you@example.org`.",
+            )
+        else:
+            return cfg_val, "config"
+    return "", "unset"
 
 
 def contact_email() -> str:
-    """Return configured polite contact email (`PROVISO_CONTACT_EMAIL`, config file, or ``bob@example.com``)."""
+    """Return configured contact email (`PROVISO_CONTACT_EMAIL` or config file), or `''` if unset."""
     return contact_email_info()[0]
 
 
+def sec_contact_configured() -> bool:
+    """True when `PROVISO_SEC_UA` (without placeholder) or a non-placeholder contact email is set."""
+    return bool(sec_user_agent())
+
+
 def sec_user_agent() -> str:
-    """Return the SEC fair-access User-Agent (`PROVISO_SEC_UA` or declared mailto UA)."""
+    """Return the SEC fair-access User-Agent, or `''` when SEC contact is not configured."""
     explicit = _clean_header_token(env_get("PROVISO_SEC_UA"))
     if explicit:
-        return explicit
-    return f"proviso/0.1 (mailto:{contact_email()})"
+        if DEFAULT_CONTACT_EMAIL in explicit.lower():
+            warn_once(
+                "http:placeholder-sec-ua",
+                f"Ignoring placeholder identity ({DEFAULT_CONTACT_EMAIL}) in PROVISO_SEC_UA; "
+                "set a real contact email with `proviso config set contact-email you@example.org`, "
+                "`export PROVISO_CONTACT_EMAIL=you@example.org`, or a full `PROVISO_SEC_UA`.",
+            )
+        else:
+            return explicit
+    email = contact_email()
+    if not email:
+        return ""
+    return f"proviso/0.1 (mailto:{email})"
 
 
-def using_placeholder_sec_ua() -> bool:
-    """True when SEC requests are still using the shared placeholder identity."""
-    explicit_ua = _clean_header_token(env_get("PROVISO_SEC_UA"))
-    if explicit_ua:
-        return DEFAULT_CONTACT_EMAIL in explicit_ua.lower()
-    email, src = contact_email_info()
-    return src == "default" or email.lower() == DEFAULT_CONTACT_EMAIL
+def sec_unconfigured_blocker(query: str, url: str = "") -> AccessBlocker:
+    """Return a non-absence `USAGE_ERROR` outcome when SEC contact identity is unset."""
+    return AccessBlocker(
+        query=query,
+        coverage=Coverage(queried=["sec"], errored={"sec": "contact-unset"}),
+        mechanism=Blocker.USAGE_ERROR,
+        url=url,
+        detail=(
+            "SEC EDGAR requires a real contact email in the User-Agent (SEC fair-access policy). "
+            "Set one with `proviso config set contact-email you@example.org` or "
+            "`export PROVISO_CONTACT_EMAIL=you@example.org` (or a full `PROVISO_SEC_UA`). "
+            "Nothing was searched. THIS IS NOT AN ABSENCE."
+        ),
+    )
 
 
 def _is_sec_host(url: str) -> bool:
@@ -921,6 +963,8 @@ def fetch(url: str, *, source: str, query: str = "", timeout: float = 45.0,
     named mechanism and whether a browser could plausibly get past it.
     """
     check_cancelled()
+    if _is_sec_host(url) and not sec_contact_configured():
+        return None, sec_unconfigured_blocker(query or url, url)
     active_t = _ACTIVE_TRANSPORT.get()
     if active_t is not None and active_t is not DEFAULT_TRANSPORT:
         return active_t.get(
@@ -1066,6 +1110,8 @@ def post_json(
 ) -> tuple[str | None, AccessBlocker | RateLimited | None]:
     """POST JSON with `core/http.py`-compatible blocker & 429 semantics."""
     check_cancelled()
+    if _is_sec_host(url) and not sec_contact_configured():
+        return None, sec_unconfigured_blocker(query or url, url)
     active_t = _ACTIVE_TRANSPORT.get()
     if active_t is not None and active_t is not DEFAULT_TRANSPORT:
         return active_t.post_json(

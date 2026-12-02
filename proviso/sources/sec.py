@@ -13,8 +13,10 @@ under penalty of securities law, about the contract, facility, or risk it is
 telling the government or public something else about?*
 
 SEC fair-access discipline:
-  * Declare a descriptive `User-Agent` with contact info (`PROVISO_SEC_UA`
-    overrides the default `proviso/0.1 (mailto:bob@example.com)`).
+  * Declare a descriptive `User-Agent` with a real contact email
+    (`proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or
+    `PROVISO_SEC_UA`). Requests are refused with `Blocker.USAGE_ERROR` when
+    unconfigured — no placeholder identity is ever sent.
   * Rate-limit strictly below SEC's 10 req/s ceiling (`8/s, 120/min` in the
     shared ledger).
 """
@@ -24,9 +26,14 @@ import json
 import re
 from urllib.parse import urlencode
 
-from ..core.http import fetch, sec_user_agent, using_placeholder_sec_ua
+from ..core.http import (
+    fetch,
+    sec_contact_configured,
+    sec_unconfigured_blocker,
+    sec_user_agent,
+)
 from ..core.limits import Limiter
-from ..core.results import AccessBlocker, Blocker, Coverage, Hit, Outcome, Result, VerifiedAbsence
+from ..core.results import AccessBlocker, Blocker, Coverage, Result
 from ..core.source import (
     RecognizedEmpty,
     Unanswerable,
@@ -47,22 +54,6 @@ MIN_ROSTER_ROWS = 1000
 
 def _headers() -> dict[str, str]:
     return {"User-Agent": sec_user_agent(), "Accept": "application/json"}
-
-
-def _attach_ua_warning(outcome: Outcome) -> Outcome:
-    """Annotate SEC outcomes post-cache when running on the shared placeholder identity."""
-    if not using_placeholder_sec_ua():
-        return outcome
-    msg = (
-        "Unconfigured SEC User-Agent (bob@example.com): run "
-        "`proviso config set contact-email <email>` or set PROVISO_CONTACT_EMAIL "
-        "to avoid shared SEC EDGAR Fair Access 403 blocks."
-    )
-    if isinstance(outcome, Hit) and outcome.results:
-        outcome.results[0].meta["ua_warning"] = msg
-    elif isinstance(outcome, VerifiedAbsence) and msg not in outcome.caveats:
-        outcome.caveats.append(msg)
-    return outcome
 
 
 def format_cik(cik: str | int) -> str | None:
@@ -184,6 +175,8 @@ def fulltext(query: str, *, forms: str | None = None,
              store: Store | None = None, limiter: Limiter | None = None,
              use_cache: bool = True):
     """Search SEC EDGAR full text (EFTS) across filings from 2001 onward (#1)."""
+    if not sec_contact_configured():
+        return sec_unconfigured_blocker(query, EFTS_API)
     with open_store(store) as store:
         eff_query = ensure_exact_phrase(query, exact)
         is_exact = is_single_quoted_phrase(eff_query)
@@ -203,7 +196,7 @@ def fulltext(query: str, *, forms: str | None = None,
             params.append(("from", str((page - 1) * limit)))
 
         url = f"{EFTS_API}?{urlencode(params)}"
-        return _attach_ua_warning(run_source(
+        return run_source(
             eff_query, source=SOURCE, url=url,
             searched="sec edgar full-text search (EFTS, 2001+)",
             parse=lambda b: _parse_efts(b, eff_query, store),
@@ -219,11 +212,13 @@ def fulltext(query: str, *, forms: str | None = None,
             ]),
             cache_params={"mode": "fulltext", "forms": forms, "date_from": date_from,
                           "date_to": date_to, "entity": entity, "page": page},
-        ))
+        )
 
 
 def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
     """Resolve a CIK, ticker, or company name to `([(cik10, ticker, title), ...], blocker_or_None)`."""
+    if not sec_contact_configured():
+        return None, sec_unconfigured_blocker(company, TICKERS_URL)
     direct = format_cik(company)
     if direct:
         return [(direct, "", f"CIK {direct}")], None
@@ -295,6 +290,10 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                 store: Store | None = None, limiter: Limiter | None = None,
                 use_cache: bool = True):
     """Fetch company filing history from `data.sec.gov/submissions/CIK{10d}.json` (#1)."""
+    if not sec_contact_configured():
+        direct = format_cik(company)
+        url = f"{SUBMISSIONS_API}/CIK{direct}.json" if direct else TICKERS_URL
+        return sec_unconfigured_blocker(company, url)
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
 
@@ -305,7 +304,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
             from ..core.results import Probe, verified_absence
             import time as _t
             cov = Coverage(queried=[SOURCE], responsive=[SOURCE], indexes=["n/a"])
-            return _attach_ua_warning(verified_absence(
+            return verified_absence(
                 company, cov, f"SEC EDGAR company ticker/CIK directory for {company!r}",
                 probes=[Probe(source=SOURCE, endpoint=TICKERS_URL, query=company,
                               corpus="SEC EDGAR company_tickers.json active issuer directory",
@@ -317,7 +316,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                 ],
                 caveats=["Name lookup searches SEC's ticker/issuer map by substring; "
                          "pass a 10-digit CIK if the filer has no active ticker."],
-            ))
+            )
 
         cik, ticker, matched_title = matches[0]
         collision_warning = None
@@ -412,7 +411,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                     f"in {len(acc_list)} recent submissions")
             return out
 
-        return _attach_ua_warning(run_source(
+        return run_source(
             f"{company} (CIK {cik})" + (f" forms={forms}" if forms else ""),
             source=SOURCE, url=url,
             searched=f"sec edgar submissions for {matched_title} (CIK {cik})",
@@ -427,4 +426,4 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
             ) + ["older archive blocks in filings.files[] beyond filings.recent (~1,000 most recent filings)"],
             caveats=([collision_warning] if collision_warning else []),
             cache_params={"mode": "submissions", "cik": cik, "forms": forms, "limit": limit},
-        ))
+        )

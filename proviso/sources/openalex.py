@@ -21,7 +21,8 @@ from __future__ import annotations
 import json
 from urllib.parse import urlencode
 
-from ..core.http import DEFAULT_CONTACT_EMAIL, contact_email
+from .. import __version__
+from ..core.http import contact_email
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
 from ..core.results import Result
@@ -30,7 +31,12 @@ from ..core.store import Store, open_store
 
 SOURCE = "openalex"
 API_URL = "https://api.openalex.org/works"
-POLITE_MAILTO = DEFAULT_CONTACT_EMAIL
+
+
+def _headers() -> dict[str, str]:
+    email = contact_email()
+    ua = f"proviso/{__version__} (mailto:{email})" if email else f"proviso/{__version__}"
+    return {"User-Agent": ua, "Accept": "application/json"}
 
 CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
     SOURCE,
@@ -195,10 +201,12 @@ def search(query: str = "", *, author: str | None = None,
         ) if t]
         combined_search = " ".join(search_terms).strip()
 
+        email = contact_email()
         params: dict[str, str] = {
             "per-page": str(max(1, min(limit, 200))),
-            "mailto": contact_email(),
         }
+        if email:
+            params["mailto"] = email
         if combined_search:
             params["search"] = combined_search
         if filters:
@@ -222,7 +230,7 @@ def search(query: str = "", *, author: str | None = None,
             store=store,
             limiter=limiter,
             use_cache=use_cache,
-            headers={"Accept": "application/json"},
+            headers=_headers(),
             cache_params=params,
             exact_match_supported=exact,
             corpus=CORPUS,

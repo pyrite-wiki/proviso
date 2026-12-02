@@ -11,8 +11,7 @@ import contextlib
 from pathlib import Path
 from typing import Any
 
-from .env import as_bool as _as_bool, warn_once
-from .http import using_placeholder_sec_ua
+from .env import as_bool as _as_bool
 from .results import AccessBlocker, Blocker, Coverage, Outcome
 
 
@@ -534,13 +533,6 @@ def _run_sec(
 ) -> Outcome:
     from ..sources import sec
 
-    if using_placeholder_sec_ua():
-        warn_once(
-            "sec:placeholder-contact-email",
-            "SEC EDGAR requests are using the shared placeholder User-Agent (bob@example.com), "
-            "which SEC Fair Access may 403-throttle. Set your own once via: "
-            "`proviso config set contact-email you@domain.com` (or export PROVISO_CONTACT_EMAIL).",
-        )
     cap = max(1, int(limit or 25))
     with _transport_ctx(transport):
         if company:

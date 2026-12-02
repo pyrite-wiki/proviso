@@ -19,13 +19,12 @@ import math
 import re
 from urllib.parse import quote, unquote
 
-from ..core.env import warn_once
+from .. import __version__
 from ..core.http import (
     DEFAULT_TRANSPORT,
     active_transport,
     contact_email,
     fetch,
-    using_placeholder_sec_ua,
 )
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
@@ -99,14 +98,12 @@ _404_NOT_REGISTERED = {
 
 def _headers(*, accept: str = "application/json") -> dict[str, str]:
     email = contact_email()
-    if using_placeholder_sec_ua():
-        warn_once(
-            "packages_placeholder_ua",
-            "packages queries are using placeholder contact email (bob@example.com); "
-            "crates.io/PyPI recommend a real contact address via `proviso config set contact-email you@domain.com`.",
-        )
+    if email:
+        ua = f"proviso/{__version__} (mailto:{email}; +https://github.com/pyrite-wiki/proviso)"
+    else:
+        ua = f"proviso/{__version__} (+https://github.com/pyrite-wiki/proviso)"
     return {
-        "User-Agent": f"proviso/0.1 (mailto:{email}; +https://github.com/pyrite-wiki/proviso)",
+        "User-Agent": ua,
         "Accept": accept,
     }
 

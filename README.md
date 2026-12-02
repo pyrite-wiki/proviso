@@ -61,6 +61,8 @@ proviso doctor
 proviso --wait web "detention contract"
 proviso usaspending "GEO Group" --agency ICE --count
 proviso courtlistener '"CoreCivic"' --type r
+# SEC EDGAR requires a real contact email (no placeholder default):
+proviso config set contact-email you@example.org
 proviso sec '"CoreCivic"' --forms 10-K,10-Q,8-K
 proviso investigate "CoreCivic" --domain corecivic.com
 proviso extract https://example.gov/report.pdf --grep "INDEMNIFY|PENALTY" --ids
@@ -188,7 +190,7 @@ proviso plugin check --all-optional
 
 ## Configuration & Optional Dependencies
 
-- **Polite Contact Email (`PROVISO_CONTACT_EMAIL`):** Sent in `User-Agent` / `mailto=` headers to SEC EDGAR, Crossref, and OpenAlex (defaults to `bob@example.com`; set your own email for heavy runs, or override SEC specifically with `PROVISO_SEC_UA`).
+- **Contact Email (`PROVISO_CONTACT_EMAIL`):** Required for SEC EDGAR (there is no default; set via `proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or override SEC specifically with `PROVISO_SEC_UA`). Optional for Crossref and OpenAlex, which use the anonymous pool without it and the polite pool when set.
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `COURTLISTENER_TOKEN` (higher RECAP limits), `SOCRATA_APP_TOKEN`.
 - **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.

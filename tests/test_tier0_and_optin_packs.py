@@ -19,9 +19,12 @@ from proviso.core.store import Store
 def test_contact_email_default_override_headers_and_doctor_note(monkeypatch):
     from proviso.sources import crossref, openalex
 
-    assert core_http.contact_email() == "bob@example.com"
-    assert "bob@example.com" in core_http.sec_user_agent()
-    assert "bob@example.com" in crossref._headers()["User-Agent"]
+    monkeypatch.delenv("PROVISO_CONTACT_EMAIL", raising=False)
+    assert core_http.contact_email() == ""
+    assert core_http.sec_user_agent() == ""
+    assert core_http.sec_contact_configured() is False
+    assert "mailto:" not in crossref._headers()["User-Agent"]
+    assert "bob@example.com" not in crossref._headers()["User-Agent"]
 
     monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "researcher@example.org")
     assert core_http.contact_email() == "researcher@example.org"
@@ -40,7 +43,9 @@ def test_contact_email_default_override_headers_and_doctor_note(monkeypatch):
 
     monkeypatch.delenv("PROVISO_CONTACT_EMAIL")
     rep = doctor.collect_diagnostics()
-    assert any("bob@example.com" in n for n in rep["notes"])
+    assert rep["sec_contact"] == "unset"
+    assert not any("bob@example.com" in n for n in rep["notes"])
+    assert any("proviso config set contact-email" in n for n in rep["notes"])
 
 
 def test_openfda_404_is_verified_absence_and_run_source_rejects_int_keys(tmp_path, monkeypatch):
@@ -321,12 +326,13 @@ def test_optin_source_packs_default_and_cli_enable_disable(tmp_path, capsys):
     assert bad_rc == EXIT_USAGE
 
 
-def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path, monkeypatch, capsys):
+def test_persistent_contact_email_config_validation_and_sec_requirement(tmp_path, monkeypatch, capsys):
     from proviso.core import config as core_config, env as core_env
     from proviso.sources import crossref, openalex, sec
 
     db_path = tmp_path / "proviso.db"
     cfg_path = tmp_path / "cfg" / "config.json"
+    monkeypatch.delenv("PROVISO_CONTACT_EMAIL", raising=False)
     monkeypatch.setenv("PROVISO_DB", str(db_path))
     monkeypatch.setenv("PROVISO_CONFIG_FILE", str(cfg_path))
 
@@ -334,9 +340,9 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
     assert main(["--json", "config", "show"]) == 0
     show_init = json.loads(capsys.readouterr().out)
     assert show_init["exists"] is False
-    assert show_init["effective"]["contact_email"] == "bob@example.com"
-    assert show_init["effective"]["contact_email_source"] == "default"
-    assert show_init["effective"]["placeholder_sec_ua"] is True
+    assert show_init["effective"]["contact_email"] == ""
+    assert show_init["effective"]["contact_email_source"] == "unset"
+    assert show_init["effective"]["sec_contact_configured"] is False
     assert not db_path.exists()
     assert not cfg_path.exists()
 
@@ -358,10 +364,11 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
     assert core_http.contact_email() == "researcher@university.edu"
     assert "researcher@university.edu" in core_http.sec_user_agent()
     assert "researcher@university.edu" in crossref._headers()["User-Agent"]
-    assert core_http.using_placeholder_sec_ua() is False
+    assert core_http.sec_contact_configured() is True
 
-    # Doctor clears placeholder note and never echoes raw personal email
+    # Doctor reports sec_contact configured and never echoes raw personal email
     rep = doctor.collect_diagnostics()
+    assert rep["sec_contact"] == "configured"
     assert not any("bob@example.com" in n for n in rep["notes"])
     assert rep["contact_email"] == {"configured": True, "source": "config", "sec_ua_override": False}
     assert "researcher@university.edu" not in json.dumps(rep)
@@ -372,11 +379,28 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
     assert core_http.contact_email_info() == ("desk@newsroom.org", "env")
     monkeypatch.delenv("PROVISO_CONTACT_EMAIL")
 
-    # 4. Unset returns to placeholder state; SEC emits post-cache ua_warning + once-per-process stderr warning
+    # 4. Unset blocks SEC with EXIT_USAGE without calling fetch
     assert main(["config", "unset", "contact-email"]) == 0
     _ = capsys.readouterr()
-    assert core_http.using_placeholder_sec_ua() is True
+    assert core_http.sec_contact_configured() is False
 
+    def _fail_fetch(url, **kw):
+        raise AssertionError(f"SEC fetch must not be called when contact is unset: {url}")
+
+    monkeypatch.setattr(core_http, "fetch", _fail_fetch)
+    core_env._warned.clear()
+    rc = main(["--json", "sec", "CoreCivic"])
+    assert rc == EXIT_USAGE
+    cap = capsys.readouterr()
+    payload = json.loads(cap.out)
+    assert payload["outcome"] == "AccessBlocker"
+    assert payload["mechanism"] == "usage-error"
+    assert "proviso config set contact-email" in payload["detail"]
+    assert cap.err == ""
+
+    # Configuring contact-email allows SEC queries cleanly without ua_warning
+    assert main(["config", "set", "contact-email", "researcher@university.edu"]) == 0
+    _ = capsys.readouterr()
     efts_hit = json.dumps({
         "hits": {
             "total": {"value": 1},
@@ -393,41 +417,12 @@ def test_persistent_contact_email_config_validation_and_sec_ua_warning(tmp_path,
         }
     })
     monkeypatch.setattr(core_http, "fetch", lambda url, **kw: (efts_hit, None))
+    out_hit = sec.fulltext("CoreCivic", use_cache=True)
+    assert isinstance(out_hit, Hit)
+    assert "ua_warning" not in out_hit.results[0].meta
 
-    core_env._warned.clear()
-    rc = main(["--json", "sec", "CoreCivic"])
-    assert rc == 10
-    cap = capsys.readouterr()
-    payload = json.loads(cap.out)
-    assert payload["outcome"] == "Hit"
-    assert "ua_warning" in payload["results"][0]["meta"]
-    assert "proviso config set contact-email" in cap.err
-
-    # Second call in same process does not duplicate stderr warning
-    assert main(["--json", "sec", "CoreCivic"]) == 10
-    cap2 = capsys.readouterr()
-    assert cap2.err == ""
-    payload2 = json.loads(cap2.out)
-    assert "ua_warning" in payload2["results"][0]["meta"]
-
-    # Configuring contact-email immediately removes ua_warning even on SQLite cache hit
-    assert main(["config", "set", "contact-email", "researcher@university.edu"]) == 0
-    _ = capsys.readouterr()
-    out_cached = sec.fulltext("CoreCivic", use_cache=True)
-    assert out_cached.coverage.cache_hits == 1
-    assert "ua_warning" not in out_cached.results[0].meta
-
-    # Also verify VerifiedAbsence carries ua_warning caveat when unconfigured and clears when configured
-    assert main(["config", "unset", "contact-email"]) == 0
-    _ = capsys.readouterr()
     efts_empty = json.dumps({"hits": {"total": {"value": 0}, "hits": []}})
     monkeypatch.setattr(core_http, "fetch", lambda url, **kw: (efts_empty, None))
-    abs_unconfigured = sec.fulltext("ZZZNonexistentXYZ", use_cache=True)
-    assert isinstance(abs_unconfigured, VerifiedAbsence)
-    assert any("Unconfigured SEC User-Agent" in c for c in abs_unconfigured.caveats)
-
-    assert main(["config", "set", "contact-email", "researcher@university.edu"]) == 0
-    _ = capsys.readouterr()
     abs_configured = sec.fulltext("ZZZNonexistentXYZ", use_cache=True)
     assert isinstance(abs_configured, VerifiedAbsence)
     assert not any("Unconfigured SEC User-Agent" in c for c in abs_configured.caveats)
