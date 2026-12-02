@@ -2,7 +2,7 @@
 
 **Verifiable primary-record search, verbatim document extraction, and typed epistemic outcomes for researchers and AI agents.**
 
-Bare search APIs return `[]` whether **nothing exists**, **your request was blocked (403/WAF)**, or **you hit a rate limit**. Writing up an empty array from a broken query produces a false negative. `proviso` replaces ambiguous empty lists with five typed outcomes (`Hit`, `VerifiedAbsence`, `AccessBlocker`, `RateLimited`, `AwaitingHuman`) enforced structurally in Python, CLI exit codes (`10`–`14`), and MCP JSON responses — so every positive finding carries its source hash and every negative states the exact proviso (`ASKED`, `not_searched`, and `caveats`) under which it holds.
+Bare search APIs return `[]` whether **nothing exists**, **your request was blocked (403/WAF)**, or **you hit a rate limit**. Writing up an empty array from a broken query produces a false negative. `proviso` replaces ambiguous empty lists with six typed outcomes (`Hit`, `VerifiedAbsence`, `AccessBlocker`, `RateLimited`, `AwaitingHuman`, `Held`) enforced structurally in Python, CLI exit codes (`10`–`15`), and MCP JSON responses — so every positive finding carries its source hash and every negative states the exact proviso (`ASKED`, `not_searched`, and `caveats`) under which it holds.
 
 ```text
 $ proviso usaspending "CoreCivic" --count
@@ -74,7 +74,7 @@ State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved f
 
 ### 1. MCP Server (`uvx proviso mcp` / `proviso-mcp`)
 
-Run `proviso` directly via `uvx` (zero manual install) or point to a global `proviso-mcp` install in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 10 read-annotated/safe tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`):
+Run `proviso` directly via `uvx` (zero manual install) or point to a global `proviso-mcp` install in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 13 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 10 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_pack_manage`, and `proviso_feedback` change local state):
 
 ```json
 {
@@ -123,14 +123,14 @@ Shell callers branch directly on exit code without parsing output:
 
 ## CLI Cheat Sheet & Sources
 
-**28 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, scholarly metadata, and open data:
+**30 built-in sources** ship enabled by default, spanning procurement, federal courts, corporate filings, campaign finance, lobbying, sanctions, regulators, software supply chain, scholarly metadata, and open data:
 
 | Domain | Built-in Sources |
 | --- | --- |
 | **Contracts & Ethics** | `usaspending`, `samgov`, `exclusions`, `propublica` |
 | **Courts & Rulemaking** | `courtlistener`, `fedreg` |
 | **Corporate, Lobbying & Finance** | `sec`, `gleif`, `lda`, `fec`, `fara`, `nonprofit`, `sanctions`, `icij` |
-| **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `crtsh`, `brokers` |
+| **Regulators, Cyber & Consumer** | `epa`, `openfda`, `cfpb`, `kev`, `osv`, `packages`, `crtsh`, `brokers` |
 | **Web, News & Scholarly** | `web` (keyless Mwmbl + Brave/Serper/Tavily/SearXNG), `news`, `gdelt`, `crossref`, `openalex`, `wayback` |
 | **Open Data Drivers** | `socrata`, `arcgis` |
 
@@ -167,9 +167,13 @@ proviso archive verify
 proviso store prune --calls-older-than 7d --vacuum
 ```
 
-### Opt-In Source Packs & Custom Plugins
+### Source Packs, Opt-In Sources & Custom Plugins
 
-Six optional curated sources (`us-state-local`: `oscn`, `montana_cadastral`, `nyc_contracts`, `chicago_contracts`; `federal-open-data`: `datagov_catalog`; `vendor-docs`: `docs`) stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
+A **pack** groups related sources by domain — some pack members ship enabled by default (for example, `socrata`, `arcgis`, and `brokers` belong to `us-state-local` and are built-in), while six optional pack members stay disabled until enabled, keeping CLI/MCP tool surfaces concise:
+
+- `us-state-local` (opt-in members): `oscn`, `montana_cadastral`, `nyc_contracts`, `chicago_contracts`
+- `federal-open-data` (opt-in): `datagov_catalog`
+- `vendor-docs` (opt-in): `docs`
 
 ```bash
 proviso plugin list --available
@@ -210,6 +214,6 @@ proviso plugin check --all-optional
 - **[SECURITY.md](SECURITY.md):** Vulnerability reporting and SSRF/sandbox threat model.
 - **[CHANGELOG.md](CHANGELOG.md):** Release history.
 
-Tested offline across Python 3.10–3.15 (**1,213 offline unit & contract tests passing**, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).
+Requires Python `>=3.10`; tested offline in CI on Python 3.10, 3.12, and 3.13 (over 1,500 offline unit & contract tests, zero live network calls in CI). Apache-2.0 licensed — see [LICENSE](LICENSE).
 
 <!-- mcp-name: io.github.pyrite-wiki/proviso -->

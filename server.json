@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "io.github.pyrite-wiki/proviso",
-  "description": "Federated public-records research & verbatim document extraction MCP server returning typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, and AwaitingHuman outcomes.",
+  "description": "Federated public-records research & verbatim document extraction MCP server returning typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, and Held outcomes.",
   "repository": {
     "url": "https://github.com/pyrite-wiki/proviso",
     "source": "github"

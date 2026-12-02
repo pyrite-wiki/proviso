@@ -34,7 +34,7 @@ If you scaffolded into a custom directory with `--dir ./my-plugins`, either:
 
 ## Option 2: Shipped Opt-In Source Packs
 
-Optional source packs ship inside [`proviso/plugins/`](../proviso/plugins/README.md) (`us-state-local`, `federal-open-data`) and stay **disabled by default** so baseline CLI/MCP tool lists remain compact:
+Optional source packs ship built-in (`us-state-local`, `federal-open-data`, `vendor-docs`; declarative manifests live inside [`proviso/plugins/`](../proviso/plugins/README.md)) and their optional members stay **disabled by default** so baseline CLI/MCP tool lists remain compact:
 
 ```bash
 proviso plugin list --available
@@ -74,7 +74,7 @@ Every registered source and plugin is tested offline against six epistemic contr
 6. `empty_fixture_ok` — recognized empty response yields `VerifiedAbsence` with `probes` and `not_searched`.
 
 ```bash
-proviso plugin check                  # audit all active sources (28 built-ins + enabled plugins)
-proviso plugin check --all-optional   # include all shipped optional source packs (32 sources)
+proviso plugin check                  # audit all active sources (30 built-ins + enabled plugins)
+proviso plugin check --all-optional   # include all shipped optional source packs (36 sources)
 proviso plugin check usaspending --live
 ```

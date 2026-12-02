@@ -1,7 +1,7 @@
 {
   "name": "proviso",
   "version": "0.1.0-alpha.2",
-  "description": "Verifiable public-records search and verbatim document extraction with typed epistemic outcomes (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman) across 28+ federal, court, corporate, sanctions, and open-data sources.",
+  "description": "Verifiable public-records search and verbatim document extraction with typed epistemic outcomes (Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, Held) across 30+ federal, court, corporate, sanctions, and open-data sources.",
   "author": {
     "name": "Mark Ramm"
   },

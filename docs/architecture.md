@@ -4,15 +4,16 @@
 
 ## 1. Typed Outcomes
 
-Every command and Python adapter returns one of five dataclasses from [`proviso/core/results.py`](../proviso/core/results.py):
+Every command and Python adapter returns one of six dataclasses from [`proviso/core/results.py`](../proviso/core/results.py):
 
 | Outcome | Exit | Invariant |
 |---|---|---|
 | `Hit` | `10` | Matched records with `results`, `asked`, `probes`, `coverage`, and real `total_matches` when the source reports a countable corpus total. |
 | `VerifiedAbsence` | `11` | **Constructible only when `coverage.is_clean` is `True`** (`queried` non-empty, `rate_limited == []`, `errored == {}`) and a source-specific positive empty marker (`RecognizedEmpty`, `absent_when`, or explicit `answer_on={Blocker.NOT_FOUND: ...}`) confirms the query ran cleanly. |
-| `AccessBlocker` | `12` | Named block (`Blocker.CLOUDFLARE`, `TURNSTILE`, `RECAPTCHA`, `DATADOME`, `AWS_WAF`, `IMPERVA`, `AKAMAI`, `FORBIDDEN`, `AUTH_WALL`, `JS_ONLY`, `NOT_FOUND`, `SERVER_ERROR`, `HTTP_STATUS`, `WRONG_ID_TYPE`). Never cached or presented as absence. |
+| `AccessBlocker` | `12` | Named block (`Blocker.CLOUDFLARE`, `TURNSTILE`, `RECAPTCHA`, `DATADOME`, `AWS_WAF`, `IMPERVA`, `AKAMAI`, `FORBIDDEN`, `AUTH_WALL`, `JS_ONLY`, `NOT_FOUND`, `SERVER_ERROR`, `HTTP_STATUS`, `WRONG_ID_TYPE`, `TIMEOUT`). Never cached or presented as absence. |
 | `RateLimited` | `13` | Budget exhausted, shared 429 block active, backoff window open, or dirty partial coverage downgraded automatically. |
 | `AwaitingHuman` | `14` | Public-records host could not clear an interactive gate headlessly; parked with a `resume_token` in SQLite. |
+| `Held` | `15` | Retrieved and SHA-256 hashed, quarantined by a safety check (`SAFETY_REVIEW`); claim nothing until released through `proviso gate ui` or `proviso gate review <token>`. |
 
 Exit codes below `10` (`1` uncaught exception, `2` CLI usage error, `3` empty local record store, `70` internal error) always indicate tool errors, never empirical findings.
 
@@ -26,8 +27,8 @@ Typed outcomes verify **execution**, not query specification:
 ### Countability & `--limit` Honesty
 
 Each source declares `counts: bool`:
-- **Countable (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `nonprofit`, `epa`, `openfda`, `cfpb`, `icij`, `brokers`, `socrata`, `arcgis`, and quoted `courtlistener` / `sec`.
-- **Uncountable (`counts: false`):** `crossref`, `web`, `news`, `gdelt`, `docs`, `wayback` (CDX cap).
+- **Countable (`counts: true`):** `usaspending`, `fedreg`, `lda`, `fec`, `samgov`, `nonprofit`, `epa`, `openfda`, `cfpb`, `brokers`, `socrata`, `arcgis`, and quoted `courtlistener` / `sec`.
+- **Uncountable (`counts: false`):** `icij`, `crossref`, `web`, `news`, `gdelt`, `docs`, `wayback` (CDX cap).
 
 When `--limit` trims an uncounted result list without a corpus total, `cli._emit` prints `N of M fetched (trimmed by --limit; corpus total not reported)` instead of fabricating `total_matches`.
 
