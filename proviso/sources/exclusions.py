@@ -29,6 +29,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import zipfile
 
 from ..core.bulk import (
+    SchemaDrift,
     SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
@@ -45,7 +46,10 @@ from ..core.bulk import (
     open_index_db,
     raw_file_is_fresh,
     refuse_snapshot,
+    require_columns,
+    require_populated,
     resolve_bulk_dir,
+    schema_drift_outcome,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -268,6 +272,20 @@ def _split_cross_ref_aliases(cross_ref: str) -> list[str]:
     return out
 
 
+#: V2 extract columns the exclusions search reads (display name -> accepted
+#: normalised header keys). Firm names come from `Name`, individuals from
+#: `First`/`Last`; losing either silently drops that whole class of record (#44).
+REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "Classification": ("classification",),
+    "Excluding Agency": ("excluding_agency",),
+    "Active Date": ("active_date",),
+    "SAM Number / Unique Entity ID": ("sam_number", "unique_entity_id", "uei"),
+    "Name": ("name", "entity_name"),
+    "First": ("first", "first_name"),
+    "Last": ("last", "last_name"),
+}
+
+
 def parse_exclusions_payload(
     raw: bytes | str,
     *,
@@ -289,12 +307,7 @@ def parse_exclusions_payload(
 
     col_map = {_norm_col(h): h for h in reader.fieldnames if h}
     norm_cols = set(col_map)
-    if not {"classification", "excluding_agency", "active_date"} <= norm_cols:
-        raise ValueError(
-            f"SAM Exclusions CSV missing required V2 columns (found: {sorted(norm_cols)[:10]})"
-        )
-    if not (norm_cols & {"sam_number", "unique_entity_id", "uei"}):
-        raise ValueError("SAM Exclusions CSV missing sam_number / uei identifier column")
+    require_columns("SAM.gov Exclusions V2 CSV", norm_cols, REQUIRED_COLUMNS)
 
     entities: list[dict] = []
     aliases: list[tuple[str, str, str, int]] = []
@@ -388,10 +401,9 @@ def parse_exclusions_payload(
         for aka in _split_cross_ref_aliases(cross_ref):
             _add_alias(aka, is_primary=0)
 
-    if total_rows == 0 or not entities or (len(entities) / total_rows) < 0.5:
-        raise ValueError(
-            f"SAM Exclusions V2 parse accepted only {len(entities)}/{total_rows} rows (below 50% threshold)"
-        )
+    if total_rows == 0:
+        raise ValueError("SAM Exclusions V2 CSV has a header but no rows")
+    require_populated("SAM.gov Exclusions extract", total_rows, {"entity name": len(entities)})
     return entities, aliases
 
 
@@ -600,6 +612,12 @@ def ensure_indexed(
             raw_bytes = path.read_bytes()
             digest = hashlib.sha256(raw_bytes).hexdigest()
             entities, aliases = parse_exclusions_payload(raw_bytes, filename=path.name)
+        except SchemaDrift as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         schema_drift_outcome(query or fname, SOURCE, dl_url, exc),
+                                         Path(path), discard=dest))
         except Exception as exc:
             return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                 query=query or fname,

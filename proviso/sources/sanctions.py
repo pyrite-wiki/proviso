@@ -41,7 +41,8 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from ..core.env import env_get
-from ..core.bulk import (SnapshotRegression, bulk_lock, clear_refusal, cooloff_outcome,
+from ..core.bulk import (SchemaDrift, SnapshotRegression, bulk_lock, require_columns,
+                         require_populated, schema_drift_outcome, clear_refusal, cooloff_outcome,
                          refuse_snapshot, bulk_max_age_s, bulk_root,
                          check_snapshot_regression, download_bulk_file, file_sha256,
                          index_is_stale, open_index_db, raw_file_is_fresh,
@@ -90,6 +91,17 @@ def parse_list_selection(value: str | list[str] | tuple[str, ...] | None = "all"
     chosen = set(raw_tokens)
     return tuple(lst for lst in ALL_LISTS if lst in chosen)
 
+
+#: Upstream fields each list's search reads (#44). OFAC's SDN.CSV has no
+#: header row, so its fields are positional; the others are named. A file
+#: missing them, or with the key name empty in most rows, is refused as
+#: schema drift rather than indexed into an index that matches nothing.
+REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "ofac": ("ent_num (column 1, numeric)", "SDN_Name (column 2)"),
+    "eu": ("Entity_LogicalId", "NameAlias_WholeName"),
+    "uk": ("Unique ID", "Name 6"),
+    "un": ("DATAID or REFERENCE_NUMBER", "FIRST_NAME or NAME_ORIGINAL_SCRIPT"),
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sanctions_entities (
@@ -239,6 +251,7 @@ def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
     reader = csv.reader(io.StringIO(raw_text))
     total_rows = 0
     valid_rows = 0
+    named_rows = 0
     for row in reader:
         if not row or len(row) == 1 and row[0].strip() in ("", "\x1a"):
             continue
@@ -248,6 +261,8 @@ def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
         valid_rows += 1
         ent_num = row[0].strip()
         name = row[1].strip().strip('"')
+        if name and name != "-0-":
+            named_rows += 1
         sdn_type = row[2].strip()
         program = row[3].strip()
         remarks = row[11].strip() if len(row) > 11 else ""
@@ -281,7 +296,9 @@ def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
                     "alias_name": aka, "norm_name": aka_norm, "is_primary": 0,
                 })
     if not valid_rows or (total_rows and valid_rows / total_rows < 0.5):
-        raise ValueError(f"OFAC SDN CSV shape changed ({valid_rows}/{total_rows} valid rows)")
+        raise SchemaDrift("OFAC SDN CSV", [
+            f"{REQUIRED_FIELDS['ofac'][0]} with >= 4 columns (valid in {valid_rows}/{total_rows} rows)"])
+    require_populated("OFAC SDN CSV", valid_rows, {REQUIRED_FIELDS["ofac"][1]: named_rows})
     return entities, aliases
 
 
@@ -294,18 +311,26 @@ def parse_eu_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
     sio = io.StringIO(raw_text.lstrip("\ufeff"))
     reader = csv.DictReader(sio, delimiter=";")
     headers = set(reader.fieldnames or [])
-    if not {"Entity_LogicalId", "NameAlias_WholeName"} <= headers:
-        raise ValueError(
-            "EU sanctions CSV missing required columns `Entity_LogicalId` / "
-            f"`NameAlias_WholeName` (got {sorted(headers)[:8]})")
+    require_columns("EU sanctions CSV", headers, {c: (c,) for c in REQUIRED_FIELDS["eu"]})
 
     by_id: dict[str, dict] = {}
     aliases_by_id: dict[str, dict[str, tuple[str, int]]] = {}
+    # One EU subject spans many rows (aliases, addresses, birth dates, ...), and
+    # non-alias rows legitimately carry no WholeName, so names are judged per
+    # logical entity, ids per row.
+    eu_total = eu_with_id = 0
+    named_ids: set[str] = set()
     for row in reader:
+        if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
+            continue
+        eu_total += 1
         eid = (row.get("Entity_LogicalId") or "").strip()
         if not eid:
             continue
+        eu_with_id += 1
         whole = (row.get("NameAlias_WholeName") or "").strip()
+        if whole:
+            named_ids.add(eid)
         prog = (row.get("Entity_Regulation_Programme") or "").strip()
         pub_url = (row.get("Entity_Regulation_PublicationUrl") or "").strip()
         stype = (row.get("Entity_SubjectType_ClassificationCode") or row.get("Entity_SubjectType") or "").strip()
@@ -346,6 +371,8 @@ def parse_eu_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
                 is_prim = 1 if whole == ent["primary_name"] else 0
                 aliases_by_id[eid][norm] = (whole, is_prim)
 
+    require_populated("EU sanctions CSV", eu_total, {"Entity_LogicalId": eu_with_id})
+    require_populated("EU sanctions CSV", len(by_id), {"NameAlias_WholeName (per entity)": len(named_ids)})
     if not by_id:
         raise ValueError("EU sanctions CSV contained zero logical entities")
 
@@ -407,7 +434,7 @@ def parse_uk_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
             hdr_idx = idx
             break
     if hdr_idx is None:
-        raise ValueError("UK Sanctions CSV missing required columns `Unique ID` / `Name 6`")
+        raise SchemaDrift("UK Sanctions CSV", list(REQUIRED_FIELDS["uk"]))
 
     reader = csv.DictReader(io.StringIO("\n".join(lines[hdr_idx:])))
     by_id: dict[str, dict] = {}
@@ -490,7 +517,8 @@ def parse_uk_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
                     aliases_by_id[uid][norm] = (candidate, prim_flag)
 
     if not by_id or not valid_rows or (total_rows and valid_rows / total_rows < 0.5):
-        raise ValueError(f"UK Sanctions CSV shape invalid ({valid_rows}/{total_rows} valid rows)")
+        raise SchemaDrift("UK Sanctions CSV", [
+            f"Unique ID + Name 1-6 / Name Non-Latin Script (populated in {valid_rows}/{total_rows} rows)"])
 
     entities = list(by_id.values())
     aliases = [
@@ -539,10 +567,10 @@ def parse_un_xml(raw_bytes: bytes | str) -> tuple[list[dict], list[dict]]:
     entities: list[dict] = []
     aliases: list[dict] = []
 
-    def _ingest_node(node: ET.Element, kind: str, alias_tag: str, addr_tag: str) -> None:
+    def _ingest_node(node: ET.Element, kind: str, alias_tag: str, addr_tag: str) -> bool:
         eid = _xml_text(node, "DATAID") or _xml_text(node, "REFERENCE_NUMBER")
         if not eid:
-            return
+            return False
         name_parts = [
             _xml_text(node, tag)
             for tag in ("FIRST_NAME", "SECOND_NAME", "THIRD_NAME", "FOURTH_NAME")
@@ -552,7 +580,7 @@ def parse_un_xml(raw_bytes: bytes | str) -> tuple[list[dict], list[dict]]:
         if not primary_name:
             primary_name = orig_script
         if not primary_name:
-            return
+            return False
 
         prog = _xml_text(node, "UN_LIST_TYPE") or _xml_text(node, "LIST_TYPE/VALUE")
         comments = _xml_text(node, "COMMENTS1")
@@ -616,12 +644,20 @@ def parse_un_xml(raw_bytes: bytes | str) -> tuple[list[dict], list[dict]]:
                 "norm_name": norm,
                 "is_primary": is_prim,
             })
+        return True
 
+    un_nodes = un_ok = 0
     for ind in root.findall("./INDIVIDUALS/INDIVIDUAL"):
-        _ingest_node(ind, "individual", "INDIVIDUAL_ALIAS", "INDIVIDUAL_ADDRESS")
+        un_nodes += 1
+        un_ok += _ingest_node(ind, "individual", "INDIVIDUAL_ALIAS", "INDIVIDUAL_ADDRESS")
     for ent in root.findall("./ENTITIES/ENTITY"):
-        _ingest_node(ent, "entity", "ENTITY_ALIAS", "ENTITY_ADDRESS")
+        un_nodes += 1
+        un_ok += _ingest_node(ent, "entity", "ENTITY_ALIAS", "ENTITY_ADDRESS")
 
+    if not un_nodes:
+        raise SchemaDrift("UN Consolidated XML", ["INDIVIDUALS/INDIVIDUAL or ENTITIES/ENTITY elements"])
+    require_populated("UN Consolidated XML", un_nodes,
+                      {" + ".join(REQUIRED_FIELDS["un"]): un_ok})
     if not entities:
         raise ValueError("UN Consolidated XML contained 0 valid entities")
     return entities, aliases
@@ -853,6 +889,12 @@ def ensure_list_indexed(list_name: str, conn: sqlite3.Connection, cache_dir: Pat
                     src_date = _extract_uk_source_date(raw_text)
                 else:
                     entities, aliases = parse_eu_csv(raw_text)
+        except SchemaDrift as e:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {e}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name,
+                                         schema_drift_outcome(list_name, SOURCE, url, e),
+                                         Path(path), discard=dest))
         except Exception as e:
             return _fail(refuse_snapshot(conn, limiter, SOURCE, list_name, AccessBlocker(
                 query=list_name, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),

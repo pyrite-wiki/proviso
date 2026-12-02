@@ -52,7 +52,8 @@ import zipfile
 from pathlib import Path
 
 from ..core.env import env_get
-from ..core.bulk import (SnapshotRegression, bulk_lock, clear_refusal, cooloff_outcome,
+from ..core.bulk import (SchemaDrift, SnapshotRegression, bulk_lock, require_populated,
+                         schema_drift_outcome, clear_refusal, cooloff_outcome,
                          refuse_snapshot, bulk_max_age_s, bulk_root,
                          check_bulk_cache, check_snapshot_regression, download_bulk_file,
                          index_is_stale, open_index_db, raw_file_is_fresh, snapshot_id,
@@ -98,6 +99,17 @@ CM_FIELDS = ["CMTE_ID", "CMTE_NM", "TRES_NM", "CMTE_ST1", "CMTE_ST2", "CMTE_CITY
             "CMTE_FILING_FREQ", "ORG_TP", "CONNECTED_ORG_NM", "CAND_ID"]
 
 FIELDS = {"pas2": PAS2_FIELDS, "oth": OTH_FIELDS, "cm": CM_FIELDS}
+
+#: Positional fields the FEC queries read. The bulk files have no header, so
+#: drift shows up as a changed field count (caught above) or as these fields
+#: coming back empty or malformed; either refuses the snapshot (#44).
+#: `CMTE_ID` must look like a committee ID (C + 8 digits).
+REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    "cm": ("CMTE_ID", "CMTE_NM"),
+    "pas2": ("CMTE_ID",),
+    "oth": ("CMTE_ID",),
+}
+_CMTE_ID_RE = re.compile(r"^C\d{8}$")
 TXT_NAME = {"pas2": "itpas2.txt", "oth": "itoth.txt", "cm": "cm.txt"}
 
 SCHEMA = """
@@ -265,14 +277,12 @@ def index_zip_stream(
     bad_lines = 0
     inserted = 0
     batch: list[tuple] = []
+    populated = {f: 0 for f in REQUIRED_FIELDS[base]}
 
     with zipfile.ZipFile(zpath) as zf:
         names = zf.namelist()
         if fname not in names:
-            raise ValueError(
-                f"{fname!r} not found inside the archive (has {names}) -- "
-                "the bulk file's shape may have changed"
-            )
+            raise SchemaDrift(f"FEC {base}{cycle} archive", [f"{fname} (archive has {names})"])
         if conn.in_transaction:
             conn.rollback()
         conn.execute("BEGIN IMMEDIATE")
@@ -292,6 +302,10 @@ def index_zip_stream(
                     if d is None:
                         bad_lines += 1
                         continue
+                    for f in populated:
+                        v = (d.get(f) or "").strip()
+                        if v and (f != "CMTE_ID" or _CMTE_ID_RE.match(v)):
+                            populated[f] += 1
                     batch.append(_row_tuple(base, cycle, d))
                     if len(batch) >= batch_size:
                         _insert_batch(conn, base, batch)
@@ -299,11 +313,11 @@ def index_zip_stream(
                         batch.clear()
 
             if total_lines and bad_lines / total_lines > 0.5:
-                raise ValueError(
-                    f"{bad_lines}/{total_lines} lines did not match the expected "
-                    f"{len(FIELDS[base])}-field shape -- the bulk file format may "
-                    "have changed"
-                )
+                raise SchemaDrift(f"FEC {base}{cycle}", [
+                    f"{len(FIELDS[base])}-field rows ({bad_lines}/{total_lines} lines had another "
+                    "field count; the bulk file format may have changed)"
+                ])
+            require_populated(f"FEC {base}{cycle}", total_lines - bad_lines, populated)
             if batch:
                 _insert_batch(conn, base, batch)
                 inserted += len(batch)
@@ -442,6 +456,13 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
                 conn, limiter, SOURCE, f"fec:{label}",
                 snapshot_regression_outcome(label, SOURCE, _bulk_url(base, cycle), exc),
                 Path(zpath), discard=raw_zip))
+        except SchemaDrift as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(
+                conn, limiter, SOURCE, f"fec:{label}",
+                schema_drift_outcome(label, SOURCE, _bulk_url(base, cycle), exc),
+                Path(zpath), discard=raw_zip))
         except zipfile.BadZipFile as e:
             return _fail(refuse_snapshot(conn, limiter, SOURCE, f"fec:{label}", AccessBlocker(
                 query=f"{base}{cycle}", coverage=Coverage(queried=[SOURCE], errored={SOURCE: "parse"}),
@@ -457,6 +478,15 @@ def ensure_indexed(base: str, cycle: int, conn: sqlite3.Connection, cache_dir: P
 
 
 # --- querying ------------------------------------------------------------------
+
+def _with_failure_detail(out, failed: dict):
+    """Append why each file failed (schema drift, HTTP error, ...) to a downgraded absence."""
+    if failed and isinstance(out, RateLimited):
+        why = "; ".join(
+            f"{k if isinstance(k, str) else ''.join(map(str, k))}: {getattr(e, 'detail', '') or type(e).__name__}"
+            for k, e in failed.items())
+        out.detail = f"{out.detail} Failed: {why}"
+    return out
 
 def _rows_between(conn: sqlite3.Connection, a: str, b: str, cycles: list[int]) -> list[dict]:
     if not cycles:
@@ -615,11 +645,11 @@ def between(from_committee: str, to_committee: str, cycle_from: int, cycle_to: i
                                                "fec_transactions: 0 matching rows in indexed cycles"))
                 except Exception:
                     pass
-            return verified_absence(
+            return _with_failure_detail(verified_absence(
                 query, cov,
                 f"no transactions between {from_committee} and {to_committee} in "
                 f"FEC bulk data, cycles {cycle_from}-{cycle_to}",
-                probes=probes, not_searched=not_searched, caveats=abs_caveats)
+                probes=probes, not_searched=not_searched, caveats=abs_caveats), failed)
 
         results = [_row_result(r, totals, id(r) in basis_ids) for r in rows]
         stale_set = set(stale)
@@ -725,10 +755,10 @@ def lookup_committee(name: str, cycle_from: int, cycle_to: int,
                                                 "fec_committees: 0 matching committees in indexed cycles"))
                 except Exception:
                     pass
-            return verified_absence(
+            return _with_failure_detail(verified_absence(
                 query, cov, f"no committee name matching {name!r} in cycles {cycle_from}-{cycle_to}",
                 probes=probes, not_searched=not_searched,
-                caveats=caveats)
+                caveats=caveats), failed)
 
         distinct_ids = sorted({r[0] for r in rows})
         warning = (

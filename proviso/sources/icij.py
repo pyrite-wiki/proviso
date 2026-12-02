@@ -20,6 +20,7 @@ import sqlite3
 import zipfile
 
 from ..core.bulk import (
+    SchemaDrift,
     SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
@@ -37,6 +38,9 @@ from ..core.bulk import (
     open_index_db,
     raw_file_is_fresh,
     refuse_snapshot,
+    require_columns,
+    require_populated,
+    schema_drift_outcome,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -101,6 +105,30 @@ def _norm_name(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
 
 
+#: Columns the ICIJ search and its 1-hop expansion read. Every `nodes-*.csv`
+#: in the release must carry the node columns and `relationships.csv` the
+#: edge columns; a renamed header is schema drift, not an empty file (#44).
+REQUIRED_NODE_COLUMNS: dict[str, tuple[str, ...]] = {"node_id": ("node_id",), "name": ("name",)}
+REQUIRED_REL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "node_id_start": ("node_id_start", "START_ID"),
+    "node_id_end": ("node_id_end", "END_ID"),
+}
+
+
+def _check_icij_file(cname: str, fields: set[str]) -> None:
+    """Refuse a release whose node or relationship file lost its key columns."""
+    base = Path(cname).name.lower()
+    if "relationship" in base:
+        require_columns(f"ICIJ {Path(cname).name}", fields, REQUIRED_REL_COLUMNS)
+    elif base.startswith("nodes"):
+        require_columns(f"ICIJ {Path(cname).name}", fields, REQUIRED_NODE_COLUMNS)
+
+
+def _counts_toward_names(cname: str) -> bool:
+    # Address nodes routinely have an empty `name`; they would skew the check.
+    return "address" not in Path(cname).name.lower()
+
+
 def _infer_node_type(filename: str, row: dict) -> str:
     low = (filename or "").lower()
     if "officer" in low:
@@ -118,6 +146,7 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
     rels: list[dict] = []
 
     if isinstance(raw, bytes) and raw[:4] == b"PK\x03\x04":
+        z_total = z_named = 0
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
             if not csv_names:
@@ -129,10 +158,14 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
                 try:
                     reader = csv.DictReader(io.StringIO(text))
                     fields = set(reader.fieldnames or [])
+                    _check_icij_file(cname, fields)
                     if "node_id" in fields and "name" in fields:
                         for row in reader:
                             nid = str(row.get("node_id") or "").strip()
                             nm = str(row.get("name") or "").strip()
+                            if _counts_toward_names(cname):
+                                z_total += 1
+                                z_named += bool(nid and nm)
                             if nid and nm:
                                 nodes.append({
                                     "node_id": nid,
@@ -156,6 +189,7 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
                     raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
         if not nodes and not rels:
             raise ValueError("ICIJ zip contained no recognizable node or relationship headers")
+        require_populated("ICIJ Offshore Leaks nodes", z_total, {"node_id + name": z_named})
         return nodes, rels
 
     text = raw.decode("utf-8-sig", errors="replace") if isinstance(raw, bytes) else (raw or "")
@@ -175,7 +209,8 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
             raise ValueError("ICIJ JSON `nodes: []` missing `relationships` envelope")
         for row in raw_nodes:
             if not isinstance(row, dict) or "node_id" not in row or "name" not in row:
-                raise ValueError("ICIJ JSON node row missing required `node_id`/`name` fields")
+                raise SchemaDrift("ICIJ JSON nodes", [k for k in REQUIRED_NODE_COLUMNS
+                                                      if not isinstance(row, dict) or k not in row])
             nid = str(row.get("node_id") or "").strip()
             nm = str(row.get("name") or "").strip()
             if nid and nm:
@@ -204,11 +239,13 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
     try:
         reader = csv.DictReader(io.StringIO(text))
         fields = set(reader.fieldnames or [])
-        if not ({"node_id", "name"} <= fields):
-            raise ValueError(f"Unrecognized ICIJ CSV headers: {reader.fieldnames}")
+        require_columns("ICIJ CSV", fields, REQUIRED_NODE_COLUMNS)
+        c_total = c_named = 0
         for row in reader:
             nid = str(row.get("node_id") or "").strip()
             nm = str(row.get("name") or "").strip()
+            c_total += 1
+            c_named += bool(nid and nm)
             if nid and nm:
                 nodes.append({
                     "node_id": nid,
@@ -223,6 +260,7 @@ def parse_icij_payload(raw: str | bytes) -> tuple[list[dict], list[dict]]:
                 })
     except csv.Error as e:
         raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
+    require_populated("ICIJ Offshore Leaks nodes", c_total, {"node_id + name": c_named})
     return nodes, rels
 
 
@@ -241,6 +279,7 @@ def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path, *,
     node_count = 0
     saw_recognized = False
     batch_size = 10000
+    name_total = name_ok = 0
     with zipfile.ZipFile(zip_path) as zf:
         csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
         if not csv_names:
@@ -254,14 +293,19 @@ def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path, *,
                     try:
                         reader = csv.DictReader(text_fh)
                         fields = set(reader.fieldnames or [])
+                        _check_icij_file(cname, fields)
                         if "node_id" in fields and "name" in fields:
                             saw_recognized = True
                             nbuf: list[tuple] = []
+                            counts = _counts_toward_names(cname)
                             for row in reader:
                                 nid = str(row.get("node_id") or "").strip()
                                 nm = str(row.get("name") or "").strip()
                                 if "\x00" in nid or "\x00" in nm:
                                     raise ValueError(f"ICIJ CSV entry {cname!r} contains NUL bytes")
+                                if counts:
+                                    name_total += 1
+                                    name_ok += bool(nid and nm)
                                 if nid and nm:
                                     nbuf.append((
                                         nid,
@@ -318,6 +362,7 @@ def index_icij_zip_file(conn: sqlite3.Connection, zip_path: Path, *,
                         raise ValueError(f"invalid ICIJ CSV payload: {e}") from e
             if not saw_recognized:
                 raise ValueError("ICIJ zip contained no recognizable node or relationship headers")
+            require_populated("ICIJ Offshore Leaks nodes", name_total, {"node_id + name": name_ok})
             check_snapshot_regression("ICIJ Offshore Leaks nodes", prev_rows, node_count,
                                       accept_shrink=accept_shrink)
     mark_bulk_indexed(conn, SOURCE, node_count)
@@ -433,6 +478,12 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                     conn, limiter, SOURCE, SOURCE,
                     snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc),
                     Path(dl_path), discard=zip_dest))
+            except SchemaDrift as exc:
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] {exc}")
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE, schema_drift_outcome(query, SOURCE, ICIJ_BULK_URL, exc),
+                    Path(dl_path), discard=zip_dest))
             except (ValueError, zipfile.BadZipFile) as e:
                 return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,
@@ -470,6 +521,11 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                 return _fail(refuse_snapshot(
                     conn, limiter, SOURCE, SOURCE,
                     snapshot_regression_outcome(query, SOURCE, ICIJ_BULK_URL, exc), body))
+            except SchemaDrift as exc:
+                if progress_cb:
+                    progress_cb(f"[{SOURCE}] {exc}")
+                return _fail(refuse_snapshot(
+                    conn, limiter, SOURCE, SOURCE, schema_drift_outcome(query, SOURCE, ICIJ_BULK_URL, exc), body))
             except ValueError as e:
                 return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
                     query=query,

@@ -31,6 +31,7 @@ import sqlite3
 import zipfile
 
 from ..core.bulk import (
+    SchemaDrift,
     SnapshotRegression,
     bulk_freshness_caveat,
     bulk_lock,
@@ -46,6 +47,9 @@ from ..core.bulk import (
     mark_bulk_indexed,
     open_index_db,
     refuse_snapshot,
+    require_columns,
+    require_populated,
+    schema_drift_outcome,
     snapshot_id,
     snapshot_regression_outcome,
     stale_index_outcome,
@@ -82,6 +86,17 @@ CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
         "Foreign principals and registrants may be indexed under formal ministry names, embassy names, or corporate acronyms; check country and name variants.",
     ),
 )
+
+#: Upstream columns the FARA search reads (display name -> accepted normalised
+#: header keys). A bulk CSV missing any of them is refused as schema drift (#44).
+REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "Foreign Principal": ("foreign_principal", "foreign_principal_name", "fp_name"),
+    "Registration Number": ("registration_number", "reg_number"),
+    "Registrant Name": ("registrant_name", "name"),
+    "Country/Location Represented": ("country_location_represented", "country_name", "country"),
+}
+#: Normalised row fields that must be non-empty in at least half the rows.
+KEY_FIELDS: dict[str, str] = {"Foreign Principal": "principal_name", "Registration Number": "reg_number"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS fara_principals (
@@ -166,6 +181,7 @@ def parse_fara_payload(raw: str | bytes) -> list[dict]:
                 continue
             nk = {_norm_key(k): str(v or "").strip() for k, v in r.items()}
             rows.append(_normalize_fara_row(nk))
+        _require_key_fields(rows, len(rows))
         return rows
 
     # 2. CSV format: verify header row has FARA columns
@@ -179,18 +195,31 @@ def parse_fara_payload(raw: str | bytes) -> list[dict]:
         required_any = {"registration_number", "reg_number", "foreign_principal", "registrant_name"}
         if not (norm_headers & required_any):
             raise ValueError(f"Unrecognized FARA CSV headers: {reader.fieldnames[:5]}")
+        require_columns("FARA foreign-principals CSV", norm_headers, REQUIRED_COLUMNS)
 
         rows = []
+        total = 0
         for raw_row in reader:
+            if not any((v or "").strip() for v in raw_row.values() if isinstance(v, str)):
+                continue
+            total += 1
             nk = {_norm_key(k): str(v or "").strip() for k, v in raw_row.items() if k}
             normed = _normalize_fara_row(nk)
             if normed["reg_number"] or normed["principal_name"] or normed["registrant_name"]:
                 rows.append(normed)
+        _require_key_fields(rows, total)
     except csv.Error as e:
         raise ValueError(f"invalid FARA CSV payload: {e}") from e
     if not rows:
         return RecognizedEmpty("FARA CSV header with 0 rows")
     return rows
+
+
+def _require_key_fields(rows: list[dict], total: int) -> None:
+    require_populated(
+        "FARA foreign-principals table", total,
+        {label: sum(1 for r in rows if r.get(field)) for label, field in KEY_FIELDS.items()},
+    )
 
 
 def _normalize_fara_row(nk: dict[str, str]) -> dict:
@@ -335,6 +364,12 @@ def ensure_indexed(conn: sqlite3.Connection, cache_dir: Path, limiter: Limiter, 
                 progress_cb(f"[{SOURCE}] {exc}")
             return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
                                          snapshot_regression_outcome(query, SOURCE, FARA_PRINCIPALS_URL, exc),
+                                         body or ""))
+        except SchemaDrift as exc:
+            if progress_cb:
+                progress_cb(f"[{SOURCE}] {exc}")
+            return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE,
+                                         schema_drift_outcome(query, SOURCE, FARA_PRINCIPALS_URL, exc),
                                          body or ""))
         except ValueError as e:
             return _fail(refuse_snapshot(conn, limiter, SOURCE, SOURCE, AccessBlocker(
