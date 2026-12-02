@@ -6,7 +6,10 @@ cannot be rebuilt:
 
   * `store.db` -- the rate-limit ledger, open gates, cache and stored records;
   * `archive/` -- the append-only evidence files and their manifest, byte for
-    byte (the manifest keeps its legacy name; see archive._names).
+    byte (the manifest keeps its legacy name; see archive._names);
+  * the settings that live beside them in the legacy root: `limits.conf`,
+    `allowed_hosts.json`, `plugins/`, the bulk indexes (`*_bulk/`) and the
+    source-pack list (`enabled-beats.json`, written as `enabled-packs.json`).
 
 Everything is staged beside the destination and renamed into place only after
 every file hash and every table row count matches, so a failure leaves no
@@ -23,7 +26,7 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from .store import find_legacy
+from .store import LEGACY_ROOTS, find_legacy
 
 _TABLES = ("cache", "calls", "records", "failures", "blocks", "jobs")
 _DB_SIDECARS = ("-wal", "-shm")
@@ -73,6 +76,40 @@ def _table_counts(db: Path, read_only: bool) -> dict[str, int]:
         conn.close()
 
 
+#: Root-level files copied beside the store: (legacy name, name under the new root).
+_ROOT_FILES = (
+    ("limits.conf", "limits.conf"),
+    ("allowed_hosts.json", "allowed_hosts.json"),
+    ("enabled-beats.json", "enabled-packs.json"),
+)
+
+
+def _legacy_root(db_src: Path | None, ar_src: Path | None) -> Path | None:
+    """The legacy root directory whose settings should travel with the store."""
+    home = Path.home()
+    roots = [home / r for r in LEGACY_ROOTS]
+    for src in (db_src, ar_src):
+        if src is not None:
+            for root in roots:
+                if root in src.parents:
+                    return root
+    return next((r for r in roots if r.is_dir()), None)
+
+
+def _settings(root: Path | None) -> list[tuple[Path, Path]]:
+    out: list[tuple[Path, Path]] = []
+    if root is None or not root.is_dir():
+        return out
+    for old, new in _ROOT_FILES:
+        f = root / old
+        if f.is_file() and not f.is_symlink():
+            out.append((f, Path(new)))
+    for d in sorted(root.iterdir()):
+        if d.is_dir() and not d.is_symlink() and (d.name == "plugins" or d.name.endswith("_bulk")):
+            out.extend((d / rel, Path(d.name) / rel) for rel in _files(d))
+    return out
+
+
 def plan(to: Path | None = None) -> dict[str, Any]:
     """What a migration would copy and where. Read-only; raises MigrationError."""
     dest = Path(to) if to is not None else Path.home() / ".proviso"
@@ -96,6 +133,8 @@ def plan(to: Path | None = None) -> dict[str, Any]:
     if ar_src is not None:
         items.extend((ar_src / rel, Path("archive") / rel) for rel in _files(ar_src))
 
+    items.extend(_settings(_legacy_root(db_src, ar_src)))
+
     clash = sorted({str(dest / rel.parts[0]) for _, rel in items if (dest / rel.parts[0]).exists()
                     or (dest / rel.parts[0]).is_symlink()})
     # a bare store.db-wal at the target is as much a clash as store.db itself
@@ -115,6 +154,8 @@ def plan(to: Path | None = None) -> dict[str, Any]:
         "files": len(items),
         "bytes": sum(src.stat().st_size for src, _ in items),
         "archive_files": sum(1 for _, rel in items if rel.parts[0] == "archive"),
+        "copy": [{"from": str(src), "to": str(dest / rel), "bytes": src.stat().st_size}
+                 for src, rel in items],
         "tables": _table_counts(db_src, read_only=True) if db_src else {},
         "_items": items,
     }
@@ -144,10 +185,10 @@ def migrate(to: Path | None = None, dry_run: bool = False) -> dict[str, Any]:
         for src, rel in items:
             if _sha256(stage / rel) != hashes[rel]:
                 raise MigrationError("verify", f"hash mismatch copying {src}")
-        if (stage / "archive").exists():
-            src_n = report["archive_files"]
-            if len(_files(stage / "archive")) != src_n:
-                raise MigrationError("verify", "archive file count mismatch after copy")
+        for top in sorted({rel.parts[0] for _, rel in items if len(rel.parts) > 1}):
+            want = sum(1 for _, rel in items if rel.parts[0] == top)
+            if len(_files(stage / top)) != want:
+                raise MigrationError("verify", f"{top}/ file count mismatch after copy")
         if (stage / "store.db").exists():
             got = _table_counts(stage / "store.db", read_only=False)
             if got != report["tables"]:

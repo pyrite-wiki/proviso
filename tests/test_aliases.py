@@ -218,3 +218,97 @@ def test_json_output_uses_pack_only(capsys):
     _, out, _ = _run(["--json", "plugin", "list", "--packs"], capsys)
     rows = json.loads(out)
     assert rows and all("pack" in r and "beat" not in r for r in rows)
+
+
+# --- plugin manifests and the SDK ---------------------------------------------
+
+def _manifest(**extra):
+    return {"name": "mysrc", "driver": "rest", "endpoint": "https://example.com/api", **extra}
+
+
+def test_manifest_beat_key_is_read_as_pack(capsys):
+    from proviso.core.registry import spec_from_manifest
+    spec = spec_from_manifest(_manifest(beat="mypack"))
+    assert spec.pack == "mypack"
+    err = capsys.readouterr().err
+    assert "beat is deprecated; use pack" in err and "manifest key" in err and REMOVAL_RELEASE in err
+    assert err.count("\n") == 1
+
+
+def test_manifest_pack_wins_over_beat(capsys):
+    from proviso.core.registry import spec_from_manifest
+    spec = spec_from_manifest(_manifest(pack="newpack", beat="oldpack"))
+    assert spec.pack == "newpack"
+    assert "beat is ignored because pack is also set" in capsys.readouterr().err
+
+
+def test_manifest_without_beat_is_silent(capsys):
+    from proviso.core.registry import spec_from_manifest
+    assert spec_from_manifest(_manifest(pack="p")).pack == "p"
+    assert capsys.readouterr().err == ""
+
+
+def test_manifest_beat_warning_is_once_per_process(capsys):
+    from proviso.core.registry import spec_from_manifest
+    spec_from_manifest(_manifest(beat="a"))
+    spec_from_manifest(_manifest(beat="b"))
+    assert capsys.readouterr().err.count("\n") == 1
+
+
+def test_default_beat_keyword_on_spec_from_manifest(capsys):
+    from proviso.core.registry import spec_from_manifest
+    assert spec_from_manifest(_manifest(), default_beat="viabeat").pack == "viabeat"
+    assert "default_beat is deprecated; use default_pack" in capsys.readouterr().err
+
+
+def test_sdk_sourcespec_beat_keyword(capsys):
+    from proviso.plugin_api import SourceSpec
+    base = dict(name="n", policy_name="n", summary="s", corpus="c")
+    spec = SourceSpec(**base, beat="oldpack")
+    assert spec.pack == "oldpack"
+    err = capsys.readouterr().err
+    assert "beat is deprecated; use pack" in err and "keyword" in err and REMOVAL_RELEASE in err
+    assert SourceSpec(**base, pack="new", beat="old").pack == "new"
+    assert SourceSpec(**base).pack == "general"
+
+
+def test_sdk_sourcespec_pack_wins_with_warning(capsys):
+    from proviso.plugin_api import SourceSpec
+    SourceSpec(name="n", policy_name="n", summary="s", corpus="c", pack="new", beat="old")
+    assert "beat is ignored because pack is also set" in capsys.readouterr().err
+
+
+def test_sdk_replace_still_works_on_sourcespec():
+    from dataclasses import replace
+    from proviso.plugin_api import SourceSpec
+    spec = SourceSpec(name="n", policy_name="n", summary="s", corpus="c")
+    assert replace(spec, pack="x").pack == "x"
+
+
+def test_all_specs_beat_keyword(capsys):
+    from proviso.core.registry import all_specs
+    assert [s.name for s in all_specs(beat="courts-legal")] == \
+        [s.name for s in all_specs(pack="courts-legal")]
+    assert "beat is deprecated; use pack" in capsys.readouterr().err
+    env_mod._warned.clear()     # one warning per name per process; start over
+    got = all_specs(pack="courts-legal", beat="discovery")
+    assert got == all_specs(pack="courts-legal")
+    assert "beat is ignored because pack is also set" in capsys.readouterr().err
+
+
+def test_scaffold_manifest_beat_keyword(tmp_path):
+    """Subprocess: scaffolding registers a plugin, which would leak into this process."""
+    import os
+    import subprocess
+    import sys
+    code = (
+        "from proviso.core.registry import scaffold_manifest;"
+        f"p = scaffold_manifest('scaf', driver='rest', endpoint='https://example.com/api',"
+        f" beat='mypack', target_dir={str(tmp_path)!r}); print(p)")
+    env = {**os.environ, "HOME": str(tmp_path), "PROVISO_DB": str(tmp_path / "s.db"),
+           "PROVISO_ARCHIVE": str(tmp_path / "ar")}
+    root = str(Path(proviso.__file__).resolve().parent.parent)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=root)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(Path(r.stdout.strip()).read_text())["pack"] == "mypack"
+    assert "beat is deprecated; use pack" in r.stderr and REMOVAL_RELEASE in r.stderr

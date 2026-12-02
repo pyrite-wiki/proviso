@@ -126,3 +126,21 @@ def arg_get(args: dict, new: str, old: str, default=None):
         warn_once(f"arg:{old}", deprecated_name_warning(old, new, kind="argument"))
         return args[old]
     return args.get(new, default)
+
+
+def fold_alias(new_value, old_value, new: str, old: str, kind: str):
+    """Pick between a new name's value and a deprecated alias's value.
+
+    For keyword arguments and manifest keys. The new name wins when both are
+    given; one warning per process names the new spelling and the removal
+    release. `None`, `""` and `False` mean "not given".
+    """
+    has_new = new_value not in (None, "", False)
+    has_old = old_value not in (None, "", False)
+    if has_new and has_old:
+        warn_once(f"{kind}:{old}", deprecated_name_warning(old, new, ignored=True, kind=kind))
+        return new_value
+    if has_old:
+        warn_once(f"{kind}:{old}", deprecated_name_warning(old, new, kind=kind))
+        return old_value
+    return new_value

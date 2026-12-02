@@ -32,7 +32,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable
 
-from .env import env_get
+from .env import env_get, fold_alias
 from .limits import POLICIES, Policy, SOURCE_HOSTS
 
 
@@ -184,6 +184,12 @@ def enabled_packs() -> set[str]:
             if slug:
                 packs.add(slug)
     cfg = enabled_packs_path()
+    if not cfg.is_file() and not (os.environ.get(ENABLED_PACKS_FILE_ENV) or "").strip():
+        # evidence-search called this file enabled-beats.json; still read it
+        # when it is all there is. Writing always uses the new name.
+        legacy_cfg = cfg.with_name("enabled-beats.json")
+        if legacy_cfg.is_file():
+            cfg = legacy_cfg
     try:
         if cfg.is_file():
             data = json.loads(cfg.read_text())
@@ -375,7 +381,10 @@ def spec_bounds(
     return s.corpus or corpus, list(s.not_searched), list(s.caveats)
 
 
-def all_specs(pack: str | None = None, *, include_optional: bool = False) -> list[SourceSpec]:
+def all_specs(pack: str | None = None, *, include_optional: bool = False,
+              beat: str | None = None) -> list[SourceSpec]:
+    """Registered specs, optionally filtered by `pack` (`beat=` is a deprecated alias)."""
+    pack = fold_alias(pack, beat, "pack", "beat", "keyword")
     load_plugins(include_optional=include_optional)
     specs = [REGISTRY[k] for k in sorted(REGISTRY)]
     if pack:
@@ -393,7 +402,8 @@ def plugins_dir(override: Path | str | None = None) -> Path:
     return Path.home() / ".proviso" / "plugins"
 
 
-def spec_from_manifest(raw: dict, *, origin: str = "manifest", default_pack: str = "custom") -> SourceSpec:
+def spec_from_manifest(raw: dict, *, origin: str = "manifest", default_pack: str = "custom",
+                       default_beat: str | None = None) -> SourceSpec:
     """Construct and validate a SourceSpec from a declarative JSON manifest dict.
 
     Supported drivers in declarative manifests:
@@ -401,6 +411,12 @@ def spec_from_manifest(raw: dict, *, origin: str = "manifest", default_pack: str
       * `"arcgis"`:  requires `"layer_url"`
       * `"rest"`:    requires `"url_template"` or `"endpoint"`
     """
+    default_pack = fold_alias(default_pack if default_pack != "custom" else None, default_beat,
+                              "default_pack", "default_beat", "keyword") or "custom"
+    if "beat" in raw:
+        # evidence-search manifests said `beat`; the key is read as `pack`.
+        raw = dict(raw)
+        raw["pack"] = fold_alias(raw.get("pack"), raw.pop("beat"), "pack", "beat", "manifest key")
     from urllib.parse import urlsplit as _urlsplit
 
     if not isinstance(raw, dict):
@@ -816,8 +832,10 @@ def scaffold_manifest(
     summary: str | None = None,
     pack: str | None = None,
     target_dir: Path | str | None = None,
+    beat: str | None = None,
 ) -> Path:
     """Create and validate a starter declarative JSON manifest plugin."""
+    pack = fold_alias(pack, beat, "pack", "beat", "keyword")
     clean_name = "".join(c if (c.isalnum() or c in "_-") else "_" for c in name.strip().lower()).strip("_")
     if not clean_name:
         raise ValueError("Plugin name must contain alphanumeric characters")
@@ -936,3 +954,19 @@ BUILTIN_SPECS = _BUILTIN_SPECS
 for _s in _BUILTIN_SPECS:
     register(_s)
 load_plugins()
+
+
+def _accept_beat_keyword() -> None:
+    """`SourceSpec(beat=...)` still works, as an alias of `pack=` (removed in 0.3.0)."""
+    original = SourceSpec.__init__
+
+    def __init__(self, *args, beat=None, **kwargs):
+        if beat is not None:
+            kwargs["pack"] = fold_alias(kwargs.get("pack"), beat, "pack", "beat", "keyword")
+        original(self, *args, **kwargs)
+
+    __init__.__wrapped__ = original
+    SourceSpec.__init__ = __init__
+
+
+_accept_beat_keyword()

@@ -237,7 +237,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     if (db_loc.legacy and not explicit_store) or archive_loc.legacy:
         notes.append(
             "Using a legacy evidence-search store in place (nothing at ~/.proviso); "
-            "run `proviso store migrate --dry-run`, then `proviso store migrate`, to copy it."
+            "legacy store support is removed in 0.3.0. Run `proviso store migrate --dry-run`, then `proviso store migrate`, to copy it."
         )
     if not _env_set("PROVISO_CONTACT_EMAIL") and not _env_set("PROVISO_SEC_UA"):
         notes.append(
