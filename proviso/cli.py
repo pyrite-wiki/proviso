@@ -154,14 +154,14 @@ def _next_page_number(outcome: Hit) -> int | None:
     return page_num + 1
 
 
-def _emit(outcome, as_json: bool, limit: int | None = None) -> int:
+def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = False) -> int:
     """Print, and return an exit code that encodes the OUTCOME TYPE."""
     trimmed_from: int | None = None
     if limit is not None and isinstance(outcome, Hit) and limit < len(outcome.results):
         trimmed_from = len(outcome.results)
         outcome = replace(outcome, results=list(outcome.results[:limit]))
     if as_json:
-        payload = outcome.to_dict()
+        payload = outcome.to_dict(verbose=verbose)
         if trimmed_from is not None:
             payload["trimmed"] = {"shown": len(outcome.results), "fetched": trimmed_from}
             if payload.get("total_matches") is None:
@@ -375,7 +375,7 @@ def _cli_preflight(a: Any) -> int | None:
     blocker = validate_source_options(cmd, query, options)
     if blocker is not None:
         if getattr(a, "json", False):
-            return _emit(blocker, True)
+            return _emit(blocker, True, verbose=bool(getattr(a, "verbose", False)))
         print(blocker.detail, file=sys.stderr)
         return EXIT_USAGE
     return None
@@ -445,7 +445,7 @@ def _dispatch_source_cmd(a, store: Store, limiter: Limiter, use_cache: bool,
 
     use_json = bool(a.json or (a.cmd == "courtlistener" and getattr(a, "format", None) == "json"))
     emit_limit = limit_val if getattr(sp, "trim_emit_limit", True) else None
-    return _emit(outcome, use_json, emit_limit)
+    return _emit(outcome, use_json, emit_limit, verbose=bool(getattr(a, "verbose", False)))
 
 
 def _collect_value_flags(parser: argparse.ArgumentParser) -> frozenset[str]:
@@ -698,6 +698,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                                description="Federated research client with typed outcomes.")
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--verbose", action="store_true",
+                   help="with --json, include full probes, default Result fields, and up to 10 CourtListener recap_documents")
     p.add_argument("--no-cache", action="store_true")
     p.add_argument("--wait", action="store_true",
                    help="absorb short per-source politeness spacing waits "
@@ -936,7 +938,7 @@ def main(argv=None) -> int:
     _VALUE_FLAGS = _collect_value_flags(p) - {"--wait-max"}
     while _idx < len(_head):
         _tok = _head[_idx]
-        if _tok in ("--json", "--no-cache", "--wait", "--no-wait"):
+        if _tok in ("--json", "--verbose", "--no-cache", "--wait", "--no-wait"):
             if _tok not in _hoisted:
                 _hoisted.append(_tok)
             _idx += 1
@@ -1333,6 +1335,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             a.query, sources=sources, domain=a.domain,
             limit=a.limit or 5, store=store, limiter=limiter, use_cache=use_cache,
             include_cold_bulk=bool(a.include_cold_bulk),
+            verbose=bool(getattr(a, "verbose", False)),
         )
         if a.json:
             print(json.dumps(report, indent=2, default=str))
@@ -1560,6 +1563,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 ),
                 a.json,
                 a.limit,
+                verbose=bool(getattr(a, "verbose", False)),
             )
         if a.plugin_cmd == "init":
             discovered: dict = {}
@@ -1652,7 +1656,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                           results=[_R(url=a.url, title=f"{len(html)} bytes retrieved",
                                       source="browser", engines=["browser"],
                                       meta={"archived": rec, "bytes": len(html),
-                                            "render_backend": backend})]), a.json)
+                                            "render_backend": backend})]), a.json,
+                     verbose=bool(getattr(a, "verbose", False)))
 
     if a.cmd == "gate":
         from .core import gates
@@ -1725,7 +1730,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         res, err = gates.resume(store, a.token, a.file or [])
         if err:
             print(f"ERROR: {err}"); return EXIT_INTERNAL_ERROR
-        return _emit(res, a.json)
+        return _emit(res, a.json, verbose=bool(getattr(a, "verbose", False)))
 
     if a.cmd == "extract":
         from .core import extract as _x

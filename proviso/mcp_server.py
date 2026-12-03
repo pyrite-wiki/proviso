@@ -197,6 +197,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "limit": {"type": "integer", "default": 10},
                     "use_cache": {"type": "boolean", "default": True},
                     "wait_max_s": {"type": "number", "default": 5.0, "description": "Max seconds to wait for politeness spacing / short minute windows (default: 5.0)."},
+                    "verbose": {"type": "boolean", "default": False, "description": "Include full probes, default Result fields, and up to 10 CourtListener recap_documents (default: false)."},
                     "options": {"type": "object", "description": "Source-specific flags validated fail-closed against `proviso_sources(source=...)`."},
                 },
             },
@@ -220,6 +221,7 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                         "description": "Download/query un-warmed local bulk sources (fara, sanctions, icij) instead of skipping them cleanly.",
                     },
                     "compact": {"type": "boolean", "default": True, "description": "Return compact digest (top-3 hits + asked + caveats per source) instead of full raw tree."},
+                    "verbose": {"type": "boolean", "default": False, "description": "Include full probes, default Result fields, and up to 10 CourtListener recap_documents (default: false)."},
                     "wait_max_s": {"type": "number", "default": 5.0},
                 },
             },
@@ -428,7 +430,7 @@ def _text_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
     }
 
 
-def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
+def _compact_investigation_report(report: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
     """Summarize nested investigate outcomes to save agent context tokens while keeping provenance."""
     compact_outcomes: dict[str, Any] = {}
     for bucket in ("outcomes", "pivot_outcomes"):
@@ -439,6 +441,8 @@ def _compact_investigation_report(report: dict[str, Any]) -> dict[str, Any]:
             }
             if out_d.get("asked"):
                 entry["asked"] = out_d["asked"]
+            if verbose and out_d.get("probes"):
+                entry["probes"] = out_d["probes"]
             if out_d.get("total_matches") is not None:
                 entry["total_matches"] = out_d["total_matches"]
             if out_d.get("outcome") == "Hit":
@@ -628,6 +632,7 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
         return _text_result({"error": "'source' and non-empty 'query' or 'options' are required"}, is_error=True)
     limit = max(1, int(args.get("limit") or 10))
     use_cache = bool(args.get("use_cache", True))
+    verbose = bool(args.get("verbose", False))
     out = _investigate.run_single_source(
         source,
         query,
@@ -643,13 +648,13 @@ def _tool_search(args: dict[str, Any], *, store: Store, limiter: Limiter) -> dic
         trimmed = fetched > limit
         if trimmed:
             out = replace(out, results=list(out.results[:limit]))
-        payload = out.to_dict()
+        payload = out.to_dict(verbose=verbose)
         if trimmed:
             payload["trimmed"] = {"shown": len(out.results), "fetched": fetched}
             if payload.get("total_matches") is None:
                 payload["corpus_total_reported"] = False
         return _text_result(payload)
-    return _text_result(out.to_dict())
+    return _text_result(out.to_dict(verbose=verbose))
 
 
 def _tool_investigate(
@@ -662,6 +667,7 @@ def _tool_investigate(
     query = str(args.get("query") or "").strip()
     if not query:
         return _text_result({"error": "'query' is required"}, is_error=True)
+    verbose = bool(args.get("verbose", False))
     report = _investigate.run_investigation(
         query,
         sources=args.get("sources"),
@@ -672,9 +678,10 @@ def _tool_investigate(
         use_cache=bool(args.get("use_cache", True)),
         include_cold_bulk=bool(args.get("include_cold_bulk", False)),
         progress_cb=progress_cb,
+        verbose=verbose,
     )
     if bool(args.get("compact", True)):
-        return _text_result(_compact_investigation_report(report))
+        return _text_result(_compact_investigation_report(report, verbose=verbose))
     summary_outcome, outcome_counts = _investigate.ensure_investigation_outcome(report)
     if next(iter(report), None) != "outcome" or "outcome_counts" not in report:
         rest = {k: v for k, v in report.items() if k not in ("outcome", "query", "outcome_counts")}

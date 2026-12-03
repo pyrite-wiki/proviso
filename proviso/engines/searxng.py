@@ -41,6 +41,7 @@ import sys
 import time
 from urllib.parse import quote
 
+from ..core.extract import strip_html_tags
 from ..core.http import fetch
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe, RateLimited,
@@ -328,14 +329,14 @@ def search(query: str, categories: str = "general", pageno: int = 1,
                     cur = prior.rank_by_engine.get(eng)
                     prior.rank_by_engine[eng] = rank if cur is None else min(cur, rank)
                 if not prior.snippet:
-                    prior.snippet = (r.get("content") or "")[:400]
+                    prior.snippet = strip_html_tags(r.get("content") or "")[:400]
                 # The fold is provenance: record that this Result stands for more
                 # than one upstream row, since meta/score keep only the first copy.
                 prior.meta["folded_from"] = prior.meta.get("folded_from", 1) + 1
                 continue
             item = Result(
-                url=r.get("url", ""), title=r.get("title", ""),
-                snippet=(r.get("content") or "")[:400],
+                url=r.get("url", ""), title=strip_html_tags(r.get("title", "")),
+                snippet=strip_html_tags(r.get("content") or "")[:400],
                 source=SOURCE, engines=engines, index_origin=["mixed"],
                 rank_by_engine=ranks,
                 meta={"published": r.get("publishedDate"), "category": r.get("category"),

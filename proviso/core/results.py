@@ -9,9 +9,29 @@ Consumers branch on outcome type, never on emptiness.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import Any
+
+
+def _default_index_origin(source: str) -> str:
+    """Return the configured default `index_origin` for `source` (usually `'n/a'`)."""
+    from .limits import DEFAULT_POLICY, POLICIES
+
+    if not source:
+        return DEFAULT_POLICY.index_origin
+    pol = POLICIES.get(source)
+    if pol is None:
+        try:
+            from .registry import get_spec
+
+            sp = get_spec(source)
+            if sp is not None:
+                pol = POLICIES.get(sp.policy_name)
+        except Exception:
+            pol = None
+    return (pol or DEFAULT_POLICY).index_origin
 
 
 class Blocker(str, Enum):
@@ -119,6 +139,60 @@ class Result:
         """
         return len(self.engines) == 1
 
+    def to_dict(self, *, verbose: bool = False) -> dict[str, Any]:
+        """Serialize a Result for JSON/MCP output.
+
+        In default mode (`verbose=False`), omits empty/default padding keys
+        (`engines`, `rank_by_engine`, `index_origin`, `score`, `unique_to_engine`)
+        unless they carry information, and trims CourtListener `recap_documents`
+        to the first 2 entries alongside `recap_document_count`.
+        """
+        meta = copy.deepcopy(self.meta) if self.meta else {}
+        if isinstance(meta.get("recap_documents"), list):
+            docs = meta["recap_documents"]
+            if not verbose:
+                if "recap_document_count" not in meta:
+                    meta["recap_document_count"] = len(docs)
+                meta["recap_documents"] = docs[:2]
+            elif len(docs) > 10:
+                if "recap_document_count" not in meta:
+                    meta["recap_document_count"] = len(docs)
+                meta["recap_documents"] = docs[:10]
+
+        if verbose:
+            return {
+                "url": self.url,
+                "title": self.title,
+                "snippet": self.snippet,
+                "source": self.source,
+                "engines": list(self.engines),
+                "rank_by_engine": dict(self.rank_by_engine),
+                "index_origin": list(self.index_origin),
+                "score": self.score,
+                "meta": meta,
+            }
+
+        out: dict[str, Any] = {
+            "url": self.url,
+            "title": self.title,
+            "snippet": self.snippet,
+            "source": self.source,
+        }
+        if self.engines and (not self.source or self.engines != [self.source]):
+            out["engines"] = list(self.engines)
+        if self.rank_by_engine:
+            out["rank_by_engine"] = dict(self.rank_by_engine)
+        if self.index_origin:
+            default_origin = _default_index_origin(self.source)
+            if self.index_origin != [default_origin] and self.index_origin != ["n/a"]:
+                out["index_origin"] = list(self.index_origin)
+        if self.score != 0.0:
+            out["score"] = self.score
+        if self.unique_to_engine and self.source in ("", "searxng"):
+            out["unique_to_engine"] = True
+        out["meta"] = meta
+        return out
+
 
 # ---- Outcomes ----------------------------------------------------------------
 
@@ -128,7 +202,7 @@ class Outcome:
     query: str
     coverage: Coverage = field(default_factory=Coverage)
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, verbose: bool = False) -> dict:
         raw = asdict(self)
         out: dict[str, Any] = {"outcome": type(self).__name__}
         if "query" in raw:
@@ -182,10 +256,7 @@ class Hit(Outcome):
                 return True
         return False
 
-    def to_dict(self) -> dict:
-        base = super().to_dict()
-        if not base.get("not_searched"):
-            base.pop("not_searched", None)
+    def to_dict(self, *, verbose: bool = False) -> dict:
         total = next((r.meta.get("total_matches") for r in self.results
                       if r.meta.get("total_matches") is not None), None)
         counts_citable: bool | None = None
@@ -215,8 +286,8 @@ class Hit(Outcome):
                          "params": {}, "exact_match_supported": None})
 
         out: dict[str, Any] = {
-            "outcome": base.pop("outcome"),
-            "query": base.pop("query"),
+            "outcome": type(self).__name__,
+            "query": self.query,
         }
         if total is not None:
             out["total_matches"] = total
@@ -224,7 +295,11 @@ class Hit(Outcome):
             out["next"] = nxt
         if counts_citable is not None:
             out["counts_citable"] = counts_citable
-        out.update(base)
+        out["coverage"] = asdict(self.coverage)
+        out["results"] = [r.to_dict(verbose=verbose) for r in self.results]
+        out["probes"] = [p.to_dict(verbose=verbose) for p in self.probes]
+        if self.not_searched:
+            out["not_searched"] = list(self.not_searched)
         out["asked"] = seen
         return out
 
@@ -252,6 +327,16 @@ class Probe:
         if self.exact_match_supported is False:
             bits.append("[FUZZY: endpoint does not honour exact-phrase matching]")
         return " ".join(bits)
+
+    def to_dict(self, *, verbose: bool = False) -> dict[str, Any]:
+        if verbose:
+            return asdict(self)
+        return {
+            "source": self.source,
+            "endpoint": self.endpoint,
+            "result_count": self.result_count,
+            "corpus": self.corpus,
+        }
 
 
 @dataclass
@@ -323,7 +408,7 @@ class VerifiedAbsence(Outcome):
             head += f". Caveats: {'; '.join(self.caveats)}"
         return head
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, verbose: bool = False) -> dict:
         """Lift the exact strings asked to the TOP LEVEL.
 
         They were always present, nested one level down inside probes[].query.
@@ -332,7 +417,6 @@ class VerifiedAbsence(Outcome):
         trust a negative should not have to dig for the thing the negative is
         ABOUT. `asked` is the specification; `outcome` is the verdict on it.
         """
-        d = super().to_dict()
         seen: list[dict] = []
         for pr in self.probes:
             q = (pr.query or "").strip()
@@ -346,11 +430,19 @@ class VerifiedAbsence(Outcome):
             }
             if entry not in seen:
                 seen.append(entry)
-        d["asked"] = seen
-        d["asked_note"] = ("An absence of THESE STRINGS. A variant spelling, married "
+        return {
+            "outcome": type(self).__name__,
+            "query": self.query,
+            "coverage": asdict(self.coverage),
+            "searched": self.searched,
+            "probes": [p.to_dict(verbose=verbose) for p in self.probes],
+            "not_searched": list(self.not_searched),
+            "caveats": list(self.caveats),
+            "asked": seen,
+            "asked_note": ("An absence of THESE STRINGS. A variant spelling, married "
                            "name, transliteration, or data-entry variant is a "
-                           "different question and was not asked.")
-        return d
+                           "different question and was not asked."),
+        }
 
 @dataclass
 class AccessBlocker(Outcome):

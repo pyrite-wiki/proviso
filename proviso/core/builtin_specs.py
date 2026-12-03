@@ -366,7 +366,6 @@ def build_builtin_specs(
             ),
             caveats=(
                 "Upstream web engines largely ignore quoted phrases; result sets are fuzzy and totals are not countable.",
-                "Keyless Mwmbl coverage is smaller than commercial indices; configure BRAVE_API_KEY, SERPER_API_KEY, TAVILY_API_KEY, or SEARXNG_URL if needed.",
             ),
             exact_match_supported=False,
             counts=False,
