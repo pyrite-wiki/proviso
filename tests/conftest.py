@@ -176,7 +176,7 @@ def _default_test_contact_email(_isolated_state, monkeypatch):
     Depends on `_isolated_state` so it always runs after host env clearing.
     Tests asserting unconfigured behavior explicitly `monkeypatch.delenv("PROVISO_CONTACT_EMAIL")`.
     """
-    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "proviso-tests@example.org")
+    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "proviso-tests@proviso-research.dev")
 
 
 @pytest.fixture

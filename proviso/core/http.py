@@ -25,7 +25,7 @@ import httpcore
 import httpx
 import httpx._api as _httpx_api
 
-from .config import load_config
+from .config import is_placeholder_email, load_config
 from .env import check_cancelled, env_get, warn_once
 from .results import AccessBlocker, Blocker, Coverage, RateLimited
 
@@ -50,30 +50,35 @@ def _clean_header_token(val: str | None) -> str:
     return s
 
 
+def _is_placeholder(value: str) -> bool:
+    return value.lower() == DEFAULT_CONTACT_EMAIL or is_placeholder_email(value)
+
+
 def contact_email_info() -> tuple[str, str]:
     """Return `(email, source)` where `source` is `'env'`, `'config'`, or `'unset'`.
 
-    An explicitly configured placeholder (`DEFAULT_CONTACT_EMAIL`) is treated as
-    unset and emits a one-time warning to stderr.
+    A placeholder address (`bob@example.com`, or any `example.com/.net/.org`,
+    `.invalid`, `.test` or `localhost` domain, e.g. the README's `you@example.org`)
+    is treated as unset and emits a one-time warning to stderr.
     """
     env_val = _clean_header_token(env_get(CONTACT_EMAIL_ENV))
     if env_val:
-        if env_val.lower() == DEFAULT_CONTACT_EMAIL:
+        if _is_placeholder(env_val):
             warn_once(
                 "http:placeholder-contact-email",
-                f"Ignoring placeholder contact email ({DEFAULT_CONTACT_EMAIL}) in {CONTACT_EMAIL_ENV}; "
-                "set a real email with `proviso config set contact-email you@example.org` or "
-                f"`export {CONTACT_EMAIL_ENV}=you@example.org`.",
+                f"Ignoring placeholder contact email ({env_val}) in {CONTACT_EMAIL_ENV}; "
+                "set your real email with `proviso config set contact-email <your-email>` or "
+                f"`export {CONTACT_EMAIL_ENV}=<your-email>`.",
             )
         else:
             return env_val, "env"
     cfg_val = _clean_header_token(str(load_config().get("contact_email") or ""))
     if cfg_val:
-        if cfg_val.lower() == DEFAULT_CONTACT_EMAIL:
+        if _is_placeholder(cfg_val):
             warn_once(
                 "http:placeholder-contact-email",
-                f"Ignoring placeholder contact email ({DEFAULT_CONTACT_EMAIL}) in config; "
-                "set a real email with `proviso config set contact-email you@example.org`.",
+                f"Ignoring placeholder contact email ({cfg_val}) in config; "
+                "set your real email with `proviso config set contact-email <your-email>`.",
             )
         else:
             return cfg_val, "config"
@@ -94,19 +99,21 @@ def sec_user_agent() -> str:
     """Return the SEC fair-access User-Agent, or `''` when SEC contact is not configured."""
     explicit = _clean_header_token(env_get("PROVISO_SEC_UA"))
     if explicit:
-        if DEFAULT_CONTACT_EMAIL in explicit.lower():
+        if DEFAULT_CONTACT_EMAIL in explicit.lower() or is_placeholder_email(explicit):
             warn_once(
                 "http:placeholder-sec-ua",
-                f"Ignoring placeholder identity ({DEFAULT_CONTACT_EMAIL}) in PROVISO_SEC_UA; "
-                "set a real contact email with `proviso config set contact-email you@example.org`, "
-                "`export PROVISO_CONTACT_EMAIL=you@example.org`, or a full `PROVISO_SEC_UA`.",
+                f"Ignoring placeholder identity in PROVISO_SEC_UA ({explicit}); "
+                "set a real contact email with `proviso config set contact-email <your-email>`, "
+                "`export PROVISO_CONTACT_EMAIL=<your-email>`, or a full `PROVISO_SEC_UA`.",
             )
         else:
             return explicit
     email = contact_email()
     if not email:
         return ""
-    return f"proviso/0.1 (mailto:{email})"
+    from proviso import __version__
+
+    return f"proviso/{__version__} (mailto:{email})"
 
 
 def sec_unconfigured_blocker(query: str, url: str = "") -> AccessBlocker:
@@ -118,8 +125,8 @@ def sec_unconfigured_blocker(query: str, url: str = "") -> AccessBlocker:
         url=url,
         detail=(
             "SEC EDGAR requires a real contact email in the User-Agent (SEC fair-access policy). "
-            "Set one with `proviso config set contact-email you@example.org` or "
-            "`export PROVISO_CONTACT_EMAIL=you@example.org` (or a full `PROVISO_SEC_UA`). "
+            "Set one with `proviso config set contact-email <your-email>` or "
+            "`export PROVISO_CONTACT_EMAIL=<your-email>` (or a full `PROVISO_SEC_UA`). "
             "Nothing was searched. THIS IS NOT AN ABSENCE."
         ),
     )
