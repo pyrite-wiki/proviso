@@ -723,6 +723,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     inv.add_argument("query", help="target entity, contractor, or organization name")
     inv.add_argument("--sources", help="comma-separated sources to query (default: core investigative suite)")
     inv.add_argument("--domain", help="optional domain to include crtsh, wayback, and TLS subdomain pivots")
+    inv.add_argument("--full", action="store_true",
+                     help="with --json, emit the full per-source report instead of the compact digest "
+                          "(same as MCP compact=false)")
     inv.add_argument("--include-cold-bulk", action="store_true",
                      help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
     _limit(inv, default=5)
@@ -1338,7 +1341,9 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             verbose=bool(getattr(a, "verbose", False)),
         )
         if a.json:
-            print(json.dumps(report, indent=2, default=str))
+            payload = report if getattr(a, "full", False) else _inv.compact_investigation_report(
+                report, verbose=bool(getattr(a, "verbose", False)))
+            print(json.dumps(payload, indent=2, default=str))
         else:
             print(_inv.format_investigation_report(report))
         summary_outcome, _ = _inv.ensure_investigation_outcome(report)
