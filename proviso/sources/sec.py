@@ -57,11 +57,34 @@ def _headers() -> dict[str, str]:
     return {"User-Agent": sec_user_agent(), "Accept": "application/json"}
 
 
+_CIK_TAG_RE = re.compile(r"\bCIK\s*0*(\d+)\b", re.I)
+
+
 def format_cik(cik: str | int) -> str | None:
     s = re.sub(r"^CIK0*", "", str(cik or "").strip(), flags=re.I)
     if not s.isdigit() or not (1 <= len(s) <= 10):
         return None
     return f"{int(s):010d}"
+
+
+def _has_cik(text: str, cik: str) -> bool:
+    """Return True when `text` already names `cik` (ignoring leading zeros)."""
+    norm = format_cik(cik)
+    if not norm or not text:
+        return False
+    return any(format_cik(m.group(1)) == norm for m in _CIK_TAG_RE.finditer(text))
+
+
+def _with_cik(label: str, cik: str) -> str:
+    """Format `label (CIK <cik>)` without duplicating the CIK if `label` already carries it."""
+    lbl = (label or "").strip()
+    if not lbl:
+        return f"CIK {cik}"
+    if _has_cik(lbl, cik):
+        return lbl
+    if format_cik(lbl) == format_cik(cik):
+        return f"CIK {cik}"
+    return f"{lbl} (CIK {cik})"
 
 
 def _parse_efts(body: str, query: str, store: Store | None) -> list[Result]:
@@ -156,7 +179,7 @@ def _parse_efts(body: str, query: str, store: Store | None) -> list[Result]:
     if len(seen_entities) > 1 and out:
         out[0].meta["entity_caveat"] = (
             f"MATCHED {len(seen_entities)} DISTINCT SEC REGISTRANTS: "
-            + ", ".join(f"{nm} (CIK {c})" for c, nm in list(seen_entities.items())[:5])
+            + ", ".join(_with_cik(nm, c) for c, nm in list(seen_entities.items())[:5])
             + ". Scope with `--entity <CIK>` if you are counting filings for one issuer."
         )
     return out
@@ -354,7 +377,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
             desc_list = recent.get("primaryDocDescription") or []
 
             if not acc_list:
-                return RecognizedEmpty(f"CIK {cik} ({name}): filings.recent.accessionNumber: []")
+                return RecognizedEmpty(f"{_with_cik(name, cik)}: filings.recent.accessionNumber: []")
             if want_forms and (
                 not isinstance(recent.get("form"), list)
                 or len(recent["form"]) < len(acc_list) * 0.5
@@ -389,7 +412,7 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
                     pass
                 out.append(Result(
                     url=doc_url,
-                    title=f"{name} (CIK {cik}) — Form {fm} filed {dt}",
+                    title=f"{_with_cik(name, cik)} — Form {fm} filed {dt}",
                     snippet=" | ".join(x for x in (
                         f"period {rep}" if rep else "",
                         f"accession {acc}",
@@ -417,20 +440,20 @@ def submissions(company: str, *, forms: str | None = None, limit: int = 25,
 
             if not out and want_forms:
                 return RecognizedEmpty(
-                    f"CIK {cik} ({name}): 0 filings matching forms={','.join(sorted(want_forms))} "
+                    f"{_with_cik(name, cik)}: 0 filings matching forms={','.join(sorted(want_forms))} "
                     f"in {len(acc_list)} recent submissions")
             return out
 
         return run_source(
-            f"{company} (CIK {cik})" + (f" forms={forms}" if forms else ""),
+            f"{_with_cik(company, cik)}" + (f" forms={forms}" if forms else ""),
             source=SOURCE, url=url,
-            searched=f"sec edgar submissions for {matched_title} (CIK {cik})",
+            searched=f"sec edgar submissions for {_with_cik(matched_title, cik)}",
             parse=_parse_submissions,
             headers=_headers(),
             store=store, limiter=limiter, use_cache=use_cache,
             answer_on={Blocker.NOT_FOUND: f"Rests on an HTTP 404 for CIK {cik} on data.sec.gov."},
             exact_match_supported=True,
-            corpus=f"SEC EDGAR submissions history for CIK {cik} ({matched_title}).",
+            corpus=f"SEC EDGAR submissions history for {_with_cik(matched_title, cik)}.",
             not_searched=(
                 [f"form types other than {forms}"] if forms else []
             ) + ["older archive blocks in filings.files[] beyond filings.recent (~1,000 most recent filings)"],

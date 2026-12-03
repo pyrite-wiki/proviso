@@ -743,6 +743,7 @@ def run_investigation(
     max_workers: int = 4,
     include_cold_bulk: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
+    verbose: bool = False,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
     from .bulk import fmt_duration, inspect_bulk_status
@@ -1032,8 +1033,8 @@ def run_investigation(
         "skipped_cold_bulk": skipped_cold_bulk,
         "not_queried": not_queried,
         "pivots": pivots,
-        "outcomes": {k: o.to_dict() for k, o in outcomes.items()},
-        "pivot_outcomes": {k: o.to_dict() for k, o in pivot_outcomes.items()},
+        "outcomes": {k: o.to_dict(verbose=verbose) for k, o in outcomes.items()},
+        "pivot_outcomes": {k: o.to_dict(verbose=verbose) for k, o in pivot_outcomes.items()},
         "summary": {
             "hit_sources": hit_sources,
             "weak_match_sources": weak_only_sources,

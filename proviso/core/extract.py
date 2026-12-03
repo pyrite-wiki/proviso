@@ -21,6 +21,7 @@ from __future__ import annotations
 import bisect
 import functools
 import hashlib
+import html as _html
 import importlib.util
 import inspect
 import re
@@ -46,6 +47,21 @@ def est_tokens(s: str) -> int:
 _CHROME_TAGS = ("script", "style", "nav", "footer", "aside", "noscript", "svg")
 _IXBRL_HIDDEN_TAGS = ("ix:header", "ix:hidden", "ix:resources")
 _IXBRL_LOCAL_NAMES = frozenset({"header", "hidden", "resources"})
+_SNIPPET_BLOCK_TAG_RE = re.compile(r"</?(?:br|p|div|li|tr|td|th|h[1-6]|hr)\b[^>]*>", re.I)
+_SNIPPET_INLINE_TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^>]*)?\s*/?>|<!--.*?-->", re.S)
+
+
+def strip_html_tags(text: str) -> str:
+    """Strip inline/block HTML tags and decode HTML entities from a short snippet or title."""
+    if not text:
+        return ""
+    s = str(text)
+    if "<" in s:
+        s = _SNIPPET_BLOCK_TAG_RE.sub(" ", s)
+        s = _SNIPPET_INLINE_TAG_RE.sub("", s)
+    if "&" in s:
+        s = _html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def has_lxml() -> bool:

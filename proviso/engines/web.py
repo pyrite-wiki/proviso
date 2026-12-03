@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 
 
 from ..core.env import env_get
+from ..core.extract import strip_html_tags
 from ..core.http import fetch, post_json
 from ..core.limits import Limiter
 from ..core.registry import spec_bounds
@@ -72,9 +73,22 @@ CORPUS, NOT_SEARCHED, STANDING_CAVEATS = spec_bounds(
     ),
     caveats=(
         "Upstream web engines largely ignore quoted phrases; result sets are fuzzy and totals are not countable.",
-        "General web results are discovery leads rather than an exhaustive census.",
     ),
 )
+
+MWMBL_COVERAGE_CAVEAT = (
+    "Keyless Mwmbl coverage is smaller than commercial indices; configure "
+    "BRAVE_API_KEY, SERPER_API_KEY, TAVILY_API_KEY, or SEARXNG_URL if needed."
+)
+
+
+def _caveats_for_provider(prov: str) -> list[str]:
+    """Return runtime caveats scoped to the active web provider."""
+    caveats = list(STANDING_CAVEATS)
+    if prov == "mwmbl":
+        caveats.append(MWMBL_COVERAGE_CAVEAT)
+    caveats.append(f"Active web provider: {prov}.")
+    return caveats
 
 
 def _key_file(provider: str) -> str:
@@ -252,8 +266,8 @@ def _parse_mwmbl(
     parsed = [
         Result(
             url=str(r["url"]).strip(),
-            title=_flatten_mwmbl_spans(r.get("title")),
-            snippet=_flatten_mwmbl_spans(r.get("extract")),
+            title=strip_html_tags(_flatten_mwmbl_spans(r.get("title"))),
+            snippet=strip_html_tags(_flatten_mwmbl_spans(r.get("extract"))),
             source=SOURCE,
             engines=["mwmbl"],
             index_origin=["mwmbl"],
@@ -294,8 +308,8 @@ def _parse_brave(body: str, *, limit: int = 25) -> list[Result]:
     parsed = [
         Result(
             url=str(r["url"]).strip(),
-            title=str(r.get("title") or "").strip(),
-            snippet=str(r.get("description") or "").strip(),
+            title=strip_html_tags(str(r.get("title") or "")),
+            snippet=strip_html_tags(str(r.get("description") or "")),
             source=SOURCE,
             engines=["brave"],
             index_origin=["brave"],
@@ -329,8 +343,8 @@ def _parse_serper(body: str, *, limit: int = 25) -> list[Result]:
     parsed = [
         Result(
             url=str(r["link"]).strip(),
-            title=str(r.get("title") or "").strip(),
-            snippet=str(r.get("snippet") or "").strip(),
+            title=strip_html_tags(str(r.get("title") or "")),
+            snippet=strip_html_tags(str(r.get("snippet") or "")),
             source=SOURCE,
             engines=["serper"],
             index_origin=["google-serper"],
@@ -365,8 +379,8 @@ def _parse_tavily(body: str, *, limit: int = 25) -> list[Result]:
     parsed = [
         Result(
             url=str(r["url"]).strip(),
-            title=str(r.get("title") or "").strip(),
-            snippet=str(r.get("content") or "").strip(),
+            title=strip_html_tags(str(r.get("title") or "")),
+            snippet=strip_html_tags(str(r.get("content") or "")),
             source=SOURCE,
             engines=["tavily"],
             index_origin=["tavily"],
@@ -553,7 +567,7 @@ def search(
             "most of the mainstream web: Mwmbl is a small community index "
             "(mainstream news, trade press, and government pages are largely absent)"
         )
-    prov_caveats = list(STANDING_CAVEATS) + [f"Active web provider: {prov}."]
+    prov_caveats = _caveats_for_provider(prov)
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
         if prov == "mwmbl":
