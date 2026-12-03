@@ -26,10 +26,10 @@ def test_contact_email_default_override_headers_and_doctor_note(monkeypatch):
     assert "mailto:" not in crossref._headers()["User-Agent"]
     assert "bob@example.com" not in crossref._headers()["User-Agent"]
 
-    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "researcher@example.org")
-    assert core_http.contact_email() == "researcher@example.org"
-    assert "researcher@example.org" in core_http.sec_user_agent()
-    assert "researcher@example.org" in crossref._headers()["User-Agent"]
+    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "researcher@newsroom-research.dev")
+    assert core_http.contact_email() == "researcher@newsroom-research.dev"
+    assert "researcher@newsroom-research.dev" in core_http.sec_user_agent()
+    assert "researcher@newsroom-research.dev" in crossref._headers()["User-Agent"]
 
     seen_urls: list[str] = []
     monkeypatch.setattr(
@@ -39,7 +39,7 @@ def test_contact_email_default_override_headers_and_doctor_note(monkeypatch):
     )
     out = openalex.search("audit", use_cache=False)
     assert isinstance(out, VerifiedAbsence)
-    assert "mailto=researcher%40example.org" in seen_urls[0]
+    assert "mailto=researcher%40newsroom-research.dev" in seen_urls[0]
 
     monkeypatch.delenv("PROVISO_CONTACT_EMAIL")
     rep = doctor.collect_diagnostics()

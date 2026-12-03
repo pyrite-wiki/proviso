@@ -505,7 +505,7 @@ def test_sec_cik_not_duplicated_in_efts_caveat_or_submissions(tmp_path, monkeypa
     assert "Plain Name Without CIK (CIK 0001070985)" in caveat
 
     # Direct CIK submissions lookup must not duplicate CIK in searched/corpus/query/title
-    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "test@example.org")
+    monkeypatch.setenv("PROVISO_CONTACT_EMAIL", "test@proviso-research.dev")
     sub_body = json.dumps({
         "cik": "0001448900",
         "name": "Acme Holdings Inc (CIK 0001448900)",

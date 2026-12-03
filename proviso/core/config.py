@@ -63,6 +63,20 @@ def _normalize_key(key: str) -> str:
     return canonical
 
 
+def is_placeholder_email(value: str) -> bool:
+    """True when `value` contains an email whose domain is a reserved placeholder domain.
+
+    Matches the documentation domains (`example.com/.net/.org`) and the reserved TLDs
+    (`.invalid`, `.test`, `localhost`), so copy-pasted examples such as
+    `you@example.org` never become a shared identity sent to upstreams.
+    """
+    for m in re.finditer(r"[^@\s<>()\[\];:,]+@([^@\s<>()\[\];:,]+)", str(value or "")):
+        dom = m.group(1).lower().rstrip(".")
+        if dom in _PLACEHOLDER_DOMAINS or any(dom.endswith("." + ph) for ph in _PLACEHOLDER_DOMAINS):
+            return True
+    return False
+
+
 def validate_contact_email(value: str) -> str:
     """Validate an operator email address for polite-pool / SEC Fair Access use."""
     raw = str(value or "")
@@ -74,10 +88,7 @@ def validate_contact_email(value: str) -> str:
     local, domain = cleaned.rsplit("@", 1)
     if not local or not domain:
         raise ValueError(f"Invalid email address {value!r}.")
-    dom_lower = domain.lower().rstrip(".")
-    if dom_lower in _PLACEHOLDER_DOMAINS or any(
-        dom_lower.endswith("." + ph) for ph in _PLACEHOLDER_DOMAINS
-    ):
+    if is_placeholder_email(cleaned):
         raise ValueError(
             f"Placeholder domain {domain!r} is not accepted for persisted config; "
             "provide your real contact email address."
