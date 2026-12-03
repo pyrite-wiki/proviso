@@ -547,7 +547,8 @@ def test_grep_reports_its_true_match_count_when_capped():
     hits = grep("HIT " * 500, ["HIT"], is_html=False, max_hits=10)
     real = [h for h in hits if h["pattern"] == "HIT"]
     note = [h for h in hits if h["pattern"] == "__truncated__"]
-    assert len(real) == 10
+    assert len(real) == 1
+    assert len(real[0]["spans"]) == 10
     assert note and "500 times" in note[0]["context"]
 
 

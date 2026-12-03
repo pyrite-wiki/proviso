@@ -89,12 +89,19 @@ def _budget(budget_s: float | None) -> tuple[float, float]:
     return max(0.001, deadline - time.monotonic()), total
 
 
+def compile_user_pattern_checked(pattern: str) -> tuple[regex.Pattern, str | None]:
+    """Compile case-insensitively; an invalid regex falls back to a literal with a warning."""
+    try:
+        return regex.compile(pattern, regex.IGNORECASE), None
+    except (regex.error, ValueError, TypeError):
+        warning = f"{pattern!r} is not a valid regex; searched as a literal string"
+        return regex.compile(regex.escape(pattern), regex.IGNORECASE), warning
+
+
 def compile_user_pattern(pattern: str):
     """Compile case-insensitively; an invalid regex is searched as a literal."""
-    try:
-        return regex.compile(pattern, regex.IGNORECASE)
-    except (regex.error, ValueError, TypeError):
-        return regex.compile(regex.escape(pattern), regex.IGNORECASE)
+    rx, _warning = compile_user_pattern_checked(pattern)
+    return rx
 
 
 def finditer(rx, text: str, *, pattern: str, budget_s: float | None = None):

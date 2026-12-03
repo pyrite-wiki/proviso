@@ -10,6 +10,7 @@ import contextvars
 import json
 import re
 import sys
+import time
 from dataclasses import replace
 from typing import Any
 
@@ -1792,6 +1793,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     f"  !! WARNING: stripped {_mech.get('hidden_span_count', 0)} hidden-text span(s) "
                     f"({_mech.get('hidden_chars', 0)} chars; {', '.join(_mech.get('mechanisms') or [])})"
                 )
+            for _pw in payload.get("pattern_warnings") or []:
+                print(f"proviso: warning: {_pw}", file=sys.stderr)
             if "matches" in payload and not [m for m in payload["matches"]
                                              if m["pattern"] != "__truncated__"]:
                 pats = ", ".join(repr(x) for x in (a.grep or []))
@@ -1804,7 +1807,14 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 if m["pattern"] == "__truncated__":
                     print(f"  !! {m['context']}")
                     continue
-                print(f"  [{m['pattern']}] ...{m['context']}...")
+                _page_tag = ""
+                if "page" in m:
+                    _span_pages = [s["page"] for s in (m.get("spans") or []) if "page" in s]
+                    if _span_pages and min(_span_pages) != max(_span_pages):
+                        _page_tag = f" p.{min(_span_pages)}-{max(_span_pages)}"
+                    else:
+                        _page_tag = f" p.{m['page']}"
+                print(f"  [{m['pattern']}]{_page_tag} ...{m['context']}...")
             if payload.get("identifiers") and (_pdf_provenance or {}).get("ocr"):
                 print("  !! identifiers below came from OCR -- verify each against "
                       "the page image before citing")
@@ -1822,6 +1832,24 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"\n[TRUNCATED for display: {total_chars:,} chars total, "
                           f"{omitted:,} not shown. Use --json or --max-chars 0 (--no-truncate) "
                           f"for the full text, or --max-chars N to raise this cap.]")
+            _archived = res.get("archived") or {}
+            _sha = res.get("raw_sha256") or _archived.get("sha256") or "-"
+            _cap = _archived.get("capture_id") or "-"
+            _retrieved = _archived.get("retrieved") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if _pdf_provenance:
+                _text_kind = (
+                    "OCR"
+                    if (_pdf_provenance.get("source") == "ocr" or _pdf_provenance.get("ocr"))
+                    else "text-layer"
+                )
+            elif res.get("is_html"):
+                _text_kind = "HTML"
+            else:
+                _text_kind = "plain-text"
+            print(
+                f"\nsource: {a.target}  sha256: {_sha}  capture: {_cap}  "
+                f"retrieved: {_retrieved}  text: {_text_kind}"
+            )
         return EXIT_VERIFIED_ABSENCE if res.get("grep_absence") else EXIT_HIT
 
     if a.cmd == "record":
