@@ -370,7 +370,7 @@ def test_probes_slim_by_default_and_verbose_on_cli_and_mcp(tmp_path, monkeypatch
     assert len(cli_verb["results"][0]["meta"]["recap_documents"]) == 10
 
     # CLI investigate --json default vs --verbose
-    rc_inv_def = cli.main(["--json", "investigate", "Acme Corp", "--sources", "courtlistener"])
+    rc_inv_def = cli.main(["--json", "investigate", "Acme Corp", "--sources", "courtlistener", "--full"])
     assert rc_inv_def == cli.EXIT_HIT
     cli_inv_def = json.loads(capsys.readouterr().out)
     assert set(cli_inv_def["outcomes"]["courtlistener"]["probes"][0].keys()) == {
@@ -378,7 +378,7 @@ def test_probes_slim_by_default_and_verbose_on_cli_and_mcp(tmp_path, monkeypatch
     }
     assert len(cli_inv_def["outcomes"]["courtlistener"]["results"][0]["meta"]["recap_documents"]) == 2
 
-    rc_inv_verb = cli.main(["investigate", "Acme Corp", "--sources", "courtlistener", "--json", "--verbose"])
+    rc_inv_verb = cli.main(["investigate", "Acme Corp", "--sources", "courtlistener", "--json", "--verbose", "--full"])
     assert rc_inv_verb == cli.EXIT_HIT
     cli_inv_verb = json.loads(capsys.readouterr().out)
     assert "query" in cli_inv_verb["outcomes"]["courtlistener"]["probes"][0]
