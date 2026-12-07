@@ -242,6 +242,28 @@ def conn_for(cache_dir: Path | None = None) -> sqlite3.Connection:
 
 _AKA_RE = re.compile(r"a\.k\.a\.\s*'([^']+)'|f\.k\.a\.\s*'([^']+)'", re.I)
 _DOB_YEAR_RE = re.compile(r"\bDOB\s+[^;]*?\b((?:19|20)\d{2})\b", re.I)
+_PROGRAMME_SPLIT_RE = re.compile(r"\]\s*\[")
+
+
+def normalize_programme(raw: str | None) -> str:
+    """Normalize bracket-delimited sanctions programme strings (e.g. OFAC SDN).
+
+    OFAC's SDN.CSV encodes multiple programmes as ``UKRAINE-EO13662] [RUSSIA-EO14024``.
+    Splits on ``] [`` (stripping outer ``[``/``]`` on each segment) and joins with ``, ``.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if _PROGRAMME_SPLIT_RE.search(text):
+        parts = []
+        for part in _PROGRAMME_SPLIT_RE.split(text):
+            cleaned = part.strip().lstrip("[").rstrip("]").strip()
+            if cleaned:
+                parts.append(cleaned)
+        return ", ".join(parts)
+    if text.startswith("[") and text.endswith("]"):
+        return text[1:-1].strip()
+    return text
 
 
 def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
@@ -264,7 +286,8 @@ def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
         if name and name != "-0-":
             named_rows += 1
         sdn_type = row[2].strip()
-        program = row[3].strip()
+        program_raw = row[3].strip()
+        program = normalize_programme(program_raw) if program_raw != "-0-" else ""
         remarks = row[11].strip() if len(row) > 11 else ""
         if remarks == "-0-":
             remarks = ""
@@ -275,7 +298,7 @@ def parse_ofac_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
             "entity_id": ent_num,
             "primary_name": name,
             "entity_type": sdn_type if sdn_type != "-0-" else "entity",
-            "programme": program if program != "-0-" else "",
+            "programme": program,
             "birth_year": birth_year,
             "country": "",
             "pub_url": "https://sanctionssearch.ofac.treas.gov/",
@@ -331,7 +354,7 @@ def parse_eu_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
         whole = (row.get("NameAlias_WholeName") or "").strip()
         if whole:
             named_ids.add(eid)
-        prog = (row.get("Entity_Regulation_Programme") or "").strip()
+        prog = normalize_programme(row.get("Entity_Regulation_Programme"))
         pub_url = (row.get("Entity_Regulation_PublicationUrl") or "").strip()
         stype = (row.get("Entity_SubjectType_ClassificationCode") or row.get("Entity_SubjectType") or "").strip()
         byear = (row.get("BirthDate_Year") or "").strip()
@@ -469,7 +492,7 @@ def parse_uk_csv(raw_text: str) -> tuple[list[dict], list[dict]]:
 
         name_type = (row.get("Name Type") or "").strip().lower()
         is_primary_row = 1 if ("primary" in name_type or not name_type) else 0
-        programme = (row.get("Regime Name") or row.get("Regime") or "").strip()
+        programme = normalize_programme(row.get("Regime Name") or row.get("Regime"))
         dob_raw = (row.get("DOB") or row.get("Date of Birth") or "").strip()
         dob_m = _DOB_YEAR_RE.search(dob_raw) or re.search(r"\b((?:19|20)\d{2})\b", dob_raw)
         birth_year = dob_m.group(1) if dob_m else ""
@@ -582,7 +605,7 @@ def parse_un_xml(raw_bytes: bytes | str) -> tuple[list[dict], list[dict]]:
         if not primary_name:
             return False
 
-        prog = _xml_text(node, "UN_LIST_TYPE") or _xml_text(node, "LIST_TYPE/VALUE")
+        prog = normalize_programme(_xml_text(node, "UN_LIST_TYPE") or _xml_text(node, "LIST_TYPE/VALUE"))
         comments = _xml_text(node, "COMMENTS1")
         byear = ""
         if kind == "individual":
@@ -1145,6 +1168,7 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                 if not ent:
                     continue
                 p_name, e_type, prog, byear, country, pub_url, remarks = ent
+                prog = normalize_programme(prog)
                 all_aliases = [r[0] for r in conn.execute(
                     "SELECT DISTINCT alias_name FROM sanctions_aliases WHERE list_name=? AND entity_id=?",
                     (l_name, eid),
