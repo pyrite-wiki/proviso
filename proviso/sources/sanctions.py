@@ -219,6 +219,39 @@ def similarity_score(query_norm: str, target_norm: str) -> float:
     return round(min(0.999, jw), 4)
 
 
+_INDIVIDUAL_TYPES = {"individual", "person", "p"}
+_NAME_PARTICLES = {"al", "el", "bin", "ibn", "abu", "de", "da", "del", "van", "von", "der", "la", "le"}
+
+
+def query_surname_tokens(query: str) -> set[str]:
+    """Best guess at the surname tokens of a person-name query.
+
+    ``"LAST, First"`` puts the surname before the comma; otherwise the last
+    token is taken (Western order). Single-token queries return an empty set:
+    there is no first/last distinction to make.
+    """
+    raw = query or ""
+    if "," in raw:
+        part = normalize_name(raw.split(",", 1)[0])
+        toks = part.split()
+    else:
+        all_toks = normalize_name(raw).split()
+        if len(all_toks) < 2:
+            return set()
+        toks = all_toks[-1:]
+    core = {t for t in toks if t not in _NAME_PARTICLES}
+    return core or set(toks)
+
+
+def surname_matched(surname_toks: set[str], alias_norm: str) -> bool:
+    """True when any surname token equals or nearly equals (JW >= 0.9) an alias token."""
+    if not surname_toks:
+        return True
+    alias_toks = alias_norm.split()
+    return any(st == at or _jaro_winkler(st, at) >= 0.9
+               for st in surname_toks for at in alias_toks)
+
+
 def _cache_dir() -> Path:
     if (env_get("PROVISO_SANCTIONS_CACHE") or "").strip():
         return bulk_root(SOURCE, "PROVISO_SANCTIONS_CACHE")
@@ -1047,11 +1080,15 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
             placeholders = ",".join("?" * len(searched_lists))
             q_sorted = token_sort_key(q_norm)
 
-            def _score_aliases(rows_to_score: list[tuple]) -> dict[tuple[str, str], tuple[str, float, str]]:
-                scored: dict[tuple[str, str], tuple[str, float, str]] = {}
+            surname_toks = query_surname_tokens(query)
+
+            def _score_aliases(rows_to_score: list[tuple]) -> dict[tuple[str, str], tuple[str, float, str, bool]]:
+                # Value: (quality, score, matched alias, surname matched). Among an
+                # entity's aliases, a surname match beats a higher score without one.
+                scored: dict[tuple[str, str], tuple[str, float, str, bool]] = {}
                 for l_name, eid, raw_alias, norm_alias, _is_prim in rows_to_score:
                     if norm_alias == q_norm or token_sort_key(norm_alias) == q_sorted:
-                        qual, sc = "exact_match", 1.0
+                        qual, sc, sn = "exact_match", 1.0, True
                     elif exact_only:
                         continue
                     else:
@@ -1059,10 +1096,15 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                         if sc < threshold:
                             continue
                         qual = "possible_match"
+                        sn = surname_matched(surname_toks, norm_alias)
                     ekey = (l_name, eid)
                     prev = scored.get(ekey)
-                    if prev is None or sc > prev[1] or (sc == prev[1] and qual == "exact_match"):
-                        scored[ekey] = (qual, sc, raw_alias)
+                    cand = (qual, sc, raw_alias, sn)
+                    if prev is None or (qual == "exact_match") > (prev[0] == "exact_match") or (
+                        (qual == "exact_match") == (prev[0] == "exact_match")
+                        and (sn, sc) > (prev[3], prev[1])
+                    ):
+                        scored[ekey] = cand
                 return scored
 
             def _full_scan_aliases() -> list[tuple]:
@@ -1155,11 +1197,12 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                     f"sanctions screening ({', '.join(k.upper() for k in indexed)}) for {query!r}",
                     probes=probes, not_searched=not_searched, caveats=caveats)
 
-            # Sort exact_match first, then by score descending
+            # Sort exact_match first, then surname matches, then by score descending
             ranked = sorted(best_by_entity.items(),
-                            key=lambda kv: (0 if kv[1][0] == "exact_match" else 1, -kv[1][1], kv[0][0], kv[0][1]))
+                            key=lambda kv: (0 if kv[1][0] == "exact_match" else 1,
+                                            0 if kv[1][3] else 1, -kv[1][1], kv[0][0], kv[0][1]))
             results: list[Result] = []
-            for (l_name, eid), (qual, sc, matched_alias) in ranked[:50]:
+            for (l_name, eid), (qual, sc, matched_alias, sn) in ranked[:50]:
                 ent = conn.execute(
                     "SELECT primary_name, entity_type, programme, birth_year, country, pub_url, remarks "
                     "FROM sanctions_entities WHERE list_name=? AND entity_id=?",
@@ -1168,6 +1211,11 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                 if not ent:
                     continue
                 p_name, e_type, prog, byear, country, pub_url, remarks = ent
+                # Weak: a fuzzy match on a person whose surname does not match the
+                # query's (e.g. only the first name lines up). Kept, but ranked
+                # last and labelled so it is not read as a designation of the subject.
+                weak = (qual == "possible_match" and not sn
+                        and str(e_type or "").strip().lower() in _INDIVIDUAL_TYPES)
                 prog = normalize_programme(prog)
                 all_aliases = [r[0] for r in conn.execute(
                     "SELECT DISTINCT alias_name FROM sanctions_aliases WHERE list_name=? AND entity_id=?",
@@ -1179,12 +1227,12 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                     "entity_type": e_type, "programme": prog, "birth_year": byear,
                     "country": country, "pub_url": pub_url, "remarks": remarks,
                     "aliases": all_aliases, "matched_alias": matched_alias,
-                    "match_quality": qual, "score": sc,
+                    "match_quality": qual, "score": sc, "weak_match": weak,
                 })
 
                 snip_bits = [b for b in (
                     f"{l_name.upper()} #{eid}",
-                    f"{qual} (score {sc:.2f} on {matched_alias!r})",
+                    f"{qual}{' (WEAK: surname does not match)' if weak else ''} (score {sc:.2f} on {matched_alias!r})",
                     f"programme: {prog}" if prog else "",
                     f"born: {byear}" if byear else "",
                     f"country: {country}" if country else "",
@@ -1193,7 +1241,7 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
 
                 results.append(Result(
                     url=pub_url or URLS[l_name],
-                    title=f"[{l_name.upper()} · {qual.upper()}] {p_name}"
+                    title=f"[{l_name.upper()} · {qual.upper()}{' · WEAK' if weak else ''}] {p_name}"
                           + (f" (matched alias: {matched_alias})" if matched_alias != p_name else ""),
                     snippet=" | ".join(snip_bits),
                     source=SOURCE, engines=[f"{SOURCE}:{l_name}"], index_origin=["own-index"],
@@ -1206,6 +1254,8 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                         "matched_alias": matched_alias,
                         "match_quality": qual,
                         "similarity_score": sc,
+                        "weak_match": weak,
+                        "surname_matched": sn if surname_toks else None,
                         "programme": prog or None,
                         "birth_year": byear or None,
                         "country": country or None,
@@ -1213,6 +1263,9 @@ def search(query: str, *, lists: tuple[str, ...] | list[str] | str = ALL_LISTS,
                         "publication_url": pub_url or None,
                         "alias_count": len(all_aliases),
                         "verify_note": (None if qual == "exact_match" else
+                                        "WEAK MATCH: the surname does not match the query (only other "
+                                        "name parts are similar); almost certainly a different person "
+                                        "unless DOB, programme and remarks say otherwise." if weak else
                                         "POSSIBLE MATCH (fuzzy score < 1.0): confirm BirthDate_Year, "
                                         "programme and remarks before attributing a designation."),
                     },
