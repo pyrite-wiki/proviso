@@ -45,6 +45,8 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 ## Quickstart (Alpha — Install from Git)
 
+New here? See the [first five minutes](docs/first-five-minutes.md) walkthrough.
+
 > [!NOTE]
 > **Alpha status:** `proviso` is currently distributed from Git for CLI users and terminal coding agents (`Claude Code`, `Codex`, `Cursor`, `Antigravity`). Install directly with `uv` (recommended) or `pip` (Python `>=3.10`, zero API keys required for most sources):
 
