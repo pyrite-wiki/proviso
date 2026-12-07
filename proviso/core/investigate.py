@@ -731,6 +731,22 @@ def _needs_entity_phrase_exact(query: str) -> bool:
     return True
 
 
+def _outcome_dict(o: Outcome, limit: int, verbose: bool) -> dict[str, Any]:
+    """Serialize one sweep outcome, trimming Hit rows to `limit` (pivots are already extracted).
+
+    Sources such as lda and sec fetch whole pages regardless of `limit`; without this the
+    report carried every fetched row (hundreds of KB). `total_matches` is untouched and a
+    `trimmed` marker records how many rows were fetched, matching single-source output.
+    """
+    d = o.to_dict(verbose=verbose)
+    rows = d.get("results")
+    cap = max(1, int(limit))
+    if isinstance(rows, list) and len(rows) > cap:
+        d["results"] = rows[:cap]
+        d["trimmed"] = {"shown": cap, "fetched": len(rows)}
+    return d
+
+
 def run_investigation(
     query: str,
     *,
@@ -1033,8 +1049,8 @@ def run_investigation(
         "skipped_cold_bulk": skipped_cold_bulk,
         "not_queried": not_queried,
         "pivots": pivots,
-        "outcomes": {k: o.to_dict(verbose=verbose) for k, o in outcomes.items()},
-        "pivot_outcomes": {k: o.to_dict(verbose=verbose) for k, o in pivot_outcomes.items()},
+        "outcomes": {k: _outcome_dict(o, limit, verbose) for k, o in outcomes.items()},
+        "pivot_outcomes": {k: _outcome_dict(o, limit, verbose) for k, o in pivot_outcomes.items()},
         "summary": {
             "hit_sources": hit_sources,
             "weak_match_sources": weak_only_sources,
@@ -1241,3 +1257,90 @@ def format_investigation_report(report: dict[str, Any]) -> str:
             lines.append(f"  {reason}: {', '.join(srcs)}")
 
     return "\n".join(lines)
+
+
+def compact_investigation_report(report: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
+    """Summarize nested investigate outcomes to save agent context tokens while keeping provenance."""
+    compact_outcomes: dict[str, Any] = {}
+    for bucket in ("outcomes", "pivot_outcomes"):
+        for src, out_d in (report.get(bucket) or {}).items():
+            entry: dict[str, Any] = {
+                "outcome": out_d.get("outcome"),
+                "coverage": (out_d.get("coverage") or {}).get("summary"),
+            }
+            if out_d.get("asked"):
+                entry["asked"] = out_d["asked"]
+            if verbose and out_d.get("probes"):
+                entry["probes"] = out_d["probes"]
+            if out_d.get("total_matches") is not None:
+                entry["total_matches"] = out_d["total_matches"]
+            if out_d.get("outcome") == "Hit":
+                rows = out_d.get("results") or []
+                entry["result_count"] = len(rows)
+                if out_d.get("trimmed"):
+                    entry["trimmed"] = out_d["trimmed"]
+                if out_d.get("caveats"):
+                    entry["search_caveats"] = out_d["caveats"]
+                if out_d.get("not_searched"):
+                    entry["not_searched"] = out_d["not_searched"]
+                top_rows = []
+                for r in rows[:3]:
+                    rmeta = r.get("meta") or {}
+                    item: dict[str, Any] = {
+                        "title": r.get("title"),
+                        "url": r.get("url"),
+                        "snippet": str(r.get("snippet") or "")[:180],
+                    }
+                    if rmeta.get("record_id"):
+                        item["record_id"] = rmeta["record_id"]
+                    if rmeta.get("match_quality"):
+                        item["match_quality"] = rmeta["match_quality"]
+                    if rmeta.get("entity_caveat"):
+                        item["entity_caveat"] = rmeta["entity_caveat"]
+                    top_rows.append(item)
+                entry["top_results"] = top_rows
+            elif out_d.get("outcome") == "VerifiedAbsence":
+                entry["not_searched"] = out_d.get("not_searched") or []
+                entry["caveats"] = out_d.get("caveats") or []
+                if out_d.get("entity_caveat"):
+                    entry["entity_caveat"] = out_d["entity_caveat"]
+            else:
+                for key_field in (
+                    "detail",
+                    "reason",
+                    "mechanism",
+                    "source",
+                    "retry_after_s",
+                    "gate_type",
+                    "url",
+                    "resume_token",
+                    "instructions",
+                    "archive_ref",
+                    "mechanical_flags",
+                    "classifier_trace",
+                ):
+                    if out_d.get(key_field) not in (None, ""):
+                        entry[key_field] = out_d[key_field]
+            compact_outcomes[src] = entry
+    summary_outcome, outcome_counts = ensure_investigation_outcome(report)
+    compact: dict[str, Any] = {
+        "outcome": summary_outcome,
+        "query": report.get("query"),
+        "outcome_counts": outcome_counts,
+    }
+    if report.get("only_weak_matches"):
+        compact["only_weak_matches"] = True
+        if report.get("outcome_note"):
+            compact["outcome_note"] = report["outcome_note"]
+    if report.get("hits_by_quality") is not None:
+        compact["hits_by_quality"] = report["hits_by_quality"]
+    compact.update({
+        "domain": report.get("domain"),
+        "sources_queried": report.get("sources_queried"),
+        "skipped_cold_bulk": report.get("skipped_cold_bulk") or [],
+        "not_queried": report.get("not_queried") or [],
+        "pivots": report.get("pivots"),
+        "summary": report.get("summary"),
+        "results_by_source": compact_outcomes,
+    })
+    return compact
