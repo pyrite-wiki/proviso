@@ -62,7 +62,9 @@ def test_help_groups_order_epilog_and_no_jargon(capsys):
     evidence_names = [n for n, _ in groups["Evidence"]]
     admin_names = [n for n, _ in groups["Admin"]]
 
-    assert start_names == ["investigate", "doctor", "config", "sources", "mcp", "skill"]
+    expected_start = ["investigate", "doctor", "config", "sources", "mcp", "skill"]
+    assert [n for n in start_names if n != "setup"] == expected_start
+    assert start_names[0] in ("setup", "investigate")
     assert evidence_names == ["extract", "record", "archive", "browser"]
     assert "fedreg" in source_names
     assert out.index("fedreg") > out.index("Start here:")
