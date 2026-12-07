@@ -59,7 +59,7 @@ Concise usage, epistemic limits, and real-world traps for all **30 built-in sour
 
 ### `sec` (SEC EDGAR EFTS & submissions; `counts: true` when quoted)
 - **Flags:** `sec '"Exact Phrase"' --forms 10-K,10-Q,8-K --entity <cik_or_name> --from YYYY-MM-DD --to YYYY-MM-DD`, `sec --company <name_or_ticker> --forms 8-K`, `sec --cik <cik>`.
-- **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). All SEC queries and direct `sec.gov` fetches require a real contact email (`proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or `PROVISO_SEC_UA`) — there is no default, and unconfigured calls return `AccessBlocker` (`usage-error`, exit `2`) without making a request. Excludes private companies and pre-2001 paper filings.
+- **Traps & rules:** Quote multi-word phrases for exact matching in EFTS (`total_matches` is inflated without quotes). All SEC queries and direct `sec.gov` fetches require a real contact email (`proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or `PROVISO_SEC_UA`) — there is no default, and unconfigured calls return `AccessBlocker` (`not-configured`, exit `2`) without making a request. Excludes private companies and pre-2001 paper filings.
 
 ### `gleif` (GLEIF Global LEI Index & Level 2 Hierarchy; `counts: true`)
 - **Flags:** `gleif CoreCivic --country US --exact --page 1`, `gleif --lei 5493001KJTIIGC8Y1R12`, `gleif --children 5493001KJTIIGC8Y1R12 --ultimate-children`, `--bic <BIC>`, `--isin <ISIN>`.

@@ -394,7 +394,7 @@ def test_persistent_contact_email_config_validation_and_sec_requirement(tmp_path
     cap = capsys.readouterr()
     payload = json.loads(cap.out)
     assert payload["outcome"] == "AccessBlocker"
-    assert payload["mechanism"] == "usage-error"
+    assert payload["mechanism"] == "not-configured"
     assert "proviso config set contact-email" in payload["detail"]
     assert cap.err == ""
 

@@ -117,11 +117,11 @@ def sec_user_agent() -> str:
 
 
 def sec_unconfigured_blocker(query: str, url: str = "") -> AccessBlocker:
-    """Return a non-absence `USAGE_ERROR` outcome when SEC contact identity is unset."""
+    """Return a non-absence `NOT_CONFIGURED` outcome when SEC contact identity is unset."""
     return AccessBlocker(
         query=query,
         coverage=Coverage(queried=["sec"], errored={"sec": "contact-unset"}),
-        mechanism=Blocker.USAGE_ERROR,
+        mechanism=Blocker.NOT_CONFIGURED,
         url=url,
         detail=(
             "SEC EDGAR requires a real contact email in the User-Agent (SEC fair-access policy). "
