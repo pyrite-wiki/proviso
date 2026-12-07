@@ -310,9 +310,18 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         else "ok"
     )
 
+    readiness = _readiness(
+        total=len(specs),
+        sec_configured=sec_configured,
+        cl_token_configured=cl_token_configured,
+        bulk_dirs=bulk_dirs,
+        web_provider=active_provider,
+    )
+
     return {
         "status": status,
         "version": __version__,
+        "readiness": readiness,
         "commit": build_commit(),
         "package_dir": str(Path(__file__).resolve().parent.parent),
         "python": platform.python_version(),
@@ -362,6 +371,40 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     }
 
 
+def _readiness(*, total: int, sec_configured: bool, cl_token_configured: bool,
+               bulk_dirs: dict[str, dict[str, Any]], web_provider: str) -> dict[str, Any]:
+    """Summarize what works right now and the ordered next steps (no network)."""
+    from .bulk import INVESTIGATE_BULK_SOURCES
+
+    needs_setup: list[dict[str, str]] = []
+    if not sec_configured:
+        needs_setup.append({"source": "sec", "missing": "contact email"})
+    if not cl_token_configured:
+        needs_setup.append({"source": "courtlistener", "missing": "COURTLISTENER_TOKEN"})
+    watch_ready = [s for s in INVESTIGATE_BULK_SOURCES if (bulk_dirs.get(s) or {}).get("bulk_ready")]
+    watch_cold = [s for s in INVESTIGATE_BULK_SOURCES if s not in watch_ready]
+
+    steps: list[str] = []
+    if needs_setup:
+        what = ", ".join(f"{n['missing']} ({n['source']})" for n in needs_setup)
+        steps.append(f"Run `proviso setup` to add: {what}.")
+    if watch_cold:
+        steps.append(
+            f"Download the watchlists `investigate` screens ({', '.join(watch_cold)}): "
+            "`proviso bulk warm` (one-time, a few minutes). Until then investigate skips them."
+        )
+    if web_provider == "mwmbl":
+        steps.append("Optional: export BRAVE_API_KEY for much better `web` results than keyless Mwmbl.")
+    steps.append('Try: proviso investigate "<organization>"   then read the outcome and NOT searched lines.')
+    return {
+        "sources_total": total,
+        "sources_ready": total - len(needs_setup),
+        "needs_setup": needs_setup,
+        "watchlists": {"ready": watch_ready, "cold": watch_cold},
+        "next_steps": steps,
+    }
+
+
 def format_doctor_report(report: dict[str, Any]) -> str:
     """Format diagnostics dictionary for human terminal output."""
     commit_tag = f" ({report['commit']})" if report.get("commit") else ""
@@ -371,6 +414,16 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         f"sources:  {report['sources']['total']} registered "
         f"({report['sources']['builtin']} built-in, {report['sources']['plugins']} plugins)",
     ]
+    rd = report.get("readiness") or {}
+    if rd:
+        wl = rd.get("watchlists") or {}
+        n_wl = len(wl.get("ready") or []) + len(wl.get("cold") or [])
+        setup_txt = ", ".join(n["source"] for n in rd.get("needs_setup") or [])
+        lines.insert(1, (
+            f"ready:    {rd['sources_ready']} of {rd['sources_total']} sources"
+            + (f" (needs setup: {setup_txt})" if setup_txt else "")
+            + f" | watchlists downloaded: {len(wl.get('ready') or [])} of {n_wl}"
+        ))
     for err in report["sources"].get("load_errors") or []:
         lines.append(f"  PLUGIN ERROR [{err['origin']}]: {err['error']}")
     opt_avail = report["sources"].get("optional_available") or []
@@ -455,4 +508,9 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         lines.append("\nNotes:")
         for note in report["notes"]:
             lines.append(f"  - {note}")
+    steps = (report.get("readiness") or {}).get("next_steps") or []
+    if steps:
+        lines.append("\nNext steps:")
+        for i, step in enumerate(steps, 1):
+            lines.append(f"  {i}. {step}")
     return "\n".join(lines)

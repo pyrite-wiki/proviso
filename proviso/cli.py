@@ -246,7 +246,12 @@ def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = F
                 print(f"  {outcome.claim()}")
         elif isinstance(outcome, AccessBlocker):
             print(f"mechanism: {outcome.mechanism.value}")
-            if outcome.mechanism is Blocker.USAGE_ERROR:
+            if outcome.mechanism is Blocker.NOT_CONFIGURED:
+                print("\nSETUP NEEDED -- not a negative finding and not a block; nothing was searched.")
+                if outcome.detail:
+                    print(f"detail:    {outcome.detail}")
+                print("fix:       run `proviso setup` (guided), or see `proviso doctor`.")
+            elif outcome.mechanism is Blocker.USAGE_ERROR:
                 print("\nNOT a negative finding, and NOT a block -- the request was invalid; nothing was searched.")
                 if outcome.detail:
                     print(f"detail:    {outcome.detail}")
@@ -300,7 +305,7 @@ def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = F
                     f"({', '.join(outcome.mechanical_flags.get('mechanisms') or [])})"
                 )
             print(f"\n{outcome.instructions}")
-    if isinstance(outcome, AccessBlocker) and outcome.mechanism is Blocker.USAGE_ERROR:
+    if isinstance(outcome, AccessBlocker) and outcome.mechanism in (Blocker.USAGE_ERROR, Blocker.NOT_CONFIGURED):
         return EXIT_USAGE
     return EXIT_BY_OUTCOME.get(type(outcome), EXIT_INTERNAL_ERROR)
 
@@ -345,6 +350,7 @@ _ADMIN_CMDS = frozenset({
     "sources",
     "feedback",
     "config",
+    "setup",
     "doctor",
     "archive",
     "store",
@@ -859,6 +865,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     inv.add_argument("query", help="target entity, contractor, or organization name")
     inv.add_argument("--sources", help="comma-separated sources to query (default: core investigative suite)")
     inv.add_argument("--domain", help="optional domain to include crtsh, wayback, and TLS subdomain pivots")
+    inv.add_argument("--full", action="store_true",
+                     help="with --json, emit the full per-source report instead of the compact digest "
+                          "(same as MCP compact=false)")
     inv.add_argument("--include-cold-bulk", action="store_true",
                      help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
     _limit(inv, default=5)
@@ -1019,6 +1028,13 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     fb.add_argument("text", nargs="+",
                     help="what you tried, what happened, what you expected (use '-' to read stdin)")
     fb.add_argument("--severity", choices=["low", "medium", "high"], help="how much it cost you")
+    stp_w = sub.add_parser("setup", help="guided first run: contact email, CourtListener token, watchlists")
+    stp_w.add_argument("--contact-email", help="set the contact email without prompting")
+    stp_w.add_argument("--warm", dest="warm", action="store_true", default=None,
+                       help="download the investigate watchlists (fara, sanctions, icij) without asking")
+    stp_w.add_argument("--no-warm", dest="warm", action="store_false", help="skip the watchlist download")
+    stp_w.add_argument("--non-interactive", action="store_true",
+                       help="never prompt; report what is missing (default when stdin is not a terminal)")
     cfg = sub.add_parser("config", help="show or set persistent user defaults (e.g. contact-email) without opening store.db")
     cfgs = cfg.add_subparsers(dest="config_cmd", required=True)
     cfgs.add_parser("show", help="show effective config values and contact-email source (read-only)")
@@ -1159,10 +1175,29 @@ def _format_sources_detail(specs: list[Any]) -> str:
     return "\n".join(lines)
 
 
+START_SCREEN = """proviso: primary-record search with typed outcomes (Hit, VerifiedAbsence, AccessBlocker, ...).
+
+Start here:
+  proviso setup                                   one-time: contact email, CourtListener token, watchlists
+  proviso doctor                                  what is ready, and what to do next
+  proviso investigate "Acme Corp"                 cross-source sweep with ID pivots
+  proviso sec --company CXW                       ask one source; the exit code is the outcome
+  proviso sources                                 every source and what it does NOT cover
+
+For agents:
+  proviso skill install                           install the usage skill for a coding agent
+  proviso mcp                                     MCP server over stdio (see README: Agent Integration)
+
+All commands: proviso --help"""
+
+
 def main(argv=None) -> int:
     p, _dynamic_plugins = build_parser()
 
     _raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not _raw_argv:
+        print(START_SCREEN)
+        return 0
     if "--" in _raw_argv:
         _dd = _raw_argv.index("--")
         _head, _tail = _raw_argv[:_dd], _raw_argv[_dd:]
@@ -1250,6 +1285,14 @@ def main(argv=None) -> int:
         else:
             print(f"Appended to {res['path']}")
         return 0
+
+    if a.cmd == "setup":
+        from .core.setup_wizard import run_setup
+        return run_setup(
+            contact_email=a.contact_email,
+            warm=a.warm,
+            interactive=False if a.non_interactive else None,
+        )
 
     if a.cmd == "config":
         # Before `Store()` below: config management must never create or open store.db.
@@ -1559,7 +1602,9 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             verbose=bool(getattr(a, "verbose", False)),
         )
         if a.json:
-            print(json.dumps(report, indent=2, default=str))
+            payload = report if getattr(a, "full", False) else _inv.compact_investigation_report(
+                report, verbose=bool(getattr(a, "verbose", False)))
+            print(json.dumps(payload, indent=2, default=str))
         else:
             print(_inv.format_investigation_report(report))
         summary_outcome, _ = _inv.ensure_investigation_outcome(report)
