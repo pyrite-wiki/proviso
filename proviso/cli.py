@@ -545,8 +545,139 @@ _INVALID_CHOICE_RE = re.compile(
 _UNRECOGNIZED_ARGS_RE = re.compile(r"^unrecognized arguments:\s+(.+)$", re.S)
 
 
+_HELP_START_HERE: tuple[str, ...] = (
+    "setup",
+    "investigate",
+    "doctor",
+    "config",
+    "sources",
+    "mcp",
+    "skill",
+)
+_HELP_EVIDENCE: tuple[str, ...] = (
+    "extract",
+    "record",
+    "archive",
+    "browser",
+)
+_HELP_ADMIN: tuple[str, ...] = (
+    "bulk",
+    "limits",
+    "hosts",
+    "gate",
+    "store",
+    "plugin",
+    "feedback",
+)
+_HELP_EPILOG = (
+    "examples:\n"
+    "  proviso setup                                   one-time: contact email, CourtListener token, watchlists\n"
+    "  proviso doctor                                  check setup and what is ready\n"
+    "  proviso investigate \"Acme Corp\" --domain acme.com\n"
+    "  proviso sec --company CXW                       one source, typed outcome\n"
+    "  proviso extract https://example.gov/report.pdf --grep \"contract\"\n"
+    "  proviso --json fedreg '\"private prison\"'        machine-readable output\n"
+    "exit codes: 10 Hit, 11 VerifiedAbsence, 12 AccessBlocker, 13 RateLimited, 14 AwaitingHuman, 15 Held, 2 usage error"
+)
+
+
+def _truncate_one_line(text: str, max_len: int = 70) -> str:
+    """Collapse whitespace and truncate `text` to a single line of at most `max_len` chars."""
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[: max_len - 1]
+    if " " in cut and cut.rfind(" ") >= max_len // 2:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip(" ,;:-(") + "…"
+
+
 class _ProvisoArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser with concise typo suggestions and JSON usage-error output."""
+    """ArgumentParser with grouped top-level help, typo suggestions, and JSON usage errors."""
+
+    def format_help(self) -> str:
+        if not getattr(self, "_grouped_help", False):
+            return super().format_help()
+
+        sub_act = next(
+            (act for act in self._actions if isinstance(act, argparse._SubParsersAction)),
+            None,
+        )
+        if sub_act is None:
+            return super().format_help()
+
+        formatter = self._get_formatter()
+        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        formatter.add_text(self.description)
+        for action_group in self._action_groups:
+            group_actions = [
+                act for act in action_group._group_actions
+                if not isinstance(act, argparse._SubParsersAction)
+            ]
+            if not group_actions:
+                continue
+            formatter.start_section(action_group.title)
+            formatter.add_text(action_group.description)
+            formatter.add_arguments(group_actions)
+            formatter.end_section()
+
+        head = formatter.format_help().rstrip("\n")
+
+        suppressed = {
+            act.dest
+            for act in getattr(sub_act, "_choices_actions", ())
+            if act.help is argparse.SUPPRESS
+        }
+        help_map = {
+            act.dest: (act.help or "")
+            for act in getattr(sub_act, "_choices_actions", ())
+            if act.help is not argparse.SUPPRESS
+        }
+        all_cmds = [name for name in sub_act.choices if name not in suppressed]
+        all_cmds_set = set(all_cmds)
+        source_set = set(getattr(self, "_source_commands", ()))
+
+        placed: set[str] = set()
+
+        def _take(names) -> list[str]:
+            out: list[str] = []
+            for n in names:
+                if n in all_cmds_set and n not in placed:
+                    out.append(n)
+                    placed.add(n)
+            return out
+
+        start_cmds = _take(_HELP_START_HERE)
+        source_cmds = _take(sorted(c for c in all_cmds if c in source_set))
+        evidence_cmds = _take(_HELP_EVIDENCE)
+        admin_cmds = _take(_HELP_ADMIN)
+        admin_cmds.extend(_take(sorted(c for c in all_cmds if c not in placed)))
+
+        col_width = max(16, max((len(c) for c in all_cmds), default=14) + 2)
+
+        def _render_group(title: str, cmds: list[str], *, truncate: bool = False) -> str:
+            lines = [f"{title}:"]
+            for c in cmds:
+                raw_desc = help_map.get(c, "")
+                desc = _truncate_one_line(raw_desc, 70) if truncate else " ".join(raw_desc.split())
+                if desc:
+                    lines.append(f"  {c:<{col_width}}{desc}")
+                else:
+                    lines.append(f"  {c}")
+            return "\n".join(lines)
+
+        sections = [head]
+        for title, cmds, trunc in (
+            ("Start here", start_cmds, False),
+            ("Sources", source_cmds, True),
+            ("Evidence", evidence_cmds, False),
+            ("Admin", admin_cmds, False),
+        ):
+            if cmds:
+                sections.append(_render_group(title, cmds, truncate=trunc))
+        if self.epilog:
+            sections.append(self.epilog.strip("\n"))
+        return "\n\n".join(sections) + "\n"
 
     def parse_known_args(self, args=None, namespace=None):
         raw = list(sys.argv[1:] if args is None else args)
@@ -700,8 +831,13 @@ class _ProvisoArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     """Build the top-level ArgumentParser and dynamic plugin map."""
-    p = _ProvisoArgumentParser(prog="proviso",
-                               description="Federated research client with typed outcomes.")
+    p = _ProvisoArgumentParser(
+        prog="proviso",
+        description="Federated research client with typed outcomes.",
+        epilog=_HELP_EPILOG,
+    )
+    p._grouped_help = True
+    p._source_commands = set()
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--verbose", action="store_true",
@@ -808,7 +944,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     b.add_argument("--wait-ms", type=int, default=4000)
     b.add_argument("--save", help="write the HTML here and archive it")
 
-    g = sub.add_parser("gate", help="humanomation: list, inspect, resume, and cancel human gates")
+    g = sub.add_parser("gate", help="list, resume or cancel steps waiting on a person (CAPTCHAs, logins)")
     gs = g.add_subparsers(dest="gate_cmd", required=True)
     gl = gs.add_parser("list", help="list gate jobs (default: awaiting_human)")
     gl.add_argument("--state", choices=["awaiting_human", "done", "cancelled", "rejected", "all"],
@@ -833,7 +969,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     gc.add_argument("--source", help="bulk-cancel gates from this source")
     gc.add_argument("--reason", default="", help="reason recorded in the ledger")
 
-    ex = sub.add_parser("extract", help="local dynamic filtering: fields, not pages")
+    ex = sub.add_parser("extract", help="fetch a document and quote it exactly (PDF/HTML grep, page numbers, sha256)")
     ex.add_argument("target", help="URL or local file")
     ex.add_argument("--grep", action="append", help="regex; repeatable. Returns matching passages only")
     ex.add_argument("--ids", action="store_true", help="extract government identifiers")
@@ -884,6 +1020,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     sr.add_argument("--beats", dest="beats_alias", action="store_true", help=argparse.SUPPRESS)  # deprecated alias of --packs
     sr.add_argument("--brief", action="store_true",
                     help="compact summary table (name, tier, driver, auth, summary) without full boundaries")
+    sr.add_argument("--detail", action="store_true",
+                    help="show full corpus, counts, NOT searched, and caveats for every source")
     fb = sub.add_parser(
         "feedback",
         help="append a timestamped friction note to FEEDBACK.local.md (or $PROVISO_FEEDBACK); see docs/feedback.md")
@@ -932,10 +1070,109 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     for _sp in _reg_all_specs():
         if _sp.run is not None and _sp.name not in sub.choices:
             _register_source_subparser(sub, _sp)
+            p._source_commands.add(_sp.name)
             if getattr(_sp, "origin", "builtin") != "builtin":
                 _dynamic_plugins[_sp.name] = _sp
 
     return p, _dynamic_plugins
+
+
+_KEY_ENV_VAR_RE = re.compile(r"\b[A-Z][A-Z0-9_]{3,}\b")
+
+
+def _source_readiness(spec: Any) -> tuple[str, str]:
+    """Return `(ready, key_or_setup)` for `proviso sources` without network calls.
+
+    `ready` is `'yes'` or `'no'` (missing required key/setup). A bulk source whose
+    local index is not downloaded yet is still ready: it builds the index on first
+    use, so it reports `'yes'` with an "index on first use" note.
+    """
+    if spec.name == "sec":
+        from .core.http import sec_contact_configured
+
+        return ("yes", "-") if sec_contact_configured() else ("no", "contact email")
+
+    if spec.name == "courtlistener":
+        from .sources import courtlistener as _cl
+
+        return ("yes", "-") if _cl.token_configured() else ("no", "COURTLISTENER_TOKEN")
+
+    if spec.driver == "bulk":
+        from .core.bulk import inspect_bulk_status
+
+        st = inspect_bulk_status(spec.name)
+        if not st["bulk_ready"]:
+            return "yes", "index on first use"
+        if st.get("stale"):
+            return "yes", "index stale; refreshes on use"
+        return "yes", "-"
+
+    req = (spec.requires_key or "").strip()
+    if req:
+        if "optional" in req.lower():
+            return "yes", "-"
+        from .core.env import env_get
+
+        env_vars = [tok for tok in _KEY_ENV_VAR_RE.findall(req) if "_" in tok]
+        if env_vars and any((env_get(v) or "").strip() for v in env_vars):
+            return "yes", "-"
+        label = ", ".join(env_vars) if env_vars else req
+        return "no", label
+
+    return "yes", "-"
+
+
+def _format_sources_compact(specs: list[Any]) -> str:
+    """Render the default compact readiness table for `proviso sources`."""
+    rows: list[tuple[str, str, str, str]] = []
+    for s in specs:
+        ready, key_setup = _source_readiness(s)
+        rows.append((s.name, ready, key_setup, _truncate_one_line(s.summary or "", 72)))
+
+    src_w = max(len("SOURCE"), max((len(r[0]) for r in rows), default=0))
+    rdy_w = max(len("READY"), max((len(r[1]) for r in rows), default=0))
+    key_w = max(len("KEY/SETUP"), max((len(r[2]) for r in rows), default=0))
+
+    lines = [f"{'SOURCE':<{src_w}}  {'READY':<{rdy_w}}  {'KEY/SETUP':<{key_w}}  WHAT IT COVERS"]
+    for name, ready, key_setup, covers in rows:
+        lines.append(f"{name:<{src_w}}  {ready:<{rdy_w}}  {key_setup:<{key_w}}  {covers}")
+    needs = [r for r in rows if r[1] != "yes"]
+    first_use = [r[0] for r in rows if r[2] == "index on first use"]
+    summary = f"{len(rows)} sources, {len(rows) - len(needs)} ready"
+    if needs:
+        summary += f"; {len(needs)} need setup ({', '.join(r[0] for r in needs)}): run `proviso setup`"
+    lines.append("")
+    lines.append(summary + ".")
+    if first_use:
+        lines.append(f"{len(first_use)} build a local index on first use; `proviso bulk warm --all` does it now.")
+    lines.append("Details: proviso sources --detail (or proviso sources <name>)")
+    return "\n".join(lines)
+
+
+def _format_sources_detail(specs: list[Any]) -> str:
+    """Render the full epistemic-boundaries catalog for `proviso sources --detail`."""
+    from .core.bulk import inspect_bulk_status
+
+    lines = ["== Registered sources & epistemic boundaries ==", ""]
+    for s in specs:
+        exact = ("yes" if s.exact_match_supported is True
+                 else "no (FUZZY)" if s.exact_match_supported is False
+                 else "query-dependent")
+        cnt = "yes (countable)" if s.counts else "no (not countable)"
+        bulk_tag = ""
+        if s.driver == "bulk":
+            st = inspect_bulk_status(s.name)
+            bulk_tag = f" [bulk: {('stale' if st.get('stale') else 'warm') if st['bulk_ready'] else 'cold'}]"
+        lines.append(f"{s.name:<15} [{s.policy_name}]{bulk_tag} — {s.summary}")
+        lines.append(f"  corpus:       {s.corpus}")
+        lines.append(f"  counts:       {cnt}   |   exact match: {exact}")
+        if s.requires_key:
+            lines.append(f"  auth/key:     {s.requires_key}")
+        lines.append(f"  NOT searched: {'; '.join(s.not_searched)}")
+        for c_ in s.caveats:
+            lines.append(f"  caveat:       !! {c_}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 START_SCREEN = """proviso: primary-record search with typed outcomes (Hit, VerifiedAbsence, AccessBlocker, ...).
@@ -1198,26 +1435,10 @@ def main(argv=None) -> int:
                     bulk_tag = f" [bulk: {('stale' if st.get('stale') else 'warm') if st['bulk_ready'] else 'cold'}]"
                 print(f"{s.name:<15} pack={s.pack:<20} tier={s.tier}  driver={s.driver:<7} auth={auth}{bulk_tag} — {s.summary}")
             return 0
-        from .core.bulk import inspect_bulk_status
-        print("== Registered sources & epistemic boundaries ==\n")
-        for s in specs:
-            exact = ("yes" if s.exact_match_supported is True
-                     else "no (FUZZY)" if s.exact_match_supported is False
-                     else "query-dependent")
-            cnt = "yes (countable)" if s.counts else "no (not countable)"
-            bulk_tag = ""
-            if s.driver == "bulk":
-                st = inspect_bulk_status(s.name)
-                bulk_tag = f" [bulk: {('stale' if st.get('stale') else 'warm') if st['bulk_ready'] else 'cold'}]"
-            print(f"{s.name:<15} [{s.policy_name}]{bulk_tag} — {s.summary}")
-            print(f"  corpus:       {s.corpus}")
-            print(f"  counts:       {cnt}   |   exact match: {exact}")
-            if s.requires_key:
-                print(f"  auth/key:     {s.requires_key}")
-            print(f"  NOT searched: {'; '.join(s.not_searched)}")
-            for c_ in s.caveats:
-                print(f"  caveat:       !! {c_}")
-            print()
+        if a.source or getattr(a, "detail", False):
+            print(_format_sources_detail(specs))
+            return 0
+        print(_format_sources_compact(specs))
         return 0
 
     if a.cmd == "store" and a.store_cmd == "migrate":
