@@ -133,8 +133,13 @@ def run_setup(
             say("   skipped. Run `proviso bulk warm` later; until then investigate skips them.")
 
     # 4. Optional web search key.
-    say("\n4. Optional: web search defaults to keyless Mwmbl. For much better results, export BRAVE_API_KEY")
-    say("   (https://brave.com/search/api/) in your shell profile.")
+    from ..engines import web as _web
+    provider = _web.resolve_provider("auto")
+    if provider == "mwmbl":
+        say("\n4. Optional: web search is using keyless Mwmbl. For much better results, export BRAVE_API_KEY")
+        say("   (https://brave.com/search/api/) in your shell profile.")
+    else:
+        say(f"\n4. Web search: using {provider}.")
 
     from .doctor import collect_diagnostics
     rd = collect_diagnostics().get("readiness") or {}

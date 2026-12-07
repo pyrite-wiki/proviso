@@ -112,3 +112,14 @@ def test_sec_unset_is_not_configured_exit_2_with_setup_hint(fresh, capsys):
 def test_not_configured_is_not_a_wall():
     b = AccessBlocker(query="q", mechanism=Blocker.NOT_CONFIGURED)
     assert not b.is_wall
+
+
+def test_setup_web_step_reflects_active_provider(fresh, monkeypatch):
+    out = io.StringIO()
+    setup_wizard.run_setup(interactive=False, warm=False, out=out)
+    assert "keyless Mwmbl" in out.getvalue()
+    monkeypatch.setenv("BRAVE_API_KEY", "k")
+    out2 = io.StringIO()
+    setup_wizard.run_setup(interactive=False, warm=False, out=out2)
+    assert "Web search: using brave" in out2.getvalue()
+    assert "keyless Mwmbl" not in out2.getvalue()
