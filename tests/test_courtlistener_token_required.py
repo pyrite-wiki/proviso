@@ -95,8 +95,8 @@ def test_search_without_token_401_explains_free_account_token(isolated_cl_env, m
     assert "Authorization" not in seen_headers[0]
     assert isinstance(out, AccessBlocker)
     assert not isinstance(out, VerifiedAbsence)
-    assert out.mechanism is Blocker.AUTH_WALL
-    assert out.mechanism.value == "auth-required"
+    assert out.mechanism is Blocker.NOT_CONFIGURED
+    assert out.mechanism.value == "not-configured"
     assert "free account token" in out.detail
     assert "courtlistener.com/sign-in" in out.detail
     assert "COURTLISTENER_TOKEN" in out.detail
@@ -121,8 +121,8 @@ def test_docket_without_token_401_explains_free_account_token(isolated_cl_env, m
     assert "Authorization" not in seen_headers[0]
     assert isinstance(out, AccessBlocker)
     assert not isinstance(out, VerifiedAbsence)
-    assert out.mechanism is Blocker.AUTH_WALL
-    assert out.mechanism.value == "auth-required"
+    assert out.mechanism is Blocker.NOT_CONFIGURED
+    assert out.mechanism.value == "not-configured"
     assert "free account token" in out.detail
     assert "courtlistener.com/sign-in" in out.detail
     assert "THIS IS NOT AN ABSENCE" in out.detail

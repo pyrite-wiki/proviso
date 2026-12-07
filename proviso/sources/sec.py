@@ -15,7 +15,7 @@ telling the government or public something else about?*
 SEC fair-access discipline:
   * Declare a descriptive `User-Agent` with a real contact email
     (`proviso config set contact-email <email>`, `PROVISO_CONTACT_EMAIL`, or
-    `PROVISO_SEC_UA`). Requests are refused with `Blocker.USAGE_ERROR` when
+    `PROVISO_SEC_UA`). Requests are refused with `Blocker.NOT_CONFIGURED` when
     unconfigured — no placeholder identity is ever sent.
   * Rate-limit strictly below SEC's 10 req/s ceiling (`8/s, 120/min` in the
     shared ledger).

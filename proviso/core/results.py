@@ -57,6 +57,7 @@ class Blocker(str, Enum):
     AKAMAI = "akamai-access-denied"               # 200/403 "Access Denied ... Reference #"
     WRONG_ID_TYPE = "wrong-identifier-type"       # caller-side: right corpus, wrong key
     USAGE_ERROR = "usage-error"                   # caller-side mistake (unknown source, option or value); nothing was searched
+    NOT_CONFIGURED = "not-configured"             # setup needed (contact email, API token) before this source can be asked; nothing was searched
     TIMEOUT = "upstream-timeout"                  # connect/read/pool timeout; NOT a 429 or wall
     NETWORK = "network-unreachable"               # DNS failure, refused or reset connection, TLS failure; no HTTP response; NOT an absence, and not a block by the site
 
@@ -464,10 +465,11 @@ class AccessBlocker(Outcome):
         """True when something actively refused us; False for 404s, timeouts, network failures, or usage errors.
 
         A 404 is not a wall, a slow/timed-out or unreachable host is not censorship or
-        a shared 429 quota limit, and a usage error means the request was
-        invalid and nothing was searched.
+        a shared 429 quota limit, a usage error means the request was
+        invalid, and not-configured means setup is missing; in both nothing was searched.
         """
-        return self.mechanism not in {Blocker.NOT_FOUND, Blocker.TIMEOUT, Blocker.NETWORK, Blocker.USAGE_ERROR}
+        return self.mechanism not in {Blocker.NOT_FOUND, Blocker.TIMEOUT, Blocker.NETWORK, Blocker.USAGE_ERROR,
+                                      Blocker.NOT_CONFIGURED}
 
 
 @dataclass

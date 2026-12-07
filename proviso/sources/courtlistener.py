@@ -92,7 +92,7 @@ def _annotate_auth_blocker(outcome, *, has_token: bool):
     if not isinstance(outcome, AccessBlocker) or outcome.mechanism is not Blocker.AUTH_WALL:
         return outcome
     if not has_token:
-        return replace(outcome, detail=_TOKEN_REQUIRED_DETAIL)
+        return replace(outcome, mechanism=Blocker.NOT_CONFIGURED, detail=_TOKEN_REQUIRED_DETAIL)
     detail = (outcome.detail or "HTTP 401").strip()
     if "a token is configured" not in detail:
         detail = f"{detail} (a token is configured; check it is valid)"

@@ -3,7 +3,7 @@
 Sending a fake shared identity (``bob@example.com``) breaches SEC EDGAR's
 fair-access policy and risks a shared IP/UA block across all users. Conversely,
 a missing local configuration is never an empirical absence — SEC paths must
-fail closed with ``AccessBlocker(mechanism=Blocker.USAGE_ERROR)`` before any
+fail closed with ``AccessBlocker(mechanism=Blocker.NOT_CONFIGURED)`` before any
 network call or rate-limiter reservation, while Crossref/OpenAlex/packages drop
 ``mailto`` and use anonymous User-Agents.
 """
@@ -66,7 +66,7 @@ def test_sec_paths_return_usage_error_without_network_or_limiter(tmp_path, monke
         out_ft = sec.fulltext("CoreCivic", store=st, limiter=lim, use_cache=False)
         assert isinstance(out_ft, AccessBlocker)
         assert not isinstance(out_ft, VerifiedAbsence)
-        assert out_ft.mechanism is Blocker.USAGE_ERROR
+        assert out_ft.mechanism is Blocker.NOT_CONFIGURED
         assert out_ft.coverage.queried == ["sec"]
         assert out_ft.coverage.errored == {"sec": "contact-unset"}
         assert "proviso config set contact-email" in out_ft.detail
@@ -74,18 +74,18 @@ def test_sec_paths_return_usage_error_without_network_or_limiter(tmp_path, monke
 
         out_sub = sec.submissions("CoreCivic", store=st, limiter=lim, use_cache=False)
         assert isinstance(out_sub, AccessBlocker)
-        assert out_sub.mechanism is Blocker.USAGE_ERROR
+        assert out_sub.mechanism is Blocker.NOT_CONFIGURED
         assert out_sub.coverage.errored == {"sec": "contact-unset"}
 
         out_cik = sec.submissions("0001070985", store=st, limiter=lim, use_cache=False)
         assert isinstance(out_cik, AccessBlocker)
-        assert out_cik.mechanism is Blocker.USAGE_ERROR
+        assert out_cik.mechanism is Blocker.NOT_CONFIGURED
         assert out_cik.coverage.errored == {"sec": "contact-unset"}
 
         matches, resolve_err = sec._resolve_company_to_ciks("CoreCivic", st, lim)
         assert matches is None
         assert isinstance(resolve_err, AccessBlocker)
-        assert resolve_err.mechanism is Blocker.USAGE_ERROR
+        assert resolve_err.mechanism is Blocker.NOT_CONFIGURED
 
         # No limiter slot may be consumed when failing closed on missing config.
         assert st.count_calls("sec", 60) == 0
@@ -104,14 +104,14 @@ def test_cli_sec_exits_2_and_prints_config_hint(tmp_path, monkeypatch, capsys):
         rc = main(["sec", "CoreCivic"])
     assert rc == EXIT_USAGE == 2
     cap = capsys.readouterr()
-    assert "usage-error" in cap.out
+    assert "not-configured" in cap.out
     assert "proviso config set contact-email" in cap.out
     assert "PROVISO_CONTACT_EMAIL" in cap.out
     assert "THIS IS NOT AN ABSENCE" in cap.out
 
 
 def test_fetch_and_extract_sec_gov_block_without_network(tmp_path, monkeypatch, capsys):
-    """`fetch()` and `extract` targeting sec.gov return the USAGE_ERROR blocker without requesting.
+    """`fetch()` and `extract` targeting sec.gov return the NOT_CONFIGURED blocker without requesting.
 
     Direct EDGAR archive fetches fall under SEC's fair-access User-Agent policy;
     a fake shared identity risks a shared block and missing config is not an absence.
@@ -129,7 +129,7 @@ def test_fetch_and_extract_sec_gov_block_without_network(tmp_path, monkeypatch, 
         body, blocked = core_http.fetch(url, source="extract")
     assert body is None
     assert isinstance(blocked, AccessBlocker)
-    assert blocked.mechanism is Blocker.USAGE_ERROR
+    assert blocked.mechanism is Blocker.NOT_CONFIGURED
     assert blocked.url == url
     assert blocked.coverage.errored == {"sec": "contact-unset"}
     assert "THIS IS NOT AN ABSENCE" in blocked.detail
@@ -138,7 +138,7 @@ def test_fetch_and_extract_sec_gov_block_without_network(tmp_path, monkeypatch, 
         rc = main(["extract", url])
     assert rc == EXIT_USAGE == 2
     out = capsys.readouterr().out
-    assert "usage-error" in out
+    assert "not-configured" in out
     assert "proviso config set contact-email" in out
     assert Store().count_calls("sec", 60) == 0
 
@@ -163,7 +163,7 @@ def test_explicit_placeholder_email_treated_as_unset_and_warns(tmp_path, monkeyp
 
     out = sec.fulltext("CoreCivic", use_cache=False)
     assert isinstance(out, AccessBlocker)
-    assert out.mechanism is Blocker.USAGE_ERROR
+    assert out.mechanism is Blocker.NOT_CONFIGURED
 
     # 2. Placeholder written directly to config.json (bypassing CLI validator)
     monkeypatch.delenv("PROVISO_CONTACT_EMAIL", raising=False)
@@ -281,7 +281,7 @@ def test_doctor_json_and_text_report_sec_contact_status(tmp_path, monkeypatch, c
     """`doctor --json` and text output report `sec_contact` as unset or configured with an action item when unset.
 
     Surfacing unconfigured SEC contact avoids silent failures or reliance on a
-    fake shared identity, and clarifies why SEC returns usage-error instead of absence.
+    fake shared identity, and clarifies why SEC returns not-configured instead of absence.
     """
     _unset_contact(tmp_path, monkeypatch)
 
@@ -310,7 +310,7 @@ def test_doctor_json_and_text_report_sec_contact_status(tmp_path, monkeypatch, c
 
 
 def test_investigate_with_sec_unset_completes_and_records_usage_error(tmp_path, monkeypatch):
-    """`investigate` with SEC unset completes other sources and records SEC + CIK pivots as usage-error without requesting sec.gov.
+    """`investigate` with SEC unset completes other sources and records SEC + CIK pivots as not-configured without requesting sec.gov.
 
     A fake shared identity breaches SEC policy and missing config is not an
     absence; investigate must keep non-SEC legs working while surfacing SEC as incomplete.
@@ -346,12 +346,12 @@ def test_investigate_with_sec_unset_completes_and_records_usage_error(tmp_path, 
 
     assert "fedreg" in rep["summary"]["hit_sources"]
     assert rep["outcomes"]["sec"]["outcome"] == "AccessBlocker"
-    assert rep["outcomes"]["sec"]["mechanism"] == "usage-error"
+    assert rep["outcomes"]["sec"]["mechanism"] == "not-configured"
     assert "sec" in rep["summary"]["incomplete_sources"]
     assert "sec" not in rep["summary"]["verified_absence_sources"]
 
-    # The CIK pivot discovered from fedreg must also record usage-error without hitting sec.gov
+    # The CIK pivot discovered from fedreg must also record not-configured without hitting sec.gov
     assert "0001070985" in rep["pivots"]["cik"]
     assert rep["pivot_outcomes"]["sec:cik:0001070985"]["outcome"] == "AccessBlocker"
-    assert rep["pivot_outcomes"]["sec:cik:0001070985"]["mechanism"] == "usage-error"
+    assert rep["pivot_outcomes"]["sec:cik:0001070985"]["mechanism"] == "not-configured"
     assert "sec:cik:0001070985" in rep["summary"]["incomplete_sources"]
