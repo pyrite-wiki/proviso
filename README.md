@@ -63,7 +63,7 @@ proviso usaspending "GEO Group" --agency ICE --count
 # CourtListener requires a free account token (COURTLISTENER_TOKEN or ~/.config/courtlistener/token):
 proviso courtlistener '"CoreCivic"' --type r
 # SEC EDGAR requires a real contact email (no placeholder default):
-proviso config set contact-email you@example.org
+proviso config set contact-email <your-email>
 proviso sec '"CoreCivic"' --forms 10-K,10-Q,8-K
 proviso investigate "CoreCivic" --domain corecivic.com
 proviso extract https://www.oig.dhs.gov/sites/default/files/assets/2018-10/OIG-18-86-Sep18.pdf --grep "noose|detention standards" --ids
@@ -86,7 +86,7 @@ Run `proviso` directly via `uvx` (zero manual install) or point to a global `pro
       "command": "uvx",
       "args": ["proviso", "mcp"],
       "env": {
-        "PROVISO_CONTACT_EMAIL": "you@example.org"
+        "PROVISO_CONTACT_EMAIL": "<your-email>"
       }
     }
   }
@@ -198,7 +198,7 @@ proviso plugin check --all-optional
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `SOCRATA_APP_TOKEN`.
 - **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
-- **Optional Browser Escalation:** `pip install 'proviso[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
+- **Optional Browser Escalation:** `pip install 'proviso-research[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
 
 ---
 

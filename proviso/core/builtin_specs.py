@@ -1054,8 +1054,8 @@ def build_builtin_specs(
             ),
             run=_r._run_sec,
             conformance_probes=(
-                _P("sec.fulltext", '"Probe Corp"', env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@example.org"}),
-                _P("sec.submissions", "", options={"company": "0001070985"}, env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@example.org"}),
+                _P("sec.fulltext", '"Probe Corp"', env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@proviso-research.dev"}),
+                _P("sec.submissions", "", options={"company": "0001070985"}, env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@proviso-research.dev"}),
             ),
         ),
         _spec(

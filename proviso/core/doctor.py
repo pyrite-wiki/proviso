@@ -276,7 +276,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
     if not sec_configured:
         notes.append(
             "SEC EDGAR is disabled until a real contact email is set: run "
-            "`proviso config set contact-email you@example.org` or export "
+            "`proviso config set contact-email <your-email>` or export "
             "PROVISO_CONTACT_EMAIL (or PROVISO_SEC_UA). Crossref and OpenAlex "
             "use the anonymous pool until set."
         )
