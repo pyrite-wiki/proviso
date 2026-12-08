@@ -200,10 +200,10 @@ def test_packaging_manifests_version_and_mcp_registry_parity():
 def test_pypi_distribution_name_and_uvx_alias():
     """The PyPI name `proviso` belongs to an unrelated project, so we ship as `proviso-research`
     with a same-named console script so `uvx proviso-research mcp` (server.json) resolves."""
-    import tomllib
+    import re
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
-    proj = tomllib.loads((root / "pyproject.toml").read_text())["project"]
-    assert proj["name"] == "proviso-research"
-    assert proj["scripts"]["proviso-research"] == "proviso.cli:cli"
-    assert proj["scripts"]["proviso"] == "proviso.cli:cli"
+    text = (root / "pyproject.toml").read_text()  # no tomllib on Python 3.10
+    assert re.search(r'(?m)^name\s*=\s*"proviso-research"\s*$', text)
+    assert re.search(r'(?m)^proviso-research\s*=\s*"proviso\.cli:cli"\s*$', text)
+    assert re.search(r'(?m)^proviso\s*=\s*"proviso\.cli:cli"\s*$', text)
