@@ -12,7 +12,7 @@ jobs:
       contents: read
       issues: write
     env:
-      PROVISO_CONTACT_EMAIL: ci-canary@example.com
+      PROVISO_CONTACT_EMAIL: ${{ vars.PROVISO_CONTACT_EMAIL || 'proviso-canary@users.noreply.github.com' }}
       # Optional: CourtListener's search API requires a token. Without the
       # secret this expands to "" and the courtlistener canary reports
       # `needs-secret` (an explicit skip) instead of failing.
