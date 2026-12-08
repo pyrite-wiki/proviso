@@ -1159,7 +1159,7 @@ def format_investigation_report(report: dict[str, Any]) -> str:
     summary_outcome, _ = ensure_investigation_outcome(report)
     lines = [
         f"== {summary_outcome} ==",
-        f"== Investigate == {report['query']!r}",
+        f"investigate: {report['query']!r}",
         f"sources queried: {', '.join(report['sources_queried'])}",
     ]
     if report.get("only_weak_matches"):
@@ -1168,13 +1168,35 @@ def format_investigation_report(report: dict[str, Any]) -> str:
         lines.append(f"skipped cold bulk: {', '.join(report['skipped_cold_bulk'])}")
     summ = report["summary"]
     hbq = report.get("hits_by_quality")
-    if isinstance(hbq, dict):
-        qual_bits = f" (exact: {hbq.get('exact', 0)}, strong: {hbq.get('strong', 0)}, weak: {hbq.get('weak', 0)})"
-    else:
-        qual_bits = ""
-    lines.append(
-        f"hits: {len(summ['hit_sources'])}{qual_bits}  |  verified absences: {len(summ['verified_absence_sources'])}  |  incomplete: {len(summ['incomplete_sources'])}"
-    )
+    # Source counts and row counts are different units: one source can return
+    # many rows, so label both (#124).
+    # Pivot searches (``sec:cik:...``) are follow-ups on discovered identifiers,
+    # not extra sources; count them apart so the totals match "sources queried".
+    def _split(keys: list[str]) -> tuple[int, int]:
+        piv = sum(1 for k in keys if ":" in k)
+        return len(keys) - piv, piv
+
+    h_src, h_piv = _split(summ["hit_sources"])
+    a_src, a_piv = _split(summ["verified_absence_sources"])
+    w_src, w_piv = _split(summ.get("weak_match_sources") or [])
+    # Cold bulk skips are listed on their own line above; they were not queried.
+    queried_incomplete = [k for k, v in (summ["incomplete_sources"] or {}).items()
+                          if not (isinstance(v, dict) and v.get("type") == "ColdBulkSkipped")]
+    i_src, i_piv = _split(queried_incomplete)
+    src_line = f"sources: {h_src} with hits"
+    if w_src:
+        src_line += f", {w_src} weak matches only"
+    src_line += f", {a_src} verified absent, {i_src} incomplete"
+    piv_bits = [f"{n} {label}" for n, label in ((h_piv, "with hits"), (w_piv, "weak matches only"),
+                                                 (a_piv, "verified absent"), (i_piv, "incomplete")) if n]
+    if piv_bits:
+        src_line += f"  |  identifier-pivot searches: {', '.join(piv_bits)}"
+    lines.append(src_line)
+    if isinstance(hbq, dict) and summ["hit_sources"]:
+        lines.append(
+            f"result rows by match quality: {hbq.get('exact', 0)} exact, "
+            f"{hbq.get('strong', 0)} strong, {hbq.get('weak', 0)} weak"
+        )
 
     non_empty_pivots = {k: v for k, v in (report.get("pivots") or {}).items() if v}
     if non_empty_pivots:

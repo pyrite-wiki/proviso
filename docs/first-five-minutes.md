@@ -149,9 +149,11 @@ an absence. Fix the cause and ask again.
 ```text
 $ proviso investigate "CoreCivic"
 == Hit ==
+investigate: 'CoreCivic'
 sources queried: usaspending, samgov, sec, gleif, nonprofit, lda, epa, cfpb, fedreg
 skipped cold bulk: fara, sanctions, icij
-hits: 10 (exact: 14, strong: 236, weak: 6)  |  verified absences: 2  |  incomplete: 3
+sources: 7 with hits, 2 verified absent, 0 incomplete  |  identifier-pivot searches: 3 with hits
+result rows by match quality: 14 exact, 236 strong, 6 weak
 
 Discovered identifier pivots:
   cik: 0001070985
