@@ -441,3 +441,24 @@ def test_identifier_primary_query_stays_exact(tmp_path, monkeypatch):
     assert rep["hits_by_quality"] == {"exact": 1, "strong": 0, "weak": 0}
     assert rep["summary"]["hit_sources"] == ["nonprofit"]
     assert rep.get("only_weak_matches") is None
+
+
+def test_header_labels_source_and_row_units_124():
+    """#124: one outcome header, and source counts are not mixed with row counts."""
+    from proviso.core.investigate import format_investigation_report
+    report = {
+        "query": "CoreCivic", "outcome": "Hit", "sources_queried": ["sec", "lda"],
+        "summary": {"hit_sources": ["sec", "sec:cik:0001070985"], "verified_absence_sources": ["lda"],
+                    "weak_match_sources": ["samgov"],
+                    "incomplete_sources": {"fara": {"type": "ColdBulkSkipped", "detail": ""},
+                                           "epa": {"type": "AccessBlocker", "detail": "x"}}},
+        "hits_by_quality": {"exact": 14, "strong": 3, "weak": 1},
+        "results": {}, "pivots": {},
+    }
+    lines = format_investigation_report(report).splitlines()
+    assert lines[0].startswith("== ")
+    assert sum(1 for ln in lines if ln.startswith("== ")) == 1
+    assert "investigate: 'CoreCivic'" in lines
+    assert ("sources: 1 with hits, 1 weak matches only, 1 verified absent, 1 incomplete"
+            "  |  identifier-pivot searches: 1 with hits") in lines
+    assert "result rows by match quality: 14 exact, 3 strong, 1 weak" in lines
