@@ -92,13 +92,84 @@ def _activity_matches(filing: dict, pattern: re.Pattern) -> list[dict]:
             if isinstance(a, dict) and pattern.search(a.get("description") or "")]
 
 
+_PERIOD_LABELS: dict[str, str] = {
+    "first_quarter": "Q1",
+    "second_quarter": "Q2",
+    "third_quarter": "Q3",
+    "fourth_quarter": "Q4",
+    "q1": "Q1",
+    "q2": "Q2",
+    "q3": "Q3",
+    "q4": "Q4",
+    "mid_year": "mid-year",
+    "mid-year": "mid-year",
+    "year_end": "year-end",
+    "year-end": "year-end",
+}
+
+_PERIOD_DISPLAY_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("1st quarter", "Q1"),
+    ("2nd quarter", "Q2"),
+    ("3rd quarter", "Q3"),
+    ("4th quarter", "Q4"),
+    ("mid-year", "mid-year"),
+    ("mid year", "mid-year"),
+    ("year-end", "year-end"),
+    ("year end", "year-end"),
+)
+
+_UNREPORTED_PERIODS = frozenset({"", "none", "null", "undetermined", "unknown", "n/a"})
+
+
+def _format_period(filing: dict) -> str | None:
+    """Normalize LDA filing_period / filing_period_display into a concise label.
+
+    Returns None when the API omits the period or marks it undetermined (e.g.
+    LD-1 registrations or legacy records without a reporting period).
+    """
+    raw = str(filing.get("filing_period") or "").strip()
+    disp = str(filing.get("filing_period_display") or "").strip()
+    year_str = str(filing.get("filing_year") or "").strip()
+
+    for candidate in (raw, disp):
+        low = candidate.lower()
+        if not low or low in _UNREPORTED_PERIODS or (year_str and low == year_str):
+            continue
+        if low in _PERIOD_LABELS:
+            return _PERIOD_LABELS[low]
+        for prefix, label in _PERIOD_DISPLAY_PREFIXES:
+            if low.startswith(prefix):
+                return label
+        return candidate
+    return None
+
+
 def _filing_result(filing: dict, matched: list[dict] | None) -> Result:
     client = (filing.get("client") or {}).get("name") or "?"
     registrant = (filing.get("registrant") or {}).get("name") or "?"
     uuid = filing.get("filing_uuid") or ""
-    period = filing.get("filing_period_display") or filing.get("filing_period") or ""
+    period_label = _format_period(filing)
     year = filing.get("filing_year")
-    ftype = filing.get("filing_type_display") or filing.get("filing_type") or ""
+    year_str = str(year) if year not in (None, "") else ""
+    ftype = (filing.get("filing_type_display") or filing.get("filing_type") or "").strip()
+    if period_label and year_str:
+        when = f"{period_label} {year_str}"
+        parens = [ftype] if ftype else []
+    elif period_label:
+        when = period_label
+        parens = [ftype] if ftype else []
+    elif year_str:
+        when = year_str
+        parens = ["period not reported", *([ftype] if ftype else [])]
+    else:
+        when = ""
+        parens = ["period/year not reported", *([ftype] if ftype else [])]
+    suffix = f" ({'; '.join(parens)})" if parens else ""
+    # Registrations (RR/RA) are form LD-1; activity reports are LD-2.
+    is_reg = (str(filing.get("filing_type") or "").upper() in ("RR", "RA")
+              or ftype.lower().startswith("registration"))
+    form = "LD-1" if is_reg else "LD-2"
+    ld2_part = f"{form} {when}{suffix}" if when else f"{form}{suffix}"
     issues = sorted({a.get("general_issue_code_display") for a in
                      (filing.get("lobbying_activities") or [])
                      if isinstance(a, dict) and a.get("general_issue_code_display")})
@@ -109,7 +180,7 @@ def _filing_result(filing: dict, matched: list[dict] | None) -> Result:
         snippet = ", ".join(issues[:4])
     return Result(
         url=filing.get("filing_document_url") or filing.get("url") or "",
-        title=f"{client} — {registrant}: LD-2 {period} {year} ({ftype})",
+        title=f"{client} — {registrant}: {ld2_part}",
         snippet=snippet,
         source=SOURCE, engines=[SOURCE], index_origin=["n/a"],
         meta={"record_id": f"{SOURCE}:{uuid}", "filing_uuid": uuid,

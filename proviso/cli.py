@@ -182,7 +182,35 @@ def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = F
             more_page = _next_page_number(outcome) if nxt is None else None
             end_hdr = "" if (nxt is not None or more_page is not None) else "\n"
             unquoted = outcome.has_unquoted_phrase_probe()
-            if total is not None and total > len(outcome.results):
+            count_row = (
+                outcome.results[0]
+                if len(outcome.results) == 1
+                and (
+                    (outcome.results[0].meta or {}).get("is_count") is True
+                    or (
+                        (outcome.results[0].meta or {}).get("total_awards") is not None
+                        and isinstance((outcome.results[0].meta or {}).get("by_type"), dict)
+                    )
+                )
+                else None
+            )
+            count_total = (
+                (count_row.meta or {}).get("total_awards")
+                if count_row is not None
+                else None
+            )
+            if count_total is None and count_row is not None:
+                count_total = total
+            if count_row is not None and count_total is not None:
+                by_type = (count_row.meta or {}).get("by_type")
+                breakdown = ""
+                if isinstance(by_type, dict):
+                    type_parts = [f"{k}: {v}" for k, v in by_type.items() if v]
+                    if type_parts:
+                        breakdown = f" (by award type: {', '.join(type_parts)})"
+                noun = "matching award" if count_total == 1 else "matching awards"
+                print(f"count:    {count_total} {noun}{breakdown}{end_hdr}")
+            elif total is not None and total > len(outcome.results):
                 if unquoted:
                     print(f"results:  {len(outcome.results)} of ~{total} token matches"
                           f"  (UNQUOTED: inflated count, not citable -- quote the phrase or pass --exact for a citable total){end_hdr}")
@@ -203,7 +231,21 @@ def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = F
                 hint = "more results on this page" if nxt["offset"] > 0 else "next page"
                 print(f"next:     {' '.join(parts)}   ({hint})\n")
             elif more_page is not None:
-                print(f"more:     yes (pass --page {more_page})\n")
+                total_hint = None
+                if total is None:
+                    if any(
+                        r.source == "usaspending" and (r.meta or {}).get("page_note")
+                        for r in outcome.results
+                    ):
+                        total_hint = (
+                            "not reported by this endpoint -- "
+                            "pass --count for real totals by award type"
+                        )
+                if total_hint:
+                    print(f"more:     yes (pass --page {more_page})")
+                    print(f"total:    {total_hint}\n")
+                else:
+                    print(f"more:     yes (pass --page {more_page})\n")
             for i, r in enumerate(outcome.results, 1):
                 mark = " *UNIQUE*" if r.unique_to_engine and len(r.engines) else ""
                 print(f"{i:3}. {r.title[:100]}{mark}")

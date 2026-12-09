@@ -265,7 +265,7 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         )
     if (db_loc.legacy and not explicit_store) or archive_loc.legacy:
         notes.append(
-            "Using a legacy evidence-search store in place (nothing at ~/.proviso); "
+            f"Using a legacy evidence-search store in place (nothing at {Path.home() / '.proviso'}); "
             "legacy store support is removed in 0.3.0. Run `proviso store migrate --dry-run`, then `proviso store migrate`, to copy it."
         )
     from . import http as http_mod

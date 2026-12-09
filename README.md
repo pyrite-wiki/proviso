@@ -8,12 +8,13 @@ Bare search APIs return `[]` whether **nothing exists**, **your request was bloc
 $ proviso usaspending "CoreCivic" --count
 == Hit ==
 query:    CoreCivic
+scope:    recipient=True, types=A,B,C,D
 coverage: 1/1 responsive | 1 distinct index(es)
-results:  1 of 52 total_matches  (this page only -- cite 52, not 1)
+count:    265 matching awards (by award type: contracts: 265)
 
-  1. CORECIVIC, INC. | $42,150,000 | ICE (DHS) *UNIQUE*
-     https://www.usaspending.gov/award/CONT_AWD_70CDCR20FR000001
-     PIID: 70CDCR20FR000001 | Awarding: U.S. Immigration and Customs Enforcement
+  1. 265 federal awards matching 'CoreCivic' *UNIQUE*
+     https://www.usaspending.gov/search?keywords=CoreCivic
+     contracts: 265
 
 $ proviso fedreg "NoSuchAgencyDirective999"
 == VerifiedAbsence ==
