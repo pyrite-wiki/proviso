@@ -59,6 +59,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Grouped `--help` and a compact `sources` table.** `proviso --help` groups commands (Start here, Sources, Evidence, Admin) and ends with examples and the exit-code table. `proviso sources` prints a one-line-per-source readiness table (about 35 lines instead of ~200); `--detail` gives the full listing. (#122)
 - **Clean sanctions programme names.** OFAC/EU/UK/UN programme fields print as `UKRAINE-EO13662, RUSSIA-EO14024` instead of raw bracketed strings. (#122)
 
+- **Sanctions: first-name-only fuzzy matches labelled WEAK.** A fuzzy match on a person whose surname does not match the query (token before a comma, else the last token) is kept, ranked after surname matches, and labelled `WEAK` in the title, snippet and `verify_note`; results gain `weak_match` and `surname_matched`. `match_quality` values are unchanged; organisations and one-word queries are never weak. (#125)
+- **`investigate` text header counts add up.** One `== <Outcome> ==` header followed by `investigate: '<query>'`; `sources: N with hits[, N weak matches only], N verified absent, N incomplete` sums to the sources queried, with identifier-pivot searches counted separately and result rows by match quality on their own line. JSON is unchanged. (#128)
 ### Added
 - `Blocker.NOT_CONFIGURED` (`mechanism: not-configured`, exit `2`), `proviso setup`, `proviso sources --detail`, `proviso investigate --full`. (#114, #115, #121, #122)
 - `docs/first-five-minutes.md`: install to a cited quotation, with real output. (#123)
