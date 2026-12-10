@@ -331,6 +331,7 @@ def _parse_counts(
         snippet=" | ".join(f"{k}: {v}" for k, v in res.items() if v),
         source=SOURCE, engines=[SOURCE], index_origin=["n/a"],
         meta={"total_awards": total, "total_matches": total, "by_type": res, "search_mode": mode,
+              "is_count": True,
               "dollar_total_note": ("This endpoint counts AWARDS, not dollars. For a "
                                     "dollar total use --sum, which pages the award list "
                                     "and adds Award Amount -- and report it as a floor if "
@@ -825,12 +826,24 @@ def _parse_awards(data, query: str, page: int, store) -> list[Result]:
                 "NOT an absence. Page 1 answers whether any awards match.")
         return rows
 
+    has_next = bool(pm.get("hasNext"))
     out = []
     for r in rows:
         aid = r.get("Award ID") or ""
         internal = r.get("internal_id")
         rid = f"{SOURCE}:{internal or aid}"
         store.try_put_record(rid, SOURCE, query, r)
+        meta = {"record_id": rid, "award_id": aid,
+                "recipient": r.get("Recipient Name"),
+                "amount": r.get("Award Amount"), "outlays": r.get("Total Outlays"),
+                "agency": r.get("Awarding Agency"), "sub_agency": r.get("Awarding Sub Agency"),
+                "award_type": r.get("Contract Award Type"),
+                "start": r.get("Start Date"), "end": r.get("End Date"),
+                "description": r.get("Description"),
+                "page": page, "has_next_page": has_next,
+                "more_available": has_next,
+                "page_note": ("USAspending paginates without a total; call "
+                              "`usaspending --count` for the real figure.")}
         out.append(Result(
             url=(f"https://www.usaspending.gov/award/{internal}" if internal
                  else f"https://www.usaspending.gov/search?keywords={aid}"),
@@ -840,17 +853,7 @@ def _parse_awards(data, query: str, page: int, store) -> list[Result]:
                 r.get("Awarding Agency"), r.get("Contract Award Type"),
                 f"{r.get('Start Date','')}→{r.get('End Date','')}") if x),
             source=SOURCE, engines=[SOURCE], index_origin=["n/a"],
-            meta={"record_id": rid, "award_id": aid,
-                  "recipient": r.get("Recipient Name"),
-                  "amount": r.get("Award Amount"), "outlays": r.get("Total Outlays"),
-                  "agency": r.get("Awarding Agency"), "sub_agency": r.get("Awarding Sub Agency"),
-                  "award_type": r.get("Contract Award Type"),
-                  "start": r.get("Start Date"), "end": r.get("End Date"),
-                  "description": r.get("Description"),
-                  "page": page, "has_next_page": bool(pm.get("hasNext")),
-                  "more_available": bool(pm.get("hasNext")),
-                  "page_note": ("USAspending paginates without a total; call "
-                                "`usaspending --count` for the real figure.")},
+            meta=meta,
         ))
     return out
 

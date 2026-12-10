@@ -51,13 +51,13 @@ def find_legacy(env_var: str, leaf: str) -> Location | None:
     for var in LEGACY_ENV.get(env_var, ()):
         explicit = os.environ.get(var)
         if explicit:
-            return Location(Path(explicit), f"{var} is set (legacy evidence-search variable)",
+            return Location(Path(explicit).expanduser(), f"{var} is set (legacy evidence-search variable)",
                             True, f"{var}={explicit}")
     home = Path.home()
     for root in LEGACY_ROOTS:
         cand = home / root / leaf
         if cand.exists():
-            return Location(cand, f"no ~/.proviso/{leaf}; found legacy {cand}", True,
+            return Location(cand, f"no {home / '.proviso' / leaf}; found legacy {cand}", True,
                             str(home / root))
     return None
 
@@ -79,14 +79,14 @@ def resolve_location(env_var: str, leaf: str) -> Location:
     """
     explicit = os.environ.get(env_var)
     if explicit:
-        return Location(Path(explicit), f"{env_var} is set")
+        return Location(Path(explicit).expanduser(), f"{env_var} is set")
     current = Path.home() / ".proviso" / leaf
     if current.exists():
-        return Location(current, f"~/.proviso/{leaf} exists")
+        return Location(current, f"{current} exists")
     legacy = find_legacy(env_var, leaf)
     if legacy is not None:
         return legacy
-    return Location(current, f"no store found; ~/.proviso/{leaf} will be created")
+    return Location(current, f"no store found; {current} will be created")
 
 
 _announced: set[str] = set()
