@@ -72,19 +72,42 @@ jobs:
           name: dist
           path: dist/
 
-  publish-pypi:
+  github-release:
+    # 0.2.x ships from GitHub only (alpha, developer audience); PyPI comes later.
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/proviso-research
     permissions:
-      id-token: write
-      contents: read
+      contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Release notes from CHANGELOG
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v v="$ver" '
+            $0 ~ "^## \\[" v "\\]" {on=1; next}
+            on && /^## \[/ {exit}
+            on {print}
+          ' CHANGELOG.md > notes.md
+          test -s notes.md
+          {
+            echo "## Install"
+            echo
+            echo '```bash'
+            echo "uv tool install git+https://github.com/${GITHUB_REPOSITORY}@${GITHUB_REF_NAME}"
+            echo '```'
+            echo
+            cat notes.md
+          } > release-notes.md
+      - name: Create GitHub release with wheel and sdist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *a*|*b*|*rc*) pre="--prerelease";; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "proviso $GITHUB_REF_NAME" --notes-file release-notes.md $pre

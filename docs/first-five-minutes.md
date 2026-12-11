@@ -9,13 +9,13 @@ A search returns a typed outcome, not a bare empty list: "nothing exists",
 
 ## 1. Install
 
-The PyPI package is `proviso-research`. It installs the commands `proviso` and
-`proviso-mcp`.
+Proviso is alpha and installs from GitHub (it is not on PyPI yet). It installs
+the commands `proviso` and `proviso-mcp`.
 
 ```bash
-uv tool install proviso-research
+uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0
 # or
-pip install proviso-research
+pipx install git+https://github.com/pyrite-wiki/proviso@v0.2.0
 ```
 
 Bare `proviso` prints a start screen listing the commands below.
@@ -223,7 +223,7 @@ For an MCP client:
   "mcpServers": {
     "proviso": {
       "command": "uvx",
-      "args": ["proviso-research", "mcp"],
+      "args": ["--from", "git+https://github.com/pyrite-wiki/proviso@v0.2.0", "proviso-mcp"],
       "env": {
         "PROVISO_CONTACT_EMAIL": "<your-email>"
       }

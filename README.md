@@ -48,12 +48,12 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 New here? See the [first five minutes](docs/first-five-minutes.md) walkthrough.
 
-Install from PyPI with `uv` (recommended) or `pip` (Python `>=3.10`; zero API keys required for most sources). The PyPI distribution is **`proviso-research`** (the `proviso` name on PyPI is an unrelated project); the command it installs is `proviso`. It works as a CLI and as an MCP server for Claude Code, Codex, Cursor, and Antigravity:
+Proviso is alpha and installs straight from GitHub with `uv` (recommended) or `pipx` (Python `>=3.10`; zero API keys required for most sources). It is not on PyPI yet. It installs the commands `proviso` and `proviso-mcp`, and works as a CLI and as an MCP server for Claude Code, Codex, Cursor, and Antigravity:
 
 ```bash
-uv tool install proviso-research     # or: pipx install proviso-research / pip install proviso-research
-# development version:
-uv tool install git+https://github.com/pyrite-wiki/proviso.git
+uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0     # or: pipx install git+https://github.com/pyrite-wiki/proviso@v0.2.0
+# latest main (unreleased):
+uv tool install git+https://github.com/pyrite-wiki/proviso
 ```
 
 Run the one-time setup, check readiness, and try your first queries:
@@ -78,16 +78,16 @@ State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved f
 
 ## Agent Integration (MCP + Skills)
 
-### 1. MCP Server (`uvx proviso-research mcp` / `proviso-mcp`)
+### 1. MCP Server (`proviso-mcp`)
 
-Run `proviso` directly via `uvx` (zero manual install) or point to a global `proviso-mcp` install in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 13 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 10 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_pack_manage`, and `proviso_feedback` change local state):
+Run it straight from GitHub via `uvx` (no separate install step) or point to a `proviso-mcp` installed with `uv tool install` in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 13 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 10 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_pack_manage`, and `proviso_feedback` change local state):
 
 ```json
 {
   "mcpServers": {
     "proviso": {
       "command": "uvx",
-      "args": ["proviso-research", "mcp"],
+      "args": ["--from", "git+https://github.com/pyrite-wiki/proviso@v0.2.0", "proviso-mcp"],
       "env": {
         "PROVISO_CONTACT_EMAIL": "<your-email>"
       }
@@ -96,7 +96,7 @@ Run `proviso` directly via `uvx` (zero manual install) or point to a global `pro
 }
 ```
 
-If `proviso-research` is already installed via `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically.
+If you installed with `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically. Claude Code: `claude mcp add proviso -- uvx --from git+https://github.com/pyrite-wiki/proviso@v0.2.0 proviso-mcp`.
 
 ### 2. Install the Agent Skill (`SKILL.md` + `references/`)
 
@@ -202,7 +202,7 @@ proviso plugin check --all-optional
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `SOCRATA_APP_TOKEN`.
 - **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
-- **Optional Browser Escalation:** `pip install 'proviso-research[browser]' && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
+- **Optional Browser Escalation:** `uv tool install "proviso-research[browser] @ git+https://github.com/pyrite-wiki/proviso@v0.2.0" && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
 
 ---
 

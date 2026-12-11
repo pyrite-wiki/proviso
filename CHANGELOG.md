@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [0.2.0] - 2026-12-02
 
 ### Distribution
-- **Published on PyPI as `proviso-research`.** The `proviso` name on PyPI belongs to an unrelated project. Install with `uv tool install proviso-research` (or `pip install proviso-research`); the installed commands are unchanged (`proviso`, `proviso-mcp`), plus a `proviso-research` alias so `uvx proviso-research mcp` works in MCP client configs. The Python import name stays `proviso`.
+- **Distributed from GitHub, not PyPI, while in alpha.** Install with `uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0` (or `pipx install ...`); MCP clients can run `uvx --from git+https://github.com/pyrite-wiki/proviso@v0.2.0 proviso-mcp`. Each GitHub release attaches the built wheel and sdist. The distribution name is now `proviso-research` (the `proviso` name on PyPI belongs to an unrelated project), reserved for a later PyPI release; the commands are unchanged (`proviso`, `proviso-mcp`, plus a `proviso-research` alias) and the import name stays `proviso`.
 
 ### Dependencies
 - **Added `regex>=2023.0`.** Interruptible regex matcher for time-bounded agent-supplied grep patterns (`extract --grep` and CourtListener docket `grep`). (#103)
