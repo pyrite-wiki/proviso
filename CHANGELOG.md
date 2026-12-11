@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-02
+## [0.2.0] - 2026-12-10
 
 ### Distribution
 - **Distributed from GitHub, not PyPI, while in alpha.** Install with `uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0` (or `pipx install ...`); MCP clients can run `uvx --from git+https://github.com/pyrite-wiki/proviso@v0.2.0 proviso-mcp`. Each GitHub release attaches the built wheel and sdist. The distribution name is now `proviso-research` (the `proviso` name on PyPI belongs to an unrelated project), reserved for a later PyPI release; the commands are unchanged (`proviso`, `proviso-mcp`, plus a `proviso-research` alias) and the import name stays `proviso`.
