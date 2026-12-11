@@ -5,7 +5,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 
-__version__ = "0.1.0a2"
+__version__ = "0.2.0"
 
 
 def build_commit() -> str | None:
@@ -44,7 +44,11 @@ def build_commit() -> str | None:
         pass
 
     try:
-        raw = importlib.metadata.distribution("proviso").read_text("direct_url.json")
+        try:
+            dist = importlib.metadata.distribution("proviso-research")
+        except importlib.metadata.PackageNotFoundError:
+            dist = importlib.metadata.distribution("proviso")  # pre-0.2.0 dev installs
+        raw = dist.read_text("direct_url.json")
         if raw:
             info = json.loads(raw)
             cid = (info.get("vcs_info") or {}).get("commit_id")
