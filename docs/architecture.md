@@ -51,3 +51,7 @@ All runtime state shares one SQLite database (`~/.proviso/store.db` or `$PROVISO
 
 - **Public-Records Boundary (`core/browser.py`):** Playwright / optional CDP (`PROVISO_BROWSER_CDP`) runs for hosts in `ALLOWED_HOSTS` (plus operator-justified entries in `~/.proviso/allowed_hosts.json`), and attaches `route("**/*", ...)` to block private-IP and `file://` subrequests; a DNS failure in that guard denies the request. The single exception to the allow-list is `extract` rendering an ungated JS-only page through a configured CDP backend (`allow_ungated_js`, #26), which keeps the private-URL check and the route guard. CDP calls always use a fresh context, never `browser.contexts[0]`.
 - **Gate Queue (`core/gates.py`, `core/gateui.py`):** Persistent interactive CAPTCHAs park as `AwaitingHuman` with a `resume_token` resolved manually in `proviso gate ui` (localhost-only UI) or `gate resume` / `gate cancel`.
+
+## 5. Downstream Evidence & Artifact Contract
+
+Downstream knowledge bases and verification engines (such as `fes2`) consume Proviso JSON outcomes and `$PROVISO_ARCHIVE` via the normative schema in [docs/evidence-contract.md](evidence-contract.md).

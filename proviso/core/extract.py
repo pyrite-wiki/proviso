@@ -1275,13 +1275,16 @@ def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, An
     on a successfully read document, otherwise `"Hit"`), keeping every existing extract
     field unchanged after it.
     """
+    from .results import Coverage
+
     payload = res["payload"]
     stats = res["stats"]
     archived = res.get("archived")
+    sha = str(res.get("raw_sha256") or "")
+    cov = Coverage(queried=["extract"], responsive=["extract"], indexes=["extract"]).to_dict()
     if res.get("grep_absence"):
         pats = list(res.get("grep_patterns") or [])
         pats_desc = ", ".join(repr(p) for p in pats)
-        sha = str(res.get("raw_sha256") or "")
         sha_part = f" (sha256 {sha})" if sha else ""
         pdf_prov = res.get("pdf_provenance") or {}
         caveats = (
@@ -1292,6 +1295,8 @@ def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, An
         out: dict[str, Any] = {
             "outcome": "VerifiedAbsence",
             "target": target,
+            "coverage": cov,
+            **({"raw_sha256": sha} if sha else {}),
             "searched": f"these grep patterns ({pats_desc}) in this document{sha_part}",
             "asked": [
                 {
@@ -1311,6 +1316,8 @@ def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, An
         out = {
             "outcome": "Hit",
             "target": target,
+            "coverage": cov,
+            **({"raw_sha256": sha} if sha else {}),
             **payload,
             "savings": stats,
         }

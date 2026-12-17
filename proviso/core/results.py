@@ -117,6 +117,12 @@ class Coverage:
             parts.append(f"{self.cache_hits} cached{age}")
         return " | ".join(parts)
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize coverage fields plus the derived `is_clean` invariant."""
+        out = asdict(self)
+        out["is_clean"] = self.is_clean
+        return out
+
 
 @dataclass
 class Result:
@@ -209,6 +215,8 @@ class Outcome:
         if "query" in raw:
             out["query"] = raw.pop("query")
         out.update(raw)
+        if "coverage" in out:
+            out["coverage"] = self.coverage.to_dict()
         return out
 
 
@@ -296,7 +304,7 @@ class Hit(Outcome):
             out["next"] = nxt
         if counts_citable is not None:
             out["counts_citable"] = counts_citable
-        out["coverage"] = asdict(self.coverage)
+        out["coverage"] = self.coverage.to_dict()
         out["results"] = [r.to_dict(verbose=verbose) for r in self.results]
         out["probes"] = [p.to_dict(verbose=verbose) for p in self.probes]
         if self.not_searched:
@@ -434,7 +442,7 @@ class VerifiedAbsence(Outcome):
         return {
             "outcome": type(self).__name__,
             "query": self.query,
-            "coverage": asdict(self.coverage),
+            "coverage": self.coverage.to_dict(),
             "searched": self.searched,
             "probes": [p.to_dict(verbose=verbose) for p in self.probes],
             "not_searched": list(self.not_searched),
