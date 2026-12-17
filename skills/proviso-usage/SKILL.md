@@ -92,7 +92,9 @@ See [references/sources.md](references/sources.md) for per-source syntax, traps,
 
 ### 3. Rate Limits & Global Flags
 
-- `--json`, `--no-wait`, `--wait`, and `--wait-max SECONDS` work before or after the subcommand.
+- `--json`, `--exit-zero`, `--out <path>`, `--no-wait`, `--wait`, and `--wait-max SECONDS` work before or after the subcommand.
+- **Agent-shell exit codes (`--exit-zero` / `PROVISO_EXIT_ZERO=1`):** Harnesses whose `bash` tool flags any non-zero exit as an error (such as Pi) or `set -o pipefail` pipelines can pass `--exit-zero` (or set `PROVISO_EXIT_ZERO=1`) so valid typed outcomes (`10`–`15`) exit `0`—since `"outcome"` / `== Outcome ==` is already explicit in output—while real tool/usage errors (`<10`: `1`, `2`, `3`, `70`) remain non-zero.
+- **Compact stdout + untouched JSON artifact (`--out <path>`):** Pass `--out /tmp/result.json` to write the full JSON outcome envelope atomically to disk while keeping compact human summary on stdout (preventing 50 KB / 2,000-line bash tail-truncation and enabling one-line KB handoffs such as `proviso sec '"NoSuchCo"' --exit-zero --out /tmp/sec.json`).
 - Per-source politeness spacing (0.5–2s min-interval) is absorbed automatically by the CLI (pass `--no-wait` to return `RateLimited` immediately instead); use `--wait-max N` for multi-agent contention on a shared budget (`~/.proviso/store.db`).
 - Over MCP (`proviso_search`, `proviso_investigate`, `proviso_extract`), politeness spacing (`wait_max_s=5.0`) is enabled automatically. On `RateLimited`, inspect `$CS limits` rather than polling in a tight loop.
 
@@ -126,7 +128,7 @@ $CS extract <url-or-file> --text --no-truncate  # disable terminal cap
 ## Walls, 404s, Public-Records Browser Tier & Scope Limits
 
 - **Allow-listed browser tier (`$CS hosts`):** Only state/county public-records portals and configured allow-listed hosts can use `browser` or `extract --browser`. If blocked on a non-allow-listed commercial/publisher domain (or behind Cloudflare/paywall), record the `AccessBlocker` and stop on that source — never bypass walls.
-- **Human gates:** When an allow-listed host triggers a human challenge, `AwaitingHuman` returns a `resume_token`. Clear gates manually in `$CS gate ui`, list via `$CS gate list --state all`, inspect via `$CS gate get <token>`, resume from saved HTML with `$CS gate resume <token> --file <saved.html>` (parses + warms cache automatically), or dismiss stale gates via `$CS gate cancel <token>`.
+- **Human gates:** When an allow-listed host triggers a human challenge, `AwaitingHuman` returns a `resume_token`. Clear gates manually in `$CS gate ui`, list via `$CS gate list --state all`, inspect via `$CS gate get <token>`, resume from saved HTML with `$CS gate resume <token> --file <saved.html>` (parses + warms cache automatically), or dismiss stale gates via `$CS gate cancel <token>`. In interactive TUI coding agents (like Pi), **do not** run blocking `$CS gate ui` inside `bash`; print the `resume_token` and exact `proviso gate ui` / `proviso gate review <token>` command for the human to run in a separate terminal pane, then resume via `--resume-token <token>`.
 - **HTTP 404:** Usually `AccessBlocker` (`wrong path` vs upstream outage) unless a source explicitly declares 404 as absence (`fedreg`, `samgov` detail, `nonprofit` EIN, `openfda`). Never report a generic 404 as non-existence.
 - **Out of scope:** Publication-coverage volume counts ("how many articles has Site X ever published about Y") are outside this tool's epistemic contract — never extrapolate site search totals into a census.
 

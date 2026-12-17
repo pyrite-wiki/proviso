@@ -8,10 +8,13 @@ from __future__ import annotations
 import argparse
 import contextvars
 import json
+import os
 import re
 import sys
+import tempfile
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from . import version_banner
@@ -40,6 +43,60 @@ EXIT_BY_OUTCOME = {
     Held: EXIT_HELD,
 }
 EXIT_BY_OUTCOME_NAME = {cls.__name__: code for cls, code in EXIT_BY_OUTCOME.items()}
+OUTCOME_EXIT_CODES = frozenset(EXIT_BY_OUTCOME.values())
+_CLI_OUT_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_CLI_OUT_PATH", default=None
+)
+
+
+class _OutWriteError(Exception):
+    """Raised when writing --out <path> fails."""
+
+
+def _env_truthy(name: str) -> bool:
+    """Return True when env var `name` is set to a truthy toggle (1/true/yes/on)."""
+    from .core.env import env_get
+
+    val = env_get(name)
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _finalize_exit_code(rc: int, *, exit_zero: bool) -> int:
+    """Map typed outcome codes (10-15) to 0 when `exit_zero` is enabled; never mask errors."""
+    if exit_zero and rc in OUTCOME_EXIT_CODES:
+        return 0
+    return rc
+
+
+def _write_json_out(payload: Any, out_path: str | None) -> None:
+    """Atomically write `payload` as formatted JSON to `out_path`."""
+    if not out_path:
+        return
+    dest = Path(out_path).expanduser()
+    rendered = json.dumps(payload, indent=2, default=str) + "\n"
+    tmp_path: str | None = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".proviso-out-", suffix=".tmp", dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, dest)
+        tmp_path = None
+    except OSError as exc:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        print(f"proviso: --out {out_path!r}: {exc}", file=sys.stderr)
+        raise _OutWriteError(str(exc)) from exc
 
 
 def _asked_strings(outcome) -> list[str]:
@@ -154,18 +211,30 @@ def _next_page_number(outcome: Hit) -> int | None:
     return page_num + 1
 
 
-def _emit(outcome, as_json: bool, limit: int | None = None, *, verbose: bool = False) -> int:
-    """Print, and return an exit code that encodes the OUTCOME TYPE."""
+def _emit(
+    outcome,
+    as_json: bool,
+    limit: int | None = None,
+    *,
+    verbose: bool = False,
+    out_path: str | None = None,
+) -> int:
+    """Print, optionally write `--out` JSON, and return an exit code encoding OUTCOME TYPE."""
     trimmed_from: int | None = None
     if limit is not None and isinstance(outcome, Hit) and limit < len(outcome.results):
         trimmed_from = len(outcome.results)
         outcome = replace(outcome, results=list(outcome.results[:limit]))
-    if as_json:
+    dest = out_path if out_path is not None else _CLI_OUT_PATH.get()
+    payload: dict[str, Any] | None = None
+    if as_json or dest:
         payload = outcome.to_dict(verbose=verbose)
         if trimmed_from is not None:
             payload["trimmed"] = {"shown": len(outcome.results), "fetched": trimmed_from}
             if payload.get("total_matches") is None:
                 payload["corpus_total_reported"] = False
+    if dest and payload is not None:
+        _write_json_out(payload, dest)
+    if as_json and payload is not None:
         print(json.dumps(payload, indent=2, default=str))
     else:
         kind = type(outcome).__name__
@@ -882,6 +951,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     p._source_commands = set()
     p.add_argument("--version", action="version", version=version_banner("%(prog)s"))
     p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--exit-zero", dest="exit_zero", action="store_true",
+                   help="exit 0 for valid typed outcomes (10-15) instead of outcome-encoded exit codes; "
+                        "tool/usage errors still exit non-zero (also via PROVISO_EXIT_ZERO=1)")
+    p.add_argument("--out", metavar="PATH", default=None,
+                   help="write the full JSON outcome envelope to PATH while keeping normal stdout "
+                        "(compact summary unless --json is also set)")
     p.add_argument("--verbose", action="store_true",
                    help="with --json, include full probes, default Result fields, and up to 10 CourtListener recap_documents")
     p.add_argument("--no-cache", action="store_true")
@@ -975,7 +1050,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     sk = sub.add_parser("skill", help="install the bundled proviso usage skill for coding agents")
     sks = sk.add_subparsers(dest="skill_cmd", required=True)
     ski = sks.add_parser("install", help="copy SKILL.md and references to an agent skill directory")
-    ski.add_argument("--target", choices=["claude", "codex", "cursor", "antigravity"], default="claude",
+    ski.add_argument("--target", choices=["claude", "codex", "cursor", "antigravity", "pi"], default="claude",
                      help="agent client skill directory preset (default: claude)")
     ski.add_argument("--dir", dest="target_dir", help="custom destination skill folder (overrides --target)")
     ski.add_argument("--force", action="store_true", help="overwrite existing installed skill files")
@@ -1249,17 +1324,17 @@ def main(argv=None) -> int:
     _hoisted: list[str] = []
     _rest: list[str] = []
     _idx = 0
-    _VALUE_FLAGS = _collect_value_flags(p) - {"--wait-max"}
+    _VALUE_FLAGS = _collect_value_flags(p) - {"--wait-max", "--out"}
     while _idx < len(_head):
         _tok = _head[_idx]
-        if _tok in ("--json", "--verbose", "--no-cache", "--wait", "--no-wait"):
+        if _tok in ("--json", "--verbose", "--no-cache", "--wait", "--no-wait", "--exit-zero"):
             if _tok not in _hoisted:
                 _hoisted.append(_tok)
             _idx += 1
-        elif _tok == "--wait-max" and _idx + 1 < len(_head):
+        elif _tok in ("--wait-max", "--out") and _idx + 1 < len(_head):
             _hoisted.extend([_tok, _head[_idx + 1]])
             _idx += 2
-        elif _tok.startswith("--wait-max="):
+        elif _tok.startswith(("--wait-max=", "--out=")):
             _hoisted.append(_tok)
             _idx += 1
         elif _tok in _VALUE_FLAGS and _idx + 1 < len(_head):
@@ -1309,6 +1384,18 @@ def main(argv=None) -> int:
     finally:
         _CLI_JSON_ERRORS.reset(_json_err_tok)
 
+    exit_zero = bool(getattr(a, "exit_zero", False) or _env_truthy("PROVISO_EXIT_ZERO"))
+    _out_tok = _CLI_OUT_PATH.set(getattr(a, "out", None))
+    try:
+        rc = _dispatch_parsed(a, _dynamic_plugins)
+    except _OutWriteError:
+        return EXIT_USAGE
+    finally:
+        _CLI_OUT_PATH.reset(_out_tok)
+    return _finalize_exit_code(rc, exit_zero=exit_zero)
+
+
+def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
     if a.cmd == "feedback":
         # Before `Store()` below: logging friction must not open or create a store.
         from .core import feedback as _feedback
@@ -1559,6 +1646,7 @@ def main(argv=None) -> int:
                 "codex": _SkillPath.home() / ".codex" / "skills" / "proviso-usage",
                 "cursor": _SkillPath.home() / ".cursor" / "skills" / "proviso-usage",
                 "antigravity": _SkillPath.home() / ".gemini" / "antigravity" / "skills" / "proviso-usage",
+                "pi": _SkillPath.home() / ".pi" / "agent" / "skills" / "proviso-usage",
             }
             dest_dir = _SkillPath(a.target_dir).expanduser() if a.target_dir else target_map[a.target]
             if (dest_dir / "SKILL.md").exists() and not a.force:
@@ -1643,10 +1731,15 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             include_cold_bulk=bool(a.include_cold_bulk),
             verbose=bool(getattr(a, "verbose", False)),
         )
-        if a.json:
+        if a.json or a.out:
             payload = report if getattr(a, "full", False) else _inv.compact_investigation_report(
                 report, verbose=bool(getattr(a, "verbose", False)))
-            print(json.dumps(payload, indent=2, default=str))
+            if a.out:
+                _write_json_out(payload, a.out)
+            if a.json:
+                print(json.dumps(payload, indent=2, default=str))
+            else:
+                print(_inv.format_investigation_report(report))
         else:
             print(_inv.format_investigation_report(report))
         summary_outcome, _ = _inv.ensure_investigation_outcome(report)
@@ -2080,8 +2173,11 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         _render_backend = res["render_backend"]
         _visible = res["visible"]
         stats = res["stats"]
-        if a.json:
+        if a.json or a.out:
             out_j = _x.build_extract_json_payload(a.target, res)
+            if a.out:
+                _write_json_out(out_j, a.out)
+        if a.json:
             print(json.dumps(out_j, indent=2, default=str))
         else:
             print(f"== Extract == {a.target}")

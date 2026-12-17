@@ -1,0 +1,22 @@
+{
+  "name": "proviso-pi",
+  "version": "0.2.0",
+  "description": "Verifiable primary-record search, verbatim document extraction, and typed epistemic outcomes for the Pi coding agent",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pyrite-wiki/proviso.git"
+  },
+  "keywords": [
+    "pi-package",
+    "proviso",
+    "research",
+    "provenance"
+  ],
+  "private": true,
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  }
+}

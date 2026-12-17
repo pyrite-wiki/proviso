@@ -107,7 +107,10 @@ proviso skill install --target claude
 proviso skill install --target codex
 proviso skill install --target cursor
 proviso skill install --target antigravity
+proviso skill install --target pi
 ```
+
+For Pi (`pi.dev`), you can also install the skill directly as a zero-dependency Pi package via `pi install git:github.com/pyrite-wiki/proviso`.
 
 ---
 
@@ -128,6 +131,8 @@ Shell callers branch directly on exit code without parsing output:
 | Tool error | `< 10` | `1` exception, `2` usage error, `3` no local record, `70` internal error |
 
 `extract` and `investigate` follow the same exit codes (`extract` exits `10` with `"outcome": "Hit"` on success or `11` with `"outcome": "VerifiedAbsence"` when `--grep` finds no match in a read document; `investigate` exits with its top-level summary outcome).
+
+For agent `bash` harnesses (like Pi) or `set -o pipefail` pipelines where non-zero outcome exits (`10`–`15`) would be misread as command failures, pass `--exit-zero` (or set `PROVISO_EXIT_ZERO=1`) to exit `0` on valid typed outcomes while keeping tool/usage errors (`< 10`) non-zero. Pass `--out <path>` to write the untouched JSON envelope to a file while keeping a compact human summary on stdout.
 
 ---
 

@@ -207,7 +207,13 @@ Because `proviso` encodes empirical outcomes in exit codes (`10` = `Hit`, `11` =
 proviso sec '"NoSuchCo"' --json | fes meta sweep c-1 --from-proviso -
 ```
 
-Instead, capture stdout and check the exit code explicitly:
+Instead, either use `--exit-zero` (or `PROVISO_EXIT_ZERO=1`) with `--out <path>`—which exits `0` on valid typed outcomes (`10`–`15`) while keeping `< 10` tool errors non-zero and writing the untouched JSON envelope to disk alongside compact stdout:
+
+```bash
+proviso sec '"NoSuchCo"' --exit-zero --out /tmp/sec.json && fes meta sweep c-1 --from-proviso /tmp/sec.json
+```
+
+Or, when preserving strict `10`–`15` exit codes, capture stdout and check `$?` explicitly:
 
 ```bash
 tmp=$(mktemp)
