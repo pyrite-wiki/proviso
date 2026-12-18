@@ -47,10 +47,78 @@ OUTCOME_EXIT_CODES = frozenset(EXIT_BY_OUTCOME.values())
 _CLI_OUT_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "_CLI_OUT_PATH", default=None
 )
+_CLI_OUT_ERRORS: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_CLI_OUT_ERRORS", default=None
+)
 
 
 class _OutWriteError(Exception):
     """Raised when writing --out <path> fails."""
+
+
+def _extract_out_from_args(raw_args: list[str]) -> str | None:
+    """Return the `--out` path from raw CLI tokens before `--`, if present."""
+    head = raw_args[: raw_args.index("--")] if "--" in raw_args else raw_args
+    out_val: str | None = None
+    i = 0
+    while i < len(head):
+        tok = head[i]
+        if tok == "--out" and i + 1 < len(head):
+            out_val = head[i + 1]
+            i += 2
+        elif tok.startswith("--out="):
+            out_val = tok.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+    return out_val or None
+
+
+def _emit_cli_error(
+    message: str,
+    *,
+    exit_code: int = EXIT_USAGE,
+    as_json: bool = False,
+    out_path: str | None = None,
+    outcome: str | None = None,
+    mechanism: str | None = None,
+    did_you_mean: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> int:
+    """Emit a canonical CLI error (JSON envelope under --json/--out, stderr otherwise)."""
+    dest = out_path if out_path is not None else _CLI_OUT_PATH.get()
+    if outcome is None:
+        if exit_code == EXIT_NO_LOCAL_DATA:
+            outcome = "NoLocalData"
+        elif exit_code == EXIT_INTERNAL_ERROR:
+            outcome = "InternalError"
+        else:
+            outcome = "UsageError"
+    if mechanism is None:
+        if exit_code == EXIT_NO_LOCAL_DATA:
+            mechanism = "no-local-data"
+        elif exit_code == EXIT_INTERNAL_ERROR:
+            mechanism = "internal-error"
+        else:
+            mechanism = Blocker.USAGE_ERROR.value
+    payload: dict[str, Any] = {
+        "outcome": outcome,
+        "mechanism": mechanism,
+        "message": message,
+        "error": message,
+        "exit_code": exit_code,
+    }
+    if did_you_mean is not None:
+        payload["did_you_mean"] = did_you_mean
+    if extra:
+        payload.update(extra)
+    if dest:
+        _write_json_out(payload, dest)
+    if as_json:
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        print(message, file=sys.stderr)
+    return exit_code
 
 
 def _env_truthy(name: str) -> bool:
@@ -491,8 +559,13 @@ def _cli_preflight(a: Any) -> int | None:
     options = {k: v for k, v in vars(a).items() if k not in ("cmd", "query")}
     blocker = validate_source_options(cmd, query, options)
     if blocker is not None:
-        if getattr(a, "json", False):
-            return _emit(blocker, True, verbose=bool(getattr(a, "verbose", False)))
+        if getattr(a, "json", False) or getattr(a, "out", None) or _CLI_OUT_PATH.get():
+            return _emit(
+                blocker,
+                bool(getattr(a, "json", False)),
+                verbose=bool(getattr(a, "verbose", False)),
+                out_path=getattr(a, "out", None),
+            )
         print(blocker.detail, file=sys.stderr)
         return EXIT_USAGE
     return None
@@ -798,13 +871,20 @@ class _ProvisoArgumentParser(argparse.ArgumentParser):
             or ("--json" in head)
             or bool(getattr(namespace, "json", False))
         )
+        out_active = (
+            _CLI_OUT_ERRORS.get()
+            or _extract_out_from_args(head)
+            or getattr(namespace, "out", None)
+        )
         self._last_namespace = None
         token = _CLI_JSON_ERRORS.set(json_active)
+        out_tok = _CLI_OUT_ERRORS.set(out_active)
         try:
             ns, extras = super().parse_known_args(args, namespace)
             self._last_namespace = ns
             return ns, extras
         finally:
+            _CLI_OUT_ERRORS.reset(out_tok)
             _CLI_JSON_ERRORS.reset(token)
 
     def error(self, message: str) -> None:
@@ -925,14 +1005,24 @@ class _ProvisoArgumentParser(argparse.ArgumentParser):
                 if did_you_mean:
                     clean_msg = f"{message}. Did you mean: {', '.join(did_you_mean)}?"
 
-        if json_mode:
-            print(json.dumps({
+        out_path = _CLI_OUT_ERRORS.get() or _CLI_OUT_PATH.get()
+        if json_mode or out_path:
+            err_payload = {
                 "outcome": "UsageError",
                 "mechanism": Blocker.USAGE_ERROR.value,
                 "message": clean_msg,
+                "error": clean_msg,
+                "exit_code": EXIT_USAGE,
                 "did_you_mean": did_you_mean,
-            }, indent=2))
-            self.exit(EXIT_USAGE)
+            }
+            if out_path:
+                try:
+                    _write_json_out(err_payload, out_path)
+                except _OutWriteError:
+                    self.exit(EXIT_USAGE)
+            if json_mode:
+                print(json.dumps(err_payload, indent=2))
+                self.exit(EXIT_USAGE)
 
         self.print_usage(sys.stderr)
         if is_subcommand_error:
@@ -1094,7 +1184,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     ex.add_argument("--text", action="store_true", help="readable text, chrome stripped")
     ex.add_argument("--max-chars", type=int, default=None,
                     help="max text characters (0 for unlimited; default: 12000 in terminal, "
-                         "unlimited with --json; MCP proviso_extract defaults to 12000 to protect the context window)")
+                         "unlimited with --json or --out; MCP proviso_extract defaults to 12000 to protect the context window)")
     ex.add_argument("--no-truncate", action="store_true",
                     help="print full extracted text in terminal without display truncation (alias for --max-chars 0)")
     ex.add_argument("--browser", action="store_true", help="fetch via browser tier")
@@ -1359,19 +1449,24 @@ def main(argv=None) -> int:
                     f"{_rest[0]!r} belongs to the optional {pack!r} source pack, which is currently disabled. "
                     f"Enable it with `proviso plugin enable {pack}` (or set PROVISO_ENABLED_PACKS={pack})."
                 )
-                if "--json" in _hoisted:
-                    print(json.dumps({
-                        "error": msg,
-                        "source": disabled["name"],
-                        "pack": pack,
-                        "disabled": True,
-                        "enable_cmd": f"proviso plugin enable {pack}",
-                        "env_override": f"PROVISO_ENABLED_PACKS={pack}",
-                    }, indent=2))
-                else:
-                    print(msg, file=sys.stderr)
-                return EXIT_USAGE
+                try:
+                    return _emit_cli_error(
+                        msg,
+                        exit_code=EXIT_USAGE,
+                        as_json=("--json" in _hoisted),
+                        out_path=_extract_out_from_args(_hoisted),
+                        extra={
+                            "source": disabled["name"],
+                            "pack": pack,
+                            "disabled": True,
+                            "enable_cmd": f"proviso plugin enable {pack}",
+                            "env_override": f"PROVISO_ENABLED_PACKS={pack}",
+                        },
+                    )
+                except _OutWriteError:
+                    return EXIT_USAGE
     _json_err_tok = _CLI_JSON_ERRORS.set("--json" in _head)
+    _out_err_tok = _CLI_OUT_ERRORS.set(_extract_out_from_args(_head))
     try:
         a = p.parse_args(_argv)
         from .core.env import resolve_flag_aliases
@@ -1384,6 +1479,7 @@ def main(argv=None) -> int:
         if getattr(a, "cmd", None) == "extract" and a.max_chars is not None and a.max_chars < 0:
             p.error("--max-chars must be 0 or more")
     finally:
+        _CLI_OUT_ERRORS.reset(_out_err_tok)
         _CLI_JSON_ERRORS.reset(_json_err_tok)
 
     exit_zero = bool(getattr(a, "exit_zero", False) or _env_truthy("PROVISO_EXIT_ZERO"))
@@ -1405,14 +1501,19 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
         try:
             res = _feedback.append_entry(text, a.severity)
         except (ValueError, OSError) as e:
-            print(f"feedback: {e}", file=sys.stderr)
-            return EXIT_USAGE
+            return _emit_cli_error(f"feedback: {e}", exit_code=EXIT_USAGE, as_json=a.json, out_path=a.out)
         if res["tracked"]:
             print(f"feedback: {res['path']} is in a git checkout and not ignored; raw notes may "
                   "name your task and local paths. Ignore it or set PROVISO_FEEDBACK.",
                   file=sys.stderr)
-        if a.json:
-            print(json.dumps({"path": res["path"], "created": res["created"]}, indent=2))
+        if a.json or a.out:
+            fb_payload = {"path": res["path"], "created": res["created"]}
+            if a.out:
+                _write_json_out(fb_payload, a.out)
+            if a.json:
+                print(json.dumps(fb_payload, indent=2))
+            else:
+                print(f"Appended to {res['path']}")
         else:
             print(f"Appended to {res['path']}")
         return 0
@@ -1458,10 +1559,15 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
             try:
                 p_cfg, vals = _cfg.set_config_value(a.key, a.value)
             except (ValueError, OSError) as e:
-                print(f"config set: {e}", file=sys.stderr)
-                return EXIT_USAGE
-            if a.json:
-                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+                return _emit_cli_error(f"config set: {e}", exit_code=EXIT_USAGE, as_json=a.json, out_path=a.out)
+            if a.json or a.out:
+                cfg_payload = {"path": str(p_cfg), "values": vals}
+                if a.out:
+                    _write_json_out(cfg_payload, a.out)
+                if a.json:
+                    print(json.dumps(cfg_payload, indent=2))
+                else:
+                    print(f"Updated {p_cfg}: {a.key} -> {vals}")
             else:
                 print(f"Updated {p_cfg}: {a.key} -> {vals}")
             return 0
@@ -1469,10 +1575,15 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
             try:
                 p_cfg, vals = _cfg.unset_config_value(a.key)
             except (ValueError, OSError) as e:
-                print(f"config unset: {e}", file=sys.stderr)
-                return EXIT_USAGE
-            if a.json:
-                print(json.dumps({"path": str(p_cfg), "values": vals}, indent=2))
+                return _emit_cli_error(f"config unset: {e}", exit_code=EXIT_USAGE, as_json=a.json, out_path=a.out)
+            if a.json or a.out:
+                cfg_payload = {"path": str(p_cfg), "values": vals}
+                if a.out:
+                    _write_json_out(cfg_payload, a.out)
+                if a.json:
+                    print(json.dumps(cfg_payload, indent=2))
+                else:
+                    print(f"Updated {p_cfg}: unset {a.key}")
             else:
                 print(f"Updated {p_cfg}: unset {a.key}")
             return 0
@@ -1515,6 +1626,7 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
                 print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
             return 0
         if a.source:
+            from .core.investigate import _close_matches
             from .core.registry import disabled_optional_plugin
 
             spec = get_spec(a.source)
@@ -1526,35 +1638,60 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
                         f"sources: {a.source!r} is in the optional {pack!r} pack (disabled). "
                         f"Enable it with `proviso plugin enable {pack}` (or set PROVISO_ENABLED_PACKS={pack})."
                     )
-                    if a.json:
-                        print(json.dumps({
-                            "error": msg,
+                    return _emit_cli_error(
+                        msg,
+                        exit_code=EXIT_USAGE,
+                        as_json=a.json,
+                        out_path=a.out,
+                        extra={
                             "source": disabled["name"],
                             "pack": pack,
                             "disabled": True,
                             "enable_cmd": f"proviso plugin enable {pack}",
                             "env_override": f"PROVISO_ENABLED_PACKS={pack}",
-                        }, indent=2))
-                    else:
-                        print(msg, file=sys.stderr)
-                    return EXIT_USAGE
-                known = ", ".join(s.name for s in all_specs())
-                print(f"sources: unknown source {a.source!r} (known: {known})", file=sys.stderr)
-                return EXIT_USAGE
+                        },
+                    )
+                known_list = [s.name for s in all_specs()]
+                known = ", ".join(known_list)
+                all_cand = [s.name for s in all_specs(include_optional=True)]
+                suggestions = _close_matches(a.source, all_cand)
+                msg = f"sources: unknown source {a.source!r} (known: {known})"
+                if suggestions:
+                    msg += f". Did you mean: {', '.join(suggestions)}?"
+                return _emit_cli_error(
+                    msg,
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    did_you_mean=suggestions,
+                    extra={"source": a.source},
+                )
             specs = [spec]
         else:
             if a.pack and a.pack.strip().lower() not in known_packs():
-                valid = ", ".join(sorted(known_packs()))
-                print(f"sources: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
-                return EXIT_USAGE
+                from .core.investigate import _close_matches
+                valid_list = sorted(known_packs())
+                valid = ", ".join(valid_list)
+                suggestions = _close_matches(a.pack, valid_list)
+                return _emit_cli_error(
+                    f"sources: unknown pack {a.pack!r} (valid: {valid})",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    did_you_mean=suggestions,
+                    extra={"pack": a.pack},
+                )
             specs = all_specs(pack=a.pack)
-        if a.json:
+        if a.json or a.out:
             if a.brief:
                 payload = specs[0].to_brief_dict() if a.source else [s.to_brief_dict() for s in specs]
             else:
                 payload = specs[0].to_dict() if a.source else [s.to_dict() for s in specs]
-            print(json.dumps(payload, indent=2))
-            return 0
+            if a.out:
+                _write_json_out(payload, a.out)
+            if a.json:
+                print(json.dumps(payload, indent=2))
+                return 0
         if a.brief:
             from .core.bulk import inspect_bulk_status
             print("== Registered sources (brief index) ==\n")
@@ -1580,9 +1717,15 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
         try:
             rep = _migrate.migrate(Path(a.to) if a.to else None, dry_run=a.dry_run)
         except _migrate.MigrationError as e:
-            print(f"store migrate: {e}", file=sys.stderr)
-            return EXIT_NO_LOCAL_DATA if e.code == "no-legacy" else (
+            rc = EXIT_NO_LOCAL_DATA if e.code == "no-legacy" else (
                 EXIT_USAGE if e.code == "target-exists" else EXIT_INTERNAL_ERROR)
+            return _emit_cli_error(
+                f"store migrate: {e}",
+                exit_code=rc,
+                as_json=a.json,
+                out_path=a.out,
+                extra={"code": e.code},
+            )
         if a.json:
             print(json.dumps(rep, indent=2))
         else:
@@ -1640,8 +1783,12 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
 
             src_dir = skill_asset_dir()
             if not (src_dir / "SKILL.md").is_file():
-                print("skill install: bundled proviso-usage skill not found", file=sys.stderr)
-                return EXIT_INTERNAL_ERROR
+                return _emit_cli_error(
+                    "skill install: bundled proviso-usage skill not found",
+                    exit_code=EXIT_INTERNAL_ERROR,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
 
             target_map = {
                 "claude": _SkillPath.home() / ".claude" / "skills" / "proviso-usage",
@@ -1652,11 +1799,13 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
             }
             dest_dir = _SkillPath(a.target_dir).expanduser() if a.target_dir else target_map[a.target]
             if (dest_dir / "SKILL.md").exists() and not a.force:
-                print(
+                return _emit_cli_error(
                     f"skill install: {dest_dir} already contains SKILL.md (re-run with --force to overwrite)",
-                    file=sys.stderr,
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"destination": str(dest_dir)},
                 )
-                return EXIT_USAGE
 
             dest_dir.mkdir(parents=True, exist_ok=True)
             copied: list[str] = []
@@ -1692,8 +1841,12 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
             try:
                 call_args = json.loads(a.args or "{}")
             except json.JSONDecodeError as e:
-                print(f"mcp --args: invalid JSON: {e}", file=sys.stderr)
-                return EXIT_USAGE
+                return _emit_cli_error(
+                    f"mcp --args: invalid JSON: {e}",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
             res = mcp_server.call_mcp_tool(a.call, call_args)
             print(json.dumps(res, indent=2, default=str))
             return EXIT_USAGE if res.get("isError") else 0
@@ -1769,17 +1922,26 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             try:
                 enabled_list = set_pack_enabled(a.pack, enable)
             except ValueError as e:
-                print(f"plugin {a.plugin_cmd}: {e}", file=sys.stderr)
-                return EXIT_USAGE
+                return _emit_cli_error(
+                    f"plugin {a.plugin_cmd}: {e}",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"pack": a.pack},
+                )
             opt_rows = available_optional_plugins()
-            if a.json:
-                print(json.dumps({
+            if a.json or a.out:
+                plug_payload = {
                     "action": a.plugin_cmd,
                     "pack": a.pack.strip().lower(),
                     "enabled_packs": enabled_list,
                     "optional_plugins": opt_rows,
-                }, indent=2))
-                return 0
+                }
+                if a.out:
+                    _write_json_out(plug_payload, a.out)
+                if a.json:
+                    print(json.dumps(plug_payload, indent=2))
+                    return 0
             state_lbl = "enabled" if enable else "disabled"
             print(f"{state_lbl}: {a.pack.strip().lower()} (active optional packs: {', '.join(enabled_list) or 'none'})")
             return 0
@@ -1810,9 +1972,17 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     print(f"  {b:<22} ({counts[b]:>2} sources)  {desc}")
                 return 0
             if a.pack and a.pack.strip().lower() not in known_packs():
-                valid = ", ".join(sorted(known_packs()))
-                print(f"plugin list: unknown pack {a.pack!r} (valid: {valid})", file=sys.stderr)
-                return EXIT_USAGE
+                from .core.investigate import _close_matches
+                valid_list = sorted(known_packs())
+                valid = ", ".join(valid_list)
+                return _emit_cli_error(
+                    f"plugin list: unknown pack {a.pack!r} (valid: {valid})",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    did_you_mean=_close_matches(a.pack, valid_list),
+                    extra={"pack": a.pack},
+                )
             specs = all_specs(pack=a.pack)
             if a.json:
                 print(json.dumps([s.to_dict() for s in specs], indent=2))
@@ -1936,22 +2106,33 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 try:
                     spec = load_manifest_file(a.name)
                 except Exception as e:
-                    print(f"plugin run: failed to load manifest file {a.name!r}: {e}", file=sys.stderr)
-                    return EXIT_USAGE
+                    return _emit_cli_error(
+                        f"plugin run: failed to load manifest file {a.name!r}: {e}",
+                        exit_code=EXIT_USAGE,
+                        as_json=a.json,
+                        out_path=a.out,
+                        extra={"name": a.name},
+                    )
             if spec is None or spec.run is None:
                 disc = plugins_dir()
-                print(
+                return _emit_cli_error(
                     f"plugin run: {a.name!r} is not a runnable manifest/callable plugin "
                     f"(searched {disc} and built-in plugins; set PROVISO_PLUGINS_DIR=<dir> "
                     f"or pass a path/to/manifest.json)",
-                    file=sys.stderr,
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"name": a.name},
                 )
-                return EXIT_USAGE
             extra_opts: dict[str, object] = {"where": a.where} if a.where is not None else {}
             for raw_opt in (a.opt or []):
                 if "=" not in raw_opt:
-                    print(f"plugin run: --opt must be KEY=VALUE, got {raw_opt!r}", file=sys.stderr)
-                    return EXIT_USAGE
+                    return _emit_cli_error(
+                        f"plugin run: --opt must be KEY=VALUE, got {raw_opt!r}",
+                        exit_code=EXIT_USAGE,
+                        as_json=a.json,
+                        out_path=a.out,
+                    )
                 ok_k, ok_v = raw_opt.split("=", 1)
                 extra_opts[ok_k.strip().replace("-", "_")] = ok_v
             return _emit(
@@ -1979,8 +2160,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                         layer_url=a.layer_url,
                     )
                 except ValueError as e:
-                    print(f"plugin init --discover: {e}", file=sys.stderr)
-                    return EXIT_USAGE
+                    return _emit_cli_error(
+                        f"plugin init --discover: {e}",
+                        exit_code=EXIT_USAGE,
+                        as_json=a.json,
+                        out_path=a.out,
+                    )
             try:
                 out_path = scaffold_manifest(
                     a.name,
@@ -2001,8 +2186,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                     target_dir=a.target_dir,
                 )
             except ValueError as e:
-                print(f"plugin init: {e}", file=sys.stderr)
-                return EXIT_USAGE
+                return _emit_cli_error(
+                    f"plugin init: {e}",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
             rep = check_source(out_path.stem)
             disc_dir = plugins_dir().resolve()
             out_resolved = out_path.resolve()
@@ -2069,6 +2258,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             return serve(store, open_browser=not a.no_open, port=a.port)
         if a.gate_cmd == "list":
             rows = gates.list_gates(store, state=a.state, source=a.source)
+            if a.out:
+                _write_json_out(rows, a.out)
             if a.json:
                 print(json.dumps(rows, indent=2, default=str)); return 0
             if not rows:
@@ -2085,8 +2276,15 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         if a.gate_cmd == "get":
             job = store.get_job(a.token)
             if not job:
-                print(f"gate get: no gate with token {a.token!r}", file=sys.stderr)
-                return EXIT_NO_LOCAL_DATA
+                return _emit_cli_error(
+                    f"gate get: no gate with token {a.token!r}",
+                    exit_code=EXIT_NO_LOCAL_DATA,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"token": a.token},
+                )
+            if a.out:
+                _write_json_out(job, a.out)
             if a.json:
                 print(json.dumps(job, indent=2, default=str))
             else:
@@ -2103,14 +2301,25 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 try:
                     older_s = gates.parse_duration(a.older_than)
                 except ValueError as e:
-                    print(f"gate cancel: {e}", file=sys.stderr)
-                    return EXIT_USAGE
+                    return _emit_cli_error(
+                        f"gate cancel: {e}",
+                        exit_code=EXIT_USAGE,
+                        as_json=a.json,
+                        out_path=a.out,
+                    )
             cancelled, err = gates.cancel(store, a.token, older_than_s=older_s,
                                           source=a.source, reason=a.reason)
             if err:
                 code = EXIT_USAGE if "specify a gate token" in err else EXIT_INTERNAL_ERROR
-                print(f"ERROR: {err}", file=sys.stderr)
-                return code
+                return _emit_cli_error(
+                    f"ERROR: {err}",
+                    exit_code=code,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"token": a.token} if a.token else None,
+                )
+            if a.out:
+                _write_json_out({"cancelled": cancelled, "count": len(cancelled)}, a.out)
             if a.json:
                 print(json.dumps({"cancelled": cancelled, "count": len(cancelled)}, indent=2))
             else:
@@ -2123,8 +2332,15 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             verdict = "approve" if a.approve else "reject"
             rev_obj, err = gates.review_safety_gate(store, a.token, verdict=verdict, note=a.note)
             if err:
-                print(f"gate review: {err}", file=sys.stderr)
-                return EXIT_NO_LOCAL_DATA if "no gate" in err else EXIT_USAGE
+                return _emit_cli_error(
+                    f"gate review: {err}",
+                    exit_code=EXIT_NO_LOCAL_DATA if "no gate" in err else EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    extra={"token": a.token},
+                )
+            if a.out:
+                _write_json_out(rev_obj, a.out)
             if a.json:
                 print(json.dumps(rev_obj, indent=2))
             else:
@@ -2132,8 +2348,14 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             return 0
         res, err = gates.resume(store, a.token, a.file or [])
         if err:
-            print(f"ERROR: {err}"); return EXIT_INTERNAL_ERROR
-        return _emit(res, a.json, verbose=bool(getattr(a, "verbose", False)))
+            return _emit_cli_error(
+                f"ERROR: {err}",
+                exit_code=EXIT_INTERNAL_ERROR,
+                as_json=a.json,
+                out_path=a.out,
+                extra={"token": a.token},
+            )
+        return _emit(res, a.json, verbose=bool(getattr(a, "verbose", False)), out_path=a.out)
 
     if a.cmd == "extract":
         from .core import extract as _x
@@ -2166,10 +2388,20 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             resume_token=a.resume_token,
         )
         if res.get("file_not_found"):
-            print(f"extract: file not found: {res['file_not_found']}", file=sys.stderr)
-            return EXIT_NO_LOCAL_DATA
+            return _emit_cli_error(
+                f"extract: file not found: {res['file_not_found']}",
+                exit_code=EXIT_NO_LOCAL_DATA,
+                as_json=a.json,
+                out_path=a.out,
+                extra={"target": res["file_not_found"]},
+            )
         if res.get("outcome") is not None:
-            return _emit(res["outcome"], a.json)
+            return _emit(
+                res["outcome"],
+                a.json,
+                verbose=bool(getattr(a, "verbose", False)),
+                out_path=a.out,
+            )
 
         payload = res["payload"]
         _pdf_provenance = res["pdf_provenance"]
@@ -2232,8 +2464,24 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                       "the page image before citing")
             for k, v in (payload.get("identifiers") or {}).items():
                 print(f"  {k:14} {', '.join(v[:10])}")
-            for i, t in enumerate(payload.get("tables", [])[:5], 1):
-                print(f"  table {i}: {len(t)} rows | {' | '.join(t[0][:5])}")
+            extracted_tables = payload.get("tables") or []
+            max_tables = 5
+            max_rows = 10
+            max_cols = 8
+            for i, t in enumerate(extracted_tables[:max_tables], 1):
+                print(f"  table {i}: {len(t)} rows")
+                for row in t[:max_rows]:
+                    cells = [str(c)[:60] for c in row[:max_cols]]
+                    col_note = (
+                        f" (+{len(row) - max_cols} more cols; use --json)"
+                        if len(row) > max_cols
+                        else ""
+                    )
+                    print(f"    {' | '.join(cells)}{col_note}")
+                if len(t) > max_rows:
+                    print(f"    ... (+{len(t) - max_rows} more rows; use --json)")
+            if len(extracted_tables) > max_tables:
+                print(f"  ... (+{len(extracted_tables) - max_tables} more tables; use --json)")
             if "text" in payload:
                 txt = payload["text"]
                 total_chars = int(payload.get("total_chars", len(txt)))
@@ -2241,9 +2489,10 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 print(shown)
                 if total_chars > len(shown):
                     omitted = total_chars - len(shown)
+                    out_note = f" Full text was written to {a.out}." if a.out else ""
                     print(f"\n[TRUNCATED for display: {total_chars:,} chars total, "
-                          f"{omitted:,} not shown. Use --json or --max-chars 0 (--no-truncate) "
-                          f"for the full text, or --max-chars N to raise this cap.]")
+                          f"{omitted:,} not shown. Use --json, --out, or --max-chars 0 (--no-truncate) "
+                          f"for the full text, or --max-chars N to raise this cap.{out_note}]")
             _archived = res.get("archived") or {}
             _sha = res.get("raw_sha256") or _archived.get("sha256") or "-"
             _cap = _archived.get("capture_id") or "-"
@@ -2274,11 +2523,17 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
 
         if a.list or not a.record_id:
             if a.limit < 1:
-                print("record: --limit must be a positive integer", file=sys.stderr)
-                return EXIT_USAGE
+                return _emit_cli_error(
+                    "record: --limit must be a positive integer",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
             rows = store.find_records(source=a.source, query=a.query, limit=a.limit)
             total = max(store.count_records(source=a.source, query=a.query), len(rows))
             truncated = len(rows) < total
+            if a.out:
+                _write_json_out(rows, a.out)
             if a.json:
                 if truncated:
                     print(
@@ -2307,9 +2562,13 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
 
         rec = store.get_record(a.record_id)
         if not rec:
-            print(f"No record {a.record_id!r}. List with: proviso record --list",
-                  file=sys.stderr)
-            return EXIT_NO_LOCAL_DATA
+            return _emit_cli_error(
+                f"No record {a.record_id!r}. List with: proviso record --list",
+                exit_code=EXIT_NO_LOCAL_DATA,
+                as_json=a.json,
+                out_path=a.out,
+                extra={"record_id": a.record_id},
+            )
         payload = rec["payload"]
         field_map: dict[str, str | list[str]] = {}
         unmatched: dict[str, list[str]] = {}
@@ -2320,9 +2579,22 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 filtered = True
                 selected, field_map, unmatched = select_fields(payload, want)
                 if not selected:
-                    print(f"unknown field(s): {format_unmatched(unmatched)}", file=sys.stderr)
                     avail = sorted(payload.keys()) if isinstance(payload, dict) else []
                     shown_keys = avail[:AVAILABLE_KEYS_DISPLAY_LIMIT]
+                    if a.json or a.out:
+                        return _emit_cli_error(
+                            f"unknown field(s): {format_unmatched(unmatched)}",
+                            exit_code=EXIT_USAGE,
+                            as_json=a.json,
+                            out_path=a.out,
+                            extra={
+                                "record_id": a.record_id,
+                                "unmatched_fields": unmatched,
+                                "available_keys": shown_keys,
+                                "available_keys_total": len(avail),
+                            },
+                        )
+                    print(f"unknown field(s): {format_unmatched(unmatched)}", file=sys.stderr)
                     suffix = (
                         f", ... (+{len(avail) - AVAILABLE_KEYS_DISPLAY_LIMIT} more)"
                         if len(avail) > AVAILABLE_KEYS_DISPLAY_LIMIT
@@ -2339,11 +2611,14 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 if unmatched:
                     print(f"unknown field(s): {format_unmatched(unmatched)}", file=sys.stderr)
                 payload = selected
-        if a.json:
+        if a.json or a.out:
             out = {**rec, "payload": payload}
             if filtered:
                 out["field_map"] = field_map
                 out["unmatched_fields"] = unmatched
+            if a.out:
+                _write_json_out(out, a.out)
+        if a.json:
             print(json.dumps(out, indent=2, default=str))
         else:
             print(f"== Record == {rec['record_id']}")
@@ -2362,19 +2637,30 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             if name.startswith(("http://", "https://")):
                 name = bucket_for_url(name)
             if name not in POLICIES and not name.startswith(HOST_PREFIX):
-                print(f"limits {a.action}: unknown source {a.source!r} "
-                      f"(known: {', '.join(sorted(POLICIES))}, or a URL)", file=sys.stderr)
-                return EXIT_USAGE
+                from .core.investigate import _close_matches
+                return _emit_cli_error(
+                    f"limits {a.action}: unknown source {a.source!r} "
+                    f"(known: {', '.join(sorted(POLICIES))}, or a URL)",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                    did_you_mean=_close_matches(name, sorted(POLICIES)),
+                    extra={"source": a.source},
+                )
             if a.action == "block":
                 from .core.http import retry_after_seconds
                 import time as _t
                 secs = retry_after_seconds(a.retry_after)
                 store.block_until(name, _t.time() + secs, "HTTP 429 (reported by an external tool)")
+                if a.out:
+                    _write_json_out({"source": name, "blocked_for_s": secs}, a.out)
                 print(json.dumps({"source": name, "blocked_for_s": secs}) if a.json
                       else f"{name}: blocked for every process for {secs}s")
                 return 0
             ok, retry, why = limiter.reserve(name)
             if ok:
+                if a.out:
+                    _write_json_out({"source": name, "reserved": True}, a.out)
                 print(json.dumps({"source": name, "reserved": True}) if a.json
                       else f"{name}: reserved one call")
                 return 0
@@ -2383,7 +2669,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             return _emit(RateLimited(
                 query=f"limits reserve {name}",
                 coverage=_Cv(queried=[name], rate_limited=[name]), source=name,
-                retry_after_s=math.ceil(retry) if retry else None, detail=why), a.json)
+                retry_after_s=math.ceil(retry) if retry else None, detail=why), a.json, out_path=a.out)
 
         import time as _t
         rows = []
@@ -2441,17 +2727,22 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             targets = list(_bulk.INVESTIGATE_BULK_SOURCES)
         bad = [t for t in targets if t not in _bulk.ALL_BULK_SOURCES]
         if bad:
-            print(
+            return _emit_cli_error(
                 f"bulk warm: unknown bulk source(s) {', '.join(bad)} "
                 f"(valid: {', '.join(_bulk.ALL_BULK_SOURCES)})",
-                file=sys.stderr,
+                exit_code=EXIT_USAGE,
+                as_json=a.json,
+                out_path=a.out,
             )
-            return EXIT_USAGE
         try:
             cycles_tuple = tuple(int(c.strip()) for c in str(a.cycles).split(",") if c.strip()) or (2024,)
         except ValueError:
-            print(f"bulk warm: invalid --cycles {a.cycles!r}; expected comma-separated years (e.g. 2024)", file=sys.stderr)
-            return EXIT_USAGE
+            return _emit_cli_error(
+                f"bulk warm: invalid --cycles {a.cycles!r}; expected comma-separated years (e.g. 2024)",
+                exit_code=EXIT_USAGE,
+                as_json=a.json,
+                out_path=a.out,
+            )
         rep = _bulk.warm_bulk_sources(
             targets,
             store=store,
@@ -2479,8 +2770,12 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 calls_age = _gates.parse_duration(a.calls_older_than)
                 rec_age = _gates.parse_duration(a.records_older_than) if a.records_older_than else None
             except ValueError as e:
-                print(f"store prune: {e}", file=sys.stderr)
-                return EXIT_USAGE
+                return _emit_cli_error(
+                    f"store prune: {e}",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
             stats = store.prune(
                 calls_max_age_s=calls_age,
                 records_max_age_s=rec_age,
@@ -2530,6 +2825,20 @@ def cli() -> int:
         print("\ninterrupted", file=sys.stderr)
         return 130
     except Exception as exc:  # noqa: BLE001
+        raw_argv = list(sys.argv[1:])
+        head = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+        as_json = "--json" in head
+        out_path = _extract_out_from_args(head)
+        if as_json or out_path:
+            try:
+                return _emit_cli_error(
+                    f"proviso: internal error: {type(exc).__name__}: {exc}",
+                    exit_code=EXIT_INTERNAL_ERROR,
+                    as_json=as_json,
+                    out_path=out_path,
+                )
+            except _OutWriteError:
+                return EXIT_INTERNAL_ERROR
         print(f"proviso: internal error: {type(exc).__name__}: {exc}",
               file=sys.stderr)
         print("This is a TOOL FAILURE, not a finding about the world.",

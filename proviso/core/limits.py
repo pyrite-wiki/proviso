@@ -422,8 +422,22 @@ def effective_policy(source: str) -> tuple[Policy, str | None]:
     """(policy in force, origin of its windows or None when built in)."""
     if source.startswith(HOST_PREFIX):
         return HOST_POLICY, None
-    base = POLICIES.get(source, DEFAULT_POLICY)
-    override = load_overrides().get(source)
+    policy_key = source
+    base = POLICIES.get(policy_key)
+    if base is None and source:
+        try:
+            from .registry import get_spec
+
+            sp = get_spec(source)
+            if sp is not None:
+                policy_key = sp.policy_name
+                base = POLICIES.get(policy_key) or sp.policy
+        except Exception:
+            base = None
+    if base is None:
+        base = DEFAULT_POLICY
+    overrides = load_overrides()
+    override = overrides.get(policy_key) or overrides.get(source)
     if override is None:
         return base, None
     windows, origin = override

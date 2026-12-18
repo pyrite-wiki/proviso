@@ -15,6 +15,7 @@ work in five years with no npm install.
 from __future__ import annotations
 
 import json
+import re
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -144,6 +145,19 @@ def validate(job: dict, body: str) -> tuple[bool, str]:
 
 # --- server -------------------------------------------------------------------
 
+def _select_resume_body(data: dict) -> str:
+    """Choose the richest captured body from `/resume` JSON (`html` vs `body`/`text`)."""
+    raw_body = str(data.get("body") or "")
+    raw_html = str(data.get("html") or "")
+    raw_text = str(data.get("text") or "")
+    if raw_html and (
+        not raw_body
+        or not re.search(r"<\s*(?:!doctype|html|head|body|table|tr|a\b)", raw_body, re.I)
+    ):
+        return raw_html
+    return raw_body or raw_html or raw_text
+
+
 def _handler(db_path=None):
     """Build a handler that opens its OWN Store per request.
 
@@ -272,7 +286,7 @@ def _handler(db_path=None):
                     **res_obj,
                 }), "application/json")
 
-            body = data.get("body") or ""
+            body = _select_resume_body(data)
             gates = {g["token"]: g for g in collect(store)}
             g = gates.get(token)
             if not g:

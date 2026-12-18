@@ -774,12 +774,14 @@ def run_investigation(
 
         active_sources: list[str] = []
         skipped_cold_bulk: list[str] = []
+        skipped_unconfigured: list[str] = []
         # A stale index is skipped like a cold one: the first query against it
         # would trigger an inline refresh (a ~500 MB download for ICIJ) in the
         # middle of the sweep (#48).
         skip_detail: dict[str, str] = {}
         for src in requested:
             if src == "courtlistener" and not cl_token_ok:
+                skipped_unconfigured.append(src)
                 continue
             sp = get_spec(src)
             if not include_cold_bulk and sp is not None and sp.driver == "bulk":
@@ -1025,12 +1027,22 @@ def run_investigation(
             "type": "ColdBulkSkipped",
             "detail": skip_detail.get(src, COLD_BULK_DETAIL),
         }
+    for src in skipped_unconfigured:
+        incomplete_sources[src] = {
+            "type": "NotConfigured",
+            "detail": (
+                _courtlistener._TOKEN_REQUIRED_DETAIL
+                if src == "courtlistener"
+                else f"{src} is not configured"
+            ),
+        }
 
     only_weak_matches = (not hit_sources) and bool(weak_only_sources)
 
     summary_outcome, outcome_counts = summarize_investigation_outcome(
         {k: type(o).__name__ for k, o in all_outcomes.items()},
         skipped_cold_bulk=skipped_cold_bulk,
+        skipped_unconfigured=skipped_unconfigured,
         weak_only_sources=weak_only_sources,
     )
 
@@ -1071,6 +1083,7 @@ _OUTCOME_COUNT_ORDER: tuple[str, ...] = (
     "AwaitingHuman",
     "Held",
     "ColdBulkSkipped",
+    "NotConfigured",
 )
 
 
@@ -1078,6 +1091,7 @@ def summarize_investigation_outcome(
     outcomes_by_source: dict[str, str],
     skipped_cold_bulk: Sequence[str] = (),
     *,
+    skipped_unconfigured: Sequence[str] = (),
     weak_only_sources: Sequence[str] = (),
 ) -> tuple[str, dict[str, int]]:
     """Compute top-level summary outcome and per-outcome counts for an investigation.
@@ -1101,6 +1115,8 @@ def summarize_investigation_outcome(
         raw_counts[key] = raw_counts.get(key, 0) + 1
     if skipped_cold_bulk:
         raw_counts["ColdBulkSkipped"] = raw_counts.get("ColdBulkSkipped", 0) + len(skipped_cold_bulk)
+    if skipped_unconfigured:
+        raw_counts["NotConfigured"] = raw_counts.get("NotConfigured", 0) + len(skipped_unconfigured)
 
     ordered_counts: dict[str, int] = {
         k: raw_counts[k] for k in _OUTCOME_COUNT_ORDER if k in raw_counts
@@ -1114,6 +1130,7 @@ def summarize_investigation_outcome(
     elif (
         bool(outcomes_by_source)
         and not skipped_cold_bulk
+        and not skipped_unconfigured
         and raw_counts.get("VerifiedAbsence", 0) == len(outcomes_by_source)
     ):
         summary_outcome = "VerifiedAbsence"
@@ -1147,9 +1164,15 @@ def ensure_investigation_outcome(report: dict[str, Any]) -> tuple[str, dict[str,
                     if any(q is not None for q in quals):
                         if not any(q in ("exact", "strong") for q in quals) and any(q == "weak" for q in quals):
                             weak_only.append(src)
+    inc = (report.get("summary") or {}).get("incomplete_sources") or {}
+    unconf = [
+        k for k, v in inc.items()
+        if isinstance(v, dict) and v.get("type") == "NotConfigured"
+    ]
     return summarize_investigation_outcome(
         by_source,
         skipped_cold_bulk=report.get("skipped_cold_bulk") or (),
+        skipped_unconfigured=unconf,
         weak_only_sources=weak_only,
     )
 

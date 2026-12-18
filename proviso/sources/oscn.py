@@ -15,6 +15,7 @@ were in the federal docket.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 
@@ -93,18 +94,52 @@ def _parse_results(html: str, county: str) -> list[Result]:
                   "filed": cells[1] if len(cells) > 1 else "",
                   "party": cells[-1] if cells else ""},
         ))
+    if not out and not soup.find("a", href=True) and not re.search(
+        r"<\s*(?:html|body|head|script)\b", html, re.I
+    ):
+        # Plain-text fallback when a human copies rendered results without text/html.
+        lines = [ln.strip() for ln in html.splitlines() if ln.strip()]
+        for idx, line in enumerate(lines):
+            m = CASE_RE.search(line)
+            if not m:
+                continue
+            number = m.group(1)
+            url = f"{BASE}/GetCaseInformation.aspx?{urlencode([('db', county), ('number', number)])}"
+            if url in seen:
+                continue
+            seen.add(url)
+            cells = [c.strip() for c in re.split(r"\t+|\s*\|\s*|\s{2,}", line) if c.strip()]
+            if len(cells) == 1:
+                for nxt in lines[idx + 1 : idx + 4]:
+                    if CASE_RE.search(nxt):
+                        break
+                    cells.append(nxt)
+            filed = next((c for c in cells if re.search(r"\b\d{1,2}/\d{1,2}/\d{4}\b", c)), "")
+            if not filed and len(cells) > 1:
+                filed = cells[1]
+            party = next((c for c in reversed(cells) if c != number and c != filed), "")
+            out.append(Result(
+                url=url,
+                title=" | ".join(cells[:3]) if cells else number,
+                snippet=" | ".join(cells) if cells else line,
+                source=f"{SOURCE}:{county}",
+                engines=[SOURCE],
+                index_origin=["n/a"],
+                meta={"case_number": number, "county": county,
+                      "filed": filed, "party": party},
+            ))
     return out
 
 
 def _url(county: str, lname: str, fname: str, year: int | None) -> str:
-    params = [f"db={county}"]
+    params: list[tuple[str, str]] = [("db", county)]
     if lname:
-        params.append(f"lname={lname}")
+        params.append(("lname", lname))
     if fname:
-        params.append(f"fname={fname}")
+        params.append(("fname", fname))
     if year:
-        params += [f"FiledDateL=1/1/{year}", f"FiledDateH=12/31/{year}"]
-    return f"{BASE}/Results.aspx?" + "&".join(params)
+        params.extend([("FiledDateL", f"1/1/{year}"), ("FiledDateH", f"12/31/{year}")])
+    return f"{BASE}/Results.aspx?{urlencode(params)}"
 
 
 def search(county: str, lname: str = "", fname: str = "", year: int | None = None,
@@ -124,7 +159,7 @@ def search(county: str, lname: str = "", fname: str = "", year: int | None = Non
         from ..core.results import AccessBlocker, Blocker, Coverage
         return AccessBlocker(
             query=q, coverage=Coverage(queried=[SOURCE], errored={SOURCE: "unknown-county"}),
-            mechanism=Blocker.NOT_FOUND, url=f"{BASE}/Results.aspx?db={county}",
+            mechanism=Blocker.NOT_FOUND, url=f"{BASE}/Results.aspx?{urlencode([('db', county)])}",
             detail=(f"{county!r} is not an OSCN database. "
                     + (f"Did you mean: {', '.join(near)}? " if near else "")
                     + "Valid values are Oklahoma's 77 counties lowercased with no "
@@ -181,7 +216,7 @@ def _parse_case(county: str, number: str):
                 if re.search(r"\b(Defendant|Plaintiff|ARRESTING|DISTRICT ATTORNEY|Petitioner|Respondent)\b", l):
                     meta["parties"].append(l)
 
-        return [Result(url=f"{BASE}/GetCaseInformation.aspx?db={county}&number={number}",
+        return [Result(url=f"{BASE}/GetCaseInformation.aspx?{urlencode([('db', county), ('number', number)])}",
                        title=meta["caption"] or number,
                        snippet=f"{meta['filed']} {meta['judge']}".strip(),
                        source=f"{SOURCE}:{county}", engines=[SOURCE], meta=meta)]
@@ -194,7 +229,7 @@ def case(county: str, number: str, store: Store | None = None,
     """Fetch one case page; archive the HTML with SHA-256 on retrieval."""
     return run_source(
         f"{county} {number}", source=SOURCE,
-        url=f"{BASE}/GetCaseInformation.aspx?db={county}&number={number}",
+        url=f"{BASE}/GetCaseInformation.aspx?{urlencode([('db', county), ('number', number)])}",
         searched=f"oscn:{county} case {number}",
         parse=_parse_case(county, number),
         escalate=escalate,

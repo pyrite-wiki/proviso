@@ -399,6 +399,15 @@ class Store:
         """
         from .limits import POLICIES
         pol = POLICIES.get(source)
+        if pol is None and source:
+            try:
+                from .registry import get_spec
+
+                sp = get_spec(source)
+                if sp is not None:
+                    pol = POLICIES.get(sp.policy_name) or sp.policy
+            except Exception:
+                pol = None
         if not is_metadata and pol is not None and not pol.cacheable:
             return False
         if looks_degenerate(payload):

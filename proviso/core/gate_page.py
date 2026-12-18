@@ -117,13 +117,14 @@ footer code{font-family:"IBM Plex Mono",monospace; background:var(--card);
 """
 
 JS = """
-async function hand(token, text, source){
+async function hand(token, text, source, extra){
   const card = document.querySelector(`[data-token="${token}"]`);
   const v = card.querySelector('.verdict');
   v.className = 'verdict'; v.textContent = 'Checking\\u2026'; v.classList.add('ok');
+  const payload = Object.assign({token, body:text, source}, extra || {});
   const r = await fetch('/resume', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({token, body:text, source})
+    body: JSON.stringify(payload)
   });
   const d = await r.json();
   v.className = 'verdict ' + (d.ok ? 'ok' : 'bad');
@@ -143,7 +144,15 @@ function wire(card){
   if (drop){
     drop.addEventListener('paste', e => {
       e.preventDefault();
-      hand(token, (e.clipboardData||window.clipboardData).getData('text'), 'paste');
+      const cd = e.clipboardData || window.clipboardData;
+      const plain = cd ? (cd.getData('text') || cd.getData('text/plain') || '') : '';
+      const html = cd ? (cd.getData('text/html') || '') : '';
+      const rawHtml = /<\\s*(?:!doctype|html|head|body|table|tr|a\\b)/i.test(plain);
+      const body = rawHtml ? plain : (html || plain);
+      const extra = {};
+      if (html) extra.html = html;
+      if (plain) extra.text = plain;
+      hand(token, body, 'paste', extra);
     });
     ['dragenter','dragover'].forEach(n => drop.addEventListener(n, e => {
       e.preventDefault(); drop.classList.add('over');
