@@ -634,6 +634,8 @@ def _extract_target_impl(
     use_browser: bool = False,
     allow_ocr: bool = True,
     ocr_pages: int = 50,
+    archive: bool = False,
+    archive_dir: str | Path | None = None,
     fetch_wait_s: float = 10.0,
     min_visible_chars: int = 200,
     http_fetch=None,
@@ -823,8 +825,11 @@ def _extract_target_impl(
     if read_pdf_fn is None:
         read_pdf_fn = _pdf.read_with_outcome
 
-    def _archive_name(url: str, *, default_ext: str = ".html") -> str:
-        leaf = (urlsplit(url).path.rsplit("/", 1)[-1] or "").strip()
+    def _archive_name(target_ref: str, *, default_ext: str = ".html") -> str:
+        if is_url:
+            leaf = (urlsplit(target_ref).path.rsplit("/", 1)[-1] or "").strip()
+        else:
+            leaf = Path(target_ref).expanduser().name.strip()
         if not leaf or leaf in (".", ".."):
             leaf = f"extract{default_ext}"
         elif "." not in leaf:
@@ -1007,6 +1012,29 @@ def _extract_target_impl(
         visible = len(clean_doc.strip())
 
     raw_sha256 = hashlib.sha256(raw_bytes or raw.encode("utf-8", errors="replace")).hexdigest()
+    is_pdf = bool(is_remote_pdf or pdf_provenance)
+
+    def _archive_current(*, fallback_minimal: bool = False) -> dict | None:
+        payload_bytes = raw_bytes if raw_bytes else raw.encode("utf-8", errors="replace")
+        default_ext = ".pdf" if is_pdf else (".html" if is_html else ".txt")
+        try:
+            return _archive.archive_capture_triple(
+                payload_bytes,
+                _archive_name(target, default_ext=default_ext),
+                target,
+                "proviso:extract",
+                extracted_text=clean_doc,
+                screenshot_bytes=screenshot_bytes if not is_pdf else None,
+                archive_dir=Path(archive_dir) if archive_dir is not None else None,
+            )
+        except OSError:
+            if fallback_minimal:
+                return {
+                    "capture_id": raw_sha256[:16],
+                    "raw": {"sha256": raw_sha256, "bytes": len(raw_bytes)},
+                }
+            return None
+
     eff_policy = (safety_policy or "auto").strip().lower()
     if eff_policy not in ("auto", "strict", "off"):
         eff_policy = "auto"
@@ -1026,17 +1054,7 @@ def _extract_target_impl(
                 }
             elif cal["human_verdict"] == "reject":
                 if archived_rec is None and (raw_bytes or raw):
-                    try:
-                        archived_rec = _archive.archive_capture_triple(
-                            raw_bytes or raw.encode("utf-8", errors="replace"),
-                            _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
-                            target,
-                            "proviso:extract",
-                            extracted_text=clean_doc,
-                            screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
-                        )
-                    except OSError:
-                        archived_rec = None
+                    archived_rec = _archive_current()
                 return {
                     "outcome": Held(
                         query=target,
@@ -1060,20 +1078,7 @@ def _extract_target_impl(
             decision_trace = decision.classifier_trace
             if decision.should_hold:
                 if archived_rec is None:
-                    try:
-                        archived_rec = _archive.archive_capture_triple(
-                            raw_bytes or raw.encode("utf-8", errors="replace"),
-                            _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
-                            target,
-                            "proviso:extract",
-                            extracted_text=clean_doc,
-                            screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
-                        )
-                    except OSError:
-                        archived_rec = {
-                            "capture_id": raw_sha256[:16],
-                            "raw": {"sha256": raw_sha256, "bytes": len(raw_bytes)},
-                        }
+                    archived_rec = _archive_current(fallback_minimal=True)
                 held = _gates.open_safety_gate(
                     store,
                     source="extract",
@@ -1117,18 +1122,8 @@ def _extract_target_impl(
                     ),
                 )
             }
-    if is_url and raw_bytes:
-        try:
-            archived_rec = _archive.archive_capture_triple(
-                raw_bytes,
-                _archive_name(target, default_ext=".pdf" if is_remote_pdf else ".html"),
-                target,
-                "proviso:extract",
-                extracted_text=clean_doc,
-                screenshot_bytes=screenshot_bytes if not is_remote_pdf else None,
-            )
-        except OSError:
-            archived_rec = None
+    if archived_rec is None and ((is_url and raw_bytes) or (archive and not is_url)):
+        archived_rec = _archive_current()
     if want_ids:
         payload["identifiers"] = identifiers(clean_doc, is_html=False)
     if want_tables:

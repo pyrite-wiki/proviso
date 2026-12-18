@@ -1102,6 +1102,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                     help="do not OCR a scanned PDF; report it as unreadable instead")
     ex.add_argument("--ocr-pages", type=int, default=50,
                     help="page cap when OCR is used (default 50)")
+    ex.add_argument("--archive", action="store_true",
+                    help="archive local file and extracted text to PROVISO_ARCHIVE (URLs always archive on capture)")
     ex.add_argument("--safety-policy", choices=["auto", "strict", "off"], default="auto",
                     help="quarantine policy for suspect/hidden text (default: auto)")
     ex.add_argument("--resume-token", default=None,
@@ -2155,6 +2157,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             use_browser=a.browser,
             allow_ocr=not a.no_ocr,
             ocr_pages=a.ocr_pages,
+            archive=a.archive,
             fetch_wait_s=FETCH_WAIT_S,
             min_visible_chars=EXTRACT_MIN_VISIBLE_CHARS,
             http_fetch=_fetch,

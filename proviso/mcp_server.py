@@ -256,6 +256,11 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     },
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
+                    "archive": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Archive local file and extracted text to PROVISO_ARCHIVE (URLs always archive on capture).",
+                    },
                     "safety_policy": {
                         "type": "string",
                         "enum": ["auto", "strict", "off"],
@@ -660,6 +665,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
         use_browser=bool(args.get("browser", False)),
         allow_ocr=not bool(args.get("no_ocr", False)),
         ocr_pages=ocr_pages,
+        archive=bool(args.get("archive", False)),
         http_fetch=_http.fetch,
         read_pdf_fn=_pdf.read_with_outcome,
         safety_policy=str(args.get("safety_policy") or "auto"),
