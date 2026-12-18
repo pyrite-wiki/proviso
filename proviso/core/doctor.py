@@ -171,8 +171,8 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
         b_status = inspect_bulk_status(src, cache_dir=root)
         bulk_dirs[src] = {
             "path": str(root),
-            "exists": root.exists(),
-            "index_db_exists": (root / "index.db").exists(),
+            "exists": b_status["dir_exists"],
+            "index_db_exists": b_status["index_db_exists"],
             "bulk_ready": b_status["bulk_ready"],
             "bulk_indexed_at": b_status["bulk_indexed_at"],
             "stale": b_status.get("stale", False),
@@ -211,7 +211,9 @@ def collect_diagnostics(store: Store | None = None) -> dict[str, Any]:
 
     open_gates, active_blocks = _read_db_summary_ro(db_path, store)
 
-    if archive_dir.exists():
+    from .store import _safe_exists
+
+    if _safe_exists(archive_dir):
         archive_health = {"exists": True, **_archive.verify(archive_dir)}
     else:
         archive_health = {

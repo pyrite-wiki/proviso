@@ -19,8 +19,11 @@ from typing import Any
 
 from . import version_banner
 from .core.results import AccessBlocker, AwaitingHuman, Blocker, Held, Hit, RateLimited, VerifiedAbsence
-from .core.store import Store
-from .core.limits import Limiter
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .core.limits import Limiter
+    from .core.store import Store
 
 
 EXIT_USAGE = 2
@@ -530,6 +533,7 @@ _ADMIN_CMDS = frozenset({
     "feedback",
     "config",
     "setup",
+    "init",
     "doctor",
     "archive",
     "store",
@@ -731,6 +735,7 @@ _UNRECOGNIZED_ARGS_RE = re.compile(r"^unrecognized arguments:\s+(.+)$", re.S)
 
 _HELP_START_HERE: tuple[str, ...] = (
     "setup",
+    "init",
     "investigate",
     "doctor",
     "config",
@@ -1077,6 +1082,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                           "(same as MCP compact=false)")
     inv.add_argument("--include-cold-bulk", action="store_true",
                      help="download/query un-warmed bulk sources (fara, sanctions, icij) instead of skipping them")
+    inv.add_argument("--ready", action="store_true",
+                     help="query only configured/keyless live sources (skip unconfigured APIs and cold bulk cleanly so is_complete succeeds)")
+    inv.add_argument("--format", choices=["rich", "md", "html"], default="rich",
+                     help="human output format: rich (terminal), md (Markdown brief), or html (self-contained brief)")
     _limit(inv, default=5)
 
     bk = sub.add_parser("bulk", help="inspect or pre-warm local SQLite bulk source indexes (fara, sanctions, icij, brokers, fec, exclusions)")
@@ -1198,6 +1207,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                     help="quarantine policy for suspect/hidden text (default: auto)")
     ex.add_argument("--resume-token", default=None,
                     help="release human-verified stripped text from an approved SAFETY_REVIEW token")
+    ex.add_argument("--cite", action="store_true",
+                    help="format an evidentiary Markdown citation with retrieval timestamp, provenance, and SHA-256")
 
     rec = sub.add_parser("record", help="fetch the FULL upstream record behind a result")
     rec.add_argument("record_id", nargs="?",
@@ -1244,6 +1255,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
     stp_w.add_argument("--no-warm", dest="warm", action="store_false", help="skip the watchlist download")
     stp_w.add_argument("--non-interactive", action="store_true",
                        help="never prompt; report what is missing (default when stdin is not a terminal)")
+    ini = sub.add_parser("init", help="zero-config setup for Claude, Cursor, Codex, Antigravity, or Pi")
+    ini.add_argument("--client", required=True, choices=["claude", "cursor", "codex", "antigravity", "pi"],
+                     help="target coding-agent client")
+    ini.add_argument("--contact-email", help="optional contact email for SEC EDGAR & polite pool")
+    ini.add_argument("--force", action="store_true", help="overwrite existing skill files and MCP entry")
+    ini.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
     cfg = sub.add_parser("config", help="show or set persistent user defaults (e.g. contact-email) without opening store.db")
     cfgs = cfg.add_subparsers(dest="config_cmd", required=True)
     cfgs.add_parser("show", help="show effective config values and contact-email source (read-only)")
@@ -1526,6 +1543,41 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
             interactive=False if a.non_interactive else None,
         )
 
+    if a.cmd == "init":
+        # Before `Store()` below: client setup must never create store.db.
+        from .core.setup_wizard import init_client
+        try:
+            rep = init_client(
+                a.client,
+                contact_email=a.contact_email,
+                force=bool(a.force),
+                dry_run=bool(a.dry_run),
+            )
+        except (ValueError, OSError) as e:
+            return _emit_cli_error(
+                f"init: {e}",
+                exit_code=EXIT_USAGE,
+                as_json=a.json,
+                out_path=a.out,
+            )
+        if a.out:
+            _write_json_out(rep, a.out)
+        if a.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            prefix = "[dry-run] " if rep["dry_run"] else ""
+            print(f"{prefix}proviso init ({rep['client']}):")
+            print(f"  skill: {rep['skill_status']} -> {rep['skill_dir']}")
+            if rep["mcp_config"]:
+                print(f"  mcp:   {rep['mcp_status']} -> {rep['mcp_config']}")
+            else:
+                print("  mcp:   not needed (Pi uses skill + `proviso --exit-zero` directly)")
+            if rep["contact_email_configured"]:
+                print("  email: configured")
+            else:
+                print("  email: unset (optional; set with `proviso config set contact-email <email>` for SEC EDGAR)")
+        return 0
+
     if a.cmd == "config":
         # Before `Store()` below: config management must never create or open store.db.
         from .core import config as _cfg
@@ -1778,47 +1830,35 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
     if a.cmd == "skill":
         if a.skill_cmd == "install":
             from pathlib import Path as _SkillPath
-            import shutil as _shutil
-            from .mcp_server import skill_asset_dir
+            from .core.setup_wizard import client_skill_dir, install_skill_files
 
-            src_dir = skill_asset_dir()
-            if not (src_dir / "SKILL.md").is_file():
+            dest_dir = (
+                _SkillPath(a.target_dir).expanduser()
+                if a.target_dir
+                else client_skill_dir(a.target)
+            )
+            try:
+                copied, _status = install_skill_files(
+                    dest_dir,
+                    force=bool(a.force),
+                    dry_run=False,
+                    require_empty_unless_force=True,
+                )
+            except FileNotFoundError as e:
                 return _emit_cli_error(
-                    "skill install: bundled proviso-usage skill not found",
+                    f"skill install: {e}",
                     exit_code=EXIT_INTERNAL_ERROR,
                     as_json=a.json,
                     out_path=a.out,
                 )
-
-            target_map = {
-                "claude": _SkillPath.home() / ".claude" / "skills" / "proviso-usage",
-                "codex": _SkillPath.home() / ".codex" / "skills" / "proviso-usage",
-                "cursor": _SkillPath.home() / ".cursor" / "skills" / "proviso-usage",
-                "antigravity": _SkillPath.home() / ".gemini" / "antigravity" / "skills" / "proviso-usage",
-                "pi": _SkillPath.home() / ".pi" / "agent" / "skills" / "proviso-usage",
-            }
-            dest_dir = _SkillPath(a.target_dir).expanduser() if a.target_dir else target_map[a.target]
-            if (dest_dir / "SKILL.md").exists() and not a.force:
+            except FileExistsError as e:
                 return _emit_cli_error(
-                    f"skill install: {dest_dir} already contains SKILL.md (re-run with --force to overwrite)",
+                    f"skill install: {e}",
                     exit_code=EXIT_USAGE,
                     as_json=a.json,
                     out_path=a.out,
                     extra={"destination": str(dest_dir)},
                 )
-
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            copied: list[str] = []
-            _shutil.copy2(src_dir / "SKILL.md", dest_dir / "SKILL.md")
-            copied.append(str(dest_dir / "SKILL.md"))
-            ref_src = src_dir / "references"
-            if ref_src.is_dir():
-                ref_dst = dest_dir / "references"
-                ref_dst.mkdir(parents=True, exist_ok=True)
-                for f in sorted(ref_src.iterdir()):
-                    if f.is_file() and f.name != "feedback-protocol.md":
-                        _shutil.copy2(f, ref_dst / f.name)
-                        copied.append(str(ref_dst / f.name))
 
             if a.json:
                 print(json.dumps({
@@ -1830,6 +1870,12 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
                 print(f"installed proviso-usage skill to {dest_dir} ({len(copied)} files)")
             return 0
         return EXIT_USAGE
+
+    if a.cmd == "oscn" and getattr(a, "list_counties", False):
+        return _print_oscn_counties()
+
+    from .core.limits import Limiter
+    from .core.store import Store
 
     if a.cmd == "mcp":
         # Before `Store()` below: `proviso mcp` uses lazy store creation like `proviso-mcp`.
@@ -1858,9 +1904,6 @@ def _dispatch_parsed(a: Any, _dynamic_plugins: dict[str, object]) -> int:
                 return mcp_server.serve_stdio(store=mcp_store, limiter=mcp_lim)
         return mcp_server.serve_stdio()
 
-    if a.cmd == "oscn" and getattr(a, "list_counties", False):
-        return _print_oscn_counties()
-
     store = Store()
     try:
         limiter = Limiter(store)
@@ -1884,8 +1927,18 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             a.query, sources=sources, domain=a.domain,
             limit=a.limit or 5, store=store, limiter=limiter, use_cache=use_cache,
             include_cold_bulk=bool(a.include_cold_bulk),
+            ready_only=bool(getattr(a, "ready", False)),
             verbose=bool(getattr(a, "verbose", False)),
         )
+        fmt = getattr(a, "format", "rich") or "rich"
+
+        def _human_brief() -> str:
+            if fmt == "md":
+                return _inv.format_investigation_markdown(report)
+            if fmt == "html":
+                return _inv.format_investigation_html(report)
+            return _inv.format_investigation_report(report)
+
         if a.json or a.out:
             payload = report if getattr(a, "full", False) else _inv.compact_investigation_report(
                 report, verbose=bool(getattr(a, "verbose", False)))
@@ -1894,9 +1947,9 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             if a.json:
                 print(json.dumps(payload, indent=2, default=str))
             else:
-                print(_inv.format_investigation_report(report))
+                print(_human_brief())
         else:
-            print(_inv.format_investigation_report(report))
+            print(_human_brief())
         summary_outcome, _ = _inv.ensure_investigation_outcome(report)
         return EXIT_BY_OUTCOME_NAME.get(summary_outcome, EXIT_ACCESS_BLOCKER)
 
@@ -2409,11 +2462,13 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         _visible = res["visible"]
         stats = res["stats"]
         if a.json or a.out:
-            out_j = _x.build_extract_json_payload(a.target, res)
+            out_j = _x.build_extract_json_payload(a.target, res, cite=bool(getattr(a, "cite", False)))
             if a.out:
                 _write_json_out(out_j, a.out)
         if a.json:
             print(json.dumps(out_j, indent=2, default=str))
+        elif getattr(a, "cite", False):
+            print(_x.format_extract_citation(a.target, res))
         else:
             print(f"== Extract == {a.target}")
             if _render_backend:

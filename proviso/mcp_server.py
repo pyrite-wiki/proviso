@@ -1,9 +1,11 @@
 """Zero-dependency MCP JSON-RPC 2.0 server over `proviso`.
 
 Exposes `proviso_sources`, `proviso_search`, `proviso_investigate`,
-`proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`,
-`proviso_gate_cancel`, `proviso_archive_verify`, and `proviso_doctor` as
-standard Model Context Protocol (MCP) tools returning structured JSON payloads.
+`proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_bulk`,
+`proviso_hosts`, `proviso_gate_list`, `proviso_gate_cancel`,
+`proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, and
+`proviso_pack_manage` as standard Model Context Protocol (MCP) tools returning
+structured JSON payloads.
 
 Run as stdio server via `proviso mcp` or `proviso-mcp`.
 """
@@ -220,6 +222,11 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                         "default": False,
                         "description": "Download/query un-warmed local bulk sources (fara, sanctions, icij) instead of skipping them cleanly.",
                     },
+                    "ready_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Run only configured/keyless live sources (skipping unconfigured APIs and cold/stale bulk sources cleanly without marking incomplete).",
+                    },
                     "compact": {"type": "boolean", "default": True, "description": "Return compact digest (top-3 hits + asked + caveats per source) instead of full raw tree."},
                     "verbose": {"type": "boolean", "default": False, "description": "Include full probes, default Result fields, and up to 10 CourtListener recap_documents (default: false)."},
                     "wait_max_s": {"type": "number", "default": 5.0},
@@ -270,6 +277,11 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     "resume_token": {
                         "type": "string",
                         "description": "SAFETY_REVIEW gate resume_token after human approval via `proviso gate ui` or `proviso gate review`.",
+                    },
+                    "cite": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include a formatted evidentiary Markdown citation block (`citation`) with provenance and SHA-256.",
                     },
                 },
             },
@@ -423,6 +435,55 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                         "description": "True to enable the pack, False to disable it.",
                     },
                 },
+            },
+        },
+        {
+            "name": "proviso_bulk",
+            "description": (
+                "Inspect local SQLite bulk index readiness (`action='status'`, read-only, never creates store.db) "
+                "or download and index bulk sources (`action='warm'`)."
+            ),
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "warm"],
+                        "default": "status",
+                        "description": "'status' (read-only readiness inspection) or 'warm' (download and index local SQLite bulk sources).",
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Bulk source names (fara, sanctions, icij, brokers, fec, exclusions). Defaults to all for 'status' or investigate suite (fara, sanctions, icij) for 'warm'.",
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "For action='warm': warm all 6 bulk sources.",
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "For action='warm': force re-download and re-index even if already warm.",
+                    },
+                    "cycles": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "default": [2024],
+                        "description": "For action='warm' with fec: election cycles (default: [2024]).",
+                    },
+                },
+            },
+        },
+        {
+            "name": "proviso_hosts",
+            "description": "List the browser-tier public-records host allow-list (shipped defaults plus ~/.proviso/allowed_hosts.json).",
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
             },
         },
     ]
@@ -600,6 +661,7 @@ def _tool_investigate(
         limiter=limiter,
         use_cache=bool(args.get("use_cache", True)),
         include_cold_bulk=bool(args.get("include_cold_bulk", False)),
+        ready_only=bool(args.get("ready_only", False)),
         progress_cb=progress_cb,
         verbose=verbose,
     )
@@ -676,7 +738,7 @@ def _tool_extract(args: dict[str, Any], *, store: Store, limiter: Limiter) -> di
     out = res.get("outcome")
     if out is not None:
         return _text_result(out.to_dict())
-    return _text_result(_extract.build_extract_json_payload(target, res))
+    return _text_result(_extract.build_extract_json_payload(target, res, cite=bool(args.get("cite", False))))
 
 
 def _tool_record(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
@@ -910,6 +972,80 @@ def _tool_pack_manage(args: dict[str, Any]) -> dict[str, Any]:
     return _text_result(out)
 
 
+def _tool_hosts() -> dict[str, Any]:
+    from .core.browser import ALLOWED_HOSTS, load_user_hosts
+
+    return _text_result({"shipped": ALLOWED_HOSTS, "user": load_user_hosts()})
+
+
+def _tool_bulk(
+    args: dict[str, Any],
+    *,
+    store: Store | None = None,
+    limiter: Limiter | None = None,
+) -> dict[str, Any]:
+    from .core import bulk as _bulk
+
+    action = str(args.get("action") or "status").strip().lower()
+    if action not in ("status", "warm"):
+        return _text_result(
+            {"error": f"Invalid bulk action {action!r}; expected 'status' or 'warm'."},
+            is_error=True,
+        )
+
+    raw_sources = args.get("sources")
+    if raw_sources is not None:
+        if not isinstance(raw_sources, list):
+            return _text_result({"error": "'sources' must be an array of bulk source names"}, is_error=True)
+        norm_sources = [str(s).strip().lower() for s in raw_sources if str(s).strip()]
+        bad = [s for s in norm_sources if s not in _bulk.ALL_BULK_SOURCES]
+        if bad:
+            return _text_result(
+                {
+                    "error": (
+                        f"Unknown bulk source(s) {', '.join(bad)} "
+                        f"(valid: {', '.join(_bulk.ALL_BULK_SOURCES)})"
+                    )
+                },
+                is_error=True,
+            )
+    else:
+        norm_sources = None
+
+    if action == "status":
+        statuses = _bulk.inspect_all_bulk_statuses()
+        if norm_sources is not None:
+            statuses = {k: statuses[k] for k in norm_sources}
+        return _text_result(statuses)
+
+    if bool(args.get("all", False)):
+        targets: list[str] = list(_bulk.ALL_BULK_SOURCES)
+    elif norm_sources:
+        targets = norm_sources
+    else:
+        targets = list(_bulk.INVESTIGATE_BULK_SOURCES)
+
+    raw_cycles = args.get("cycles")
+    if raw_cycles is not None:
+        if not isinstance(raw_cycles, list):
+            return _text_result({"error": "'cycles' must be an array of integer election years"}, is_error=True)
+        try:
+            cycles_tuple = tuple(int(c) for c in raw_cycles) or (2024,)
+        except (TypeError, ValueError):
+            return _text_result({"error": "'cycles' must contain valid integers (e.g. [2024])"}, is_error=True)
+    else:
+        cycles_tuple = (2024,)
+
+    rep = _bulk.warm_bulk_sources(
+        targets,
+        store=store,
+        limiter=limiter,
+        refresh=bool(args.get("refresh", False)),
+        cycles=cycles_tuple,
+    )
+    return _text_result(rep)
+
+
 _NO_STORE_TOOLS: frozenset[str] = frozenset({
     "proviso_sources",
     "proviso_archive_verify",
@@ -918,6 +1054,7 @@ _NO_STORE_TOOLS: frozenset[str] = frozenset({
     "proviso_gate_get",
     "proviso_feedback",
     "proviso_pack_manage",
+    "proviso_hosts",
 })
 
 
@@ -928,6 +1065,7 @@ _STORE_TOOL_NAMES = frozenset({
     "proviso_record",
     "proviso_limits",
     "proviso_gate_cancel",
+    "proviso_bulk",
 })
 
 
@@ -965,10 +1103,17 @@ def call_mcp_tool(
         "proviso_gate_get": lambda: _tool_gate_get(args, store=store),
         "proviso_feedback": lambda: _tool_feedback(args),
         "proviso_pack_manage": lambda: _tool_pack_manage(args),
+        "proviso_hosts": lambda: _tool_hosts(),
     }
     if name in no_store_handlers:
         try:
             return no_store_handlers[name]()
+        except Exception as e:
+            return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
+
+    if name == "proviso_bulk" and str(args.get("action") or "status").strip().lower() == "status":
+        try:
+            return _tool_bulk(args)
         except Exception as e:
             return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
 
@@ -1006,6 +1151,7 @@ def call_mcp_tool(
             "proviso_record": lambda: _tool_record(args, store=active_store),
             "proviso_limits": lambda: _tool_limits(args, limiter=call_limiter),
             "proviso_gate_cancel": lambda: _tool_gate_cancel(args, store=active_store),
+            "proviso_bulk": lambda: _tool_bulk(args, store=active_store, limiter=call_limiter),
         }
         return handlers[name]()
     except Exception as e:
@@ -1252,7 +1398,14 @@ def serve_stdio(
             if run_inline or pool is None:
                 call_store = active_store
                 call_limiter = active_limiter
-                if tool_name in _STORE_TOOLS:
+                needs_store = (
+                    tool_name in _STORE_TOOLS
+                    and not (
+                        tool_name == "proviso_bulk"
+                        and str(tool_args.get("action") or "status").strip().lower() == "status"
+                    )
+                )
+                if needs_store:
                     call_store, call_limiter = _ensure_inline_store()
 
                 def _inline_progress(
@@ -1344,7 +1497,14 @@ def serve_stdio(
                 try:
                     if _entry.cancel_event.is_set():
                         raise RequestCancelled("Request cancelled before execution")
-                    if _tool_name in _STORE_TOOLS:
+                    needs_store = (
+                        _tool_name in _STORE_TOOLS
+                        and not (
+                            _tool_name == "proviso_bulk"
+                            and str(_tool_args.get("action") or "status").strip().lower() == "status"
+                        )
+                    )
+                    if needs_store:
                         resolved_path = store_path if store_path is not None else db_location().path
                         with Store(resolved_path) as w_store:
                             w_limiter = Limiter(w_store)

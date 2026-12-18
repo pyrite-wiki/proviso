@@ -41,6 +41,22 @@ class Location:
         self.path, self.why, self.legacy, self.notice = path, why, legacy, notice
 
 
+def _safe_exists(path: Path) -> bool:
+    """Return True if `path` exists; treat unreadable/permission-denied paths as absent."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_home() -> Path | None:
+    """Return Path.home() or None when $HOME cannot be resolved."""
+    try:
+        return Path.home()
+    except RuntimeError:
+        return None
+
+
 def find_legacy(env_var: str, leaf: str) -> Location | None:
     """First legacy location for `leaf` that is set or exists, else None.
 
@@ -53,10 +69,12 @@ def find_legacy(env_var: str, leaf: str) -> Location | None:
         if explicit:
             return Location(Path(explicit).expanduser(), f"{var} is set (legacy evidence-search variable)",
                             True, f"{var}={explicit}")
-    home = Path.home()
+    home = _safe_home()
+    if home is None:
+        return None
     for root in LEGACY_ROOTS:
         cand = home / root / leaf
-        if cand.exists():
+        if _safe_exists(cand):
             return Location(cand, f"no {home / '.proviso' / leaf}; found legacy {cand}", True,
                             str(home / root))
     return None
@@ -80,8 +98,12 @@ def resolve_location(env_var: str, leaf: str) -> Location:
     explicit = os.environ.get(env_var)
     if explicit:
         return Location(Path(explicit).expanduser(), f"{env_var} is set")
-    current = Path.home() / ".proviso" / leaf
-    if current.exists():
+    home = _safe_home()
+    if home is None:
+        fallback = Path(leaf)
+        return Location(fallback, f"$HOME unavailable; defaulting to {fallback}")
+    current = home / ".proviso" / leaf
+    if _safe_exists(current):
         return Location(current, f"{current} exists")
     legacy = find_legacy(env_var, leaf)
     if legacy is not None:
@@ -132,15 +154,18 @@ def _resolve(env_var: str, leaf: str) -> Path:
 #: parallel workers spend one budget, not one each. That makes an override
 #: necessary rather than merely convenient: a test suite (or a second profile)
 #: must be able to get its own ledger instead of racing the real one.
-_INITIAL_DEFAULT_DB = _resolve("PROVISO_DB", "store.db")
-DEFAULT_DB = _INITIAL_DEFAULT_DB
+#: Resolved lazily via `db_location()` / `default_db_path()` so importing
+#: `proviso.core.store` (or running `proviso --help` in read-only $HOME
+#: sandboxes) never touches the filesystem.
+_INITIAL_DEFAULT_DB: Path | None = None
+DEFAULT_DB: Path | None = _INITIAL_DEFAULT_DB
 
 
 def db_location() -> Location:
     """The active ledger location and why, honouring monkeypatched DEFAULT_DB."""
     if os.environ.get("PROVISO_DB"):
         return resolve_location("PROVISO_DB", "store.db")
-    if DEFAULT_DB != _INITIAL_DEFAULT_DB:
+    if DEFAULT_DB is not None and DEFAULT_DB != _INITIAL_DEFAULT_DB:
         return Location(Path(DEFAULT_DB), "DEFAULT_DB override")
     return resolve_location("PROVISO_DB", "store.db")
 
@@ -184,6 +209,17 @@ CREATE TABLE IF NOT EXISTS records (
     fetched_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_records_source_q ON records(source, query);
+CREATE TABLE IF NOT EXISTS record_provenance (
+    record_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    url TEXT,
+    raw_sha256 TEXT,
+    archive_path TEXT,
+    capture_id TEXT,
+    method TEXT,
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_record_prov_sha ON record_provenance(raw_sha256);
 -- Consecutive failures per source, for escalating backoff.
 --
 -- Fixed windows assume every call has an equal chance of working. A source
@@ -516,19 +552,91 @@ class Store:
         return sorted(r[0] for r in rows)
 
     # ---- full upstream records ------------------------------------------
-    def put_record(self, record_id: str, source: str, query: str, payload: dict) -> None:
+    def put_record(
+        self,
+        record_id: str,
+        source: str,
+        query: str,
+        payload: dict,
+        *,
+        provenance: dict | None = None,
+    ) -> None:
         """Persist one upstream object verbatim, keyed for later retrieval."""
+        now = time.time()
         self.conn.execute(
             "INSERT OR REPLACE INTO records VALUES (?,?,?,?,?)",
-            (record_id, source, query, json.dumps(payload), time.time()))
+            (record_id, source, query, json.dumps(payload), now))
+        if provenance:
+            self.put_record_provenance(record_id, source, provenance, recorded_at=now)
 
-    def try_put_record(self, record_id: str, source: str, query: str, payload: dict) -> bool:
+    def try_put_record(
+        self,
+        record_id: str,
+        source: str,
+        query: str,
+        payload: dict,
+        *,
+        provenance: dict | None = None,
+    ) -> bool:
         """Persist one upstream object, returning False rather than raising on DB errors."""
         try:
-            self.put_record(record_id, source, query, payload)
+            self.put_record(record_id, source, query, payload, provenance=provenance)
             return True
         except Exception:
             return False
+
+    def put_record_provenance(
+        self,
+        record_id: str,
+        source: str,
+        provenance: dict,
+        *,
+        recorded_at: float | None = None,
+    ) -> None:
+        """Align a stored record with its retrieval URL and `$PROVISO_ARCHIVE` SHA-256."""
+        arch = provenance.get("archive_ref") if isinstance(provenance.get("archive_ref"), dict) else {}
+        raw_sha = str(provenance.get("raw_sha256") or arch.get("sha256") or "")
+        arch_path = str(provenance.get("archive_path") or arch.get("path") or "")
+        cap_id = str(provenance.get("capture_id") or arch.get("capture_id") or "")
+        url = str(provenance.get("url") or "")
+        method = str(provenance.get("method") or "")
+        self.conn.execute(
+            "INSERT OR REPLACE INTO record_provenance "
+            "(record_id, source, url, raw_sha256, archive_path, capture_id, method, recorded_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (
+                record_id,
+                source,
+                url or None,
+                raw_sha or None,
+                arch_path or None,
+                cap_id or None,
+                method or None,
+                float(recorded_at if recorded_at is not None else time.time()),
+            ),
+        )
+
+    def get_record_provenance(self, record_id: str) -> dict | None:
+        """Return aligned archive/URL provenance for `record_id`, if recorded."""
+        try:
+            row = self.conn.execute(
+                "SELECT url, raw_sha256, archive_path, capture_id, method, recorded_at "
+                "FROM record_provenance WHERE record_id=?",
+                (record_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if not row:
+            return None
+        out = {
+            "url": row[0],
+            "raw_sha256": row[1],
+            "archive_path": row[2],
+            "capture_id": row[3],
+            "method": row[4],
+            "recorded_at": row[5],
+        }
+        return {k: v for k, v in out.items() if v is not None}
 
     def get_record(self, record_id: str):
         row = self.conn.execute(
@@ -536,8 +644,12 @@ class Store:
             (record_id,)).fetchone()
         if not row:
             return None
-        return {"record_id": record_id, "source": row[1], "query": row[2],
-                "fetched_at": row[3], "payload": json.loads(row[0])}
+        rec = {"record_id": record_id, "source": row[1], "query": row[2],
+               "fetched_at": row[3], "payload": json.loads(row[0])}
+        prov = self.get_record_provenance(record_id)
+        if prov:
+            rec["provenance"] = prov
+        return rec
 
     def _records_where(self, source: str | None = None, query: str | None = None) -> tuple[str, list]:
         where, args = [], []

@@ -146,3 +146,238 @@ def run_setup(
     say(f"\nready: {rd.get('sources_ready')} of {rd.get('sources_total')} sources.")
     say('Next: proviso investigate "<organization>"   |   for agents: proviso skill install, or add the MCP server (see README).')
     return 0
+
+
+SUPPORTED_CLIENTS: tuple[str, ...] = ("claude", "cursor", "codex", "antigravity", "pi")
+
+
+def client_skill_dir(client: str) -> Path:
+    """Return the skill installation directory for `client`."""
+    from pathlib import Path
+
+    home = Path.home()
+    mapping = {
+        "claude": home / ".claude" / "skills" / "proviso-usage",
+        "codex": home / ".codex" / "skills" / "proviso-usage",
+        "cursor": home / ".cursor" / "skills" / "proviso-usage",
+        "antigravity": home / ".gemini" / "antigravity" / "skills" / "proviso-usage",
+        "pi": home / ".pi" / "agent" / "skills" / "proviso-usage",
+    }
+    key = (client or "").strip().lower()
+    if key not in mapping:
+        raise ValueError(f"Unknown client {client!r}; expected one of: {', '.join(SUPPORTED_CLIENTS)}")
+    return mapping[key]
+
+
+def install_skill_files(
+    dest_dir: Path,
+    *,
+    force: bool = False,
+    dry_run: bool = False,
+    require_empty_unless_force: bool = True,
+) -> tuple[list[str], str]:
+    """Copy bundled `proviso-usage` SKILL.md and references into `dest_dir`.
+
+    Returns `(files, status)` where `status` is `'installed'`, `'updated'`, or `'already_installed'`.
+    Raises `FileExistsError` when `require_empty_unless_force=True` and `SKILL.md` exists without `force`.
+    """
+    import shutil as _shutil
+    from ..mcp_server import skill_asset_dir
+
+    src_dir = skill_asset_dir()
+    if not (src_dir / "SKILL.md").is_file():
+        raise FileNotFoundError("bundled proviso-usage skill not found")
+
+    exists = (dest_dir / "SKILL.md").exists()
+    if exists and not force:
+        if require_empty_unless_force:
+            raise FileExistsError(f"{dest_dir} already contains SKILL.md (re-run with --force to overwrite)")
+        return [str(dest_dir / "SKILL.md")], "already_installed"
+
+    planned = [str(dest_dir / "SKILL.md")]
+    ref_src = src_dir / "references"
+    ref_files: list[Path] = []
+    if ref_src.is_dir():
+        for f in sorted(ref_src.iterdir()):
+            if f.is_file() and f.name != "feedback-protocol.md":
+                ref_files.append(f)
+                planned.append(str(dest_dir / "references" / f.name))
+
+    status = "updated" if exists else "installed"
+    if dry_run:
+        return planned, status
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    _shutil.copy2(src_dir / "SKILL.md", dest_dir / "SKILL.md")
+    if ref_files:
+        ref_dst = dest_dir / "references"
+        ref_dst.mkdir(parents=True, exist_ok=True)
+        for f in ref_files:
+            _shutil.copy2(f, ref_dst / f.name)
+    return planned, status
+
+
+def _resolve_mcp_command() -> tuple[str, list[str]]:
+    import shutil as _shutil
+
+    if _shutil.which("proviso-mcp"):
+        return "proviso-mcp", []
+    if _shutil.which("uvx"):
+        return "uvx", ["proviso-research", "mcp"]
+    return sys.executable, ["-m", "proviso.mcp_server"]
+
+
+def _client_mcp_target(client: str) -> tuple[Path | None, str]:
+    from pathlib import Path
+
+    home = Path.home()
+    key = client.strip().lower()
+    if key == "claude":
+        return home / ".claude.json", "json"
+    if key == "cursor":
+        return home / ".cursor" / "mcp.json", "json"
+    if key == "antigravity":
+        return home / ".gemini" / "antigravity" / "mcp_config.json", "json"
+    if key == "codex":
+        return home / ".codex" / "config.toml", "toml"
+    if key == "pi":
+        return None, "none"
+    raise ValueError(f"Unknown client {client!r}")
+
+
+def _toml_quote(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _format_codex_toml_block(command: str, args: list[str], email: str | None) -> str:
+    args_lit = ", ".join(_toml_quote(a) for a in args)
+    lines = [
+        "[mcp_servers.proviso]",
+        f"command = {_toml_quote(command)}",
+        f"args = [{args_lit}]",
+    ]
+    if email:
+        lines.extend([
+            "",
+            "[mcp_servers.proviso.env]",
+            f"PROVISO_CONTACT_EMAIL = {_toml_quote(email)}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _remove_toml_section(text: str, section_prefix: str) -> str:
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            header = stripped[1:-1].strip()
+            if header == section_prefix or header.startswith(section_prefix + "."):
+                skipping = True
+                continue
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return "".join(kept)
+
+
+def init_client(
+    client: str,
+    *,
+    contact_email: str | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Zero-config setup for `claude|cursor|codex|antigravity|pi` (skill + MCP config)."""
+    import json
+    import re as _re
+
+    key = (client or "").strip().lower()
+    if key not in SUPPORTED_CLIENTS:
+        raise ValueError(f"Unknown client {client!r}; expected one of: {', '.join(SUPPORTED_CLIENTS)}")
+
+    cleaned_email: str | None = None
+    email_path: str | None = None
+    if contact_email is not None:
+        cleaned_email = _config.validate_contact_email(contact_email)
+        if dry_run:
+            email_path = str(_config.config_path())
+        else:
+            p_cfg, _ = _config.set_config_value("contact-email", cleaned_email)
+            email_path = str(p_cfg)
+    else:
+        eff_email, _src = _http.contact_email_info()
+        if eff_email:
+            cleaned_email = eff_email
+
+    skill_dest = client_skill_dir(key)
+    skill_files, skill_status = install_skill_files(
+        skill_dest,
+        force=force,
+        dry_run=dry_run,
+        require_empty_unless_force=False,
+    )
+
+    mcp_path, fmt = _client_mcp_target(key)
+    command, args = _resolve_mcp_command()
+    mcp_status = "not_applicable"
+    if mcp_path is not None and fmt == "json":
+        existing_obj: dict = {}
+        if mcp_path.exists():
+            raw_txt = mcp_path.read_text(encoding="utf-8").strip()
+            if raw_txt:
+                parsed = json.loads(raw_txt)
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"{mcp_path} must contain a top-level JSON object")
+                existing_obj = parsed
+        servers = existing_obj.get("mcpServers")
+        if servers is None:
+            servers = {}
+        elif not isinstance(servers, dict):
+            raise ValueError(f"{mcp_path} 'mcpServers' must be a JSON object")
+        had_entry = "proviso" in servers
+        if had_entry and not force:
+            mcp_status = "already_configured"
+        else:
+            entry: dict[str, object] = {"command": command, "args": list(args)}
+            if cleaned_email:
+                entry["env"] = {"PROVISO_CONTACT_EMAIL": cleaned_email}
+            servers = dict(servers)
+            servers["proviso"] = entry
+            updated_obj = dict(existing_obj)
+            updated_obj["mcpServers"] = servers
+            mcp_status = "updated" if had_entry else "configured"
+            if not dry_run:
+                mcp_path.parent.mkdir(parents=True, exist_ok=True)
+                mcp_path.write_text(json.dumps(updated_obj, indent=2) + "\n", encoding="utf-8")
+    elif mcp_path is not None and fmt == "toml":
+        existing_txt = mcp_path.read_text(encoding="utf-8") if mcp_path.exists() else ""
+        has_section = bool(_re.search(r"^\s*\[mcp_servers\.proviso(?:\]|\.)", existing_txt, _re.M))
+        if has_section and not force:
+            mcp_status = "already_configured"
+        else:
+            base_txt = _remove_toml_section(existing_txt, "mcp_servers.proviso") if has_section else existing_txt
+            if base_txt and not base_txt.endswith("\n"):
+                base_txt += "\n"
+            if base_txt.strip():
+                base_txt = base_txt.rstrip() + "\n\n"
+            new_txt = base_txt + _format_codex_toml_block(command, args, cleaned_email)
+            mcp_status = "updated" if has_section else "configured"
+            if not dry_run:
+                mcp_path.parent.mkdir(parents=True, exist_ok=True)
+                mcp_path.write_text(new_txt, encoding="utf-8")
+
+    return {
+        "client": key,
+        "dry_run": bool(dry_run),
+        "skill_dir": str(skill_dest),
+        "skill_status": skill_status,
+        "skill_files": skill_files,
+        "mcp_config": str(mcp_path) if mcp_path is not None else None,
+        "mcp_status": mcp_status,
+        "mcp_command": [command, *args] if mcp_path is not None else None,
+        "contact_email_configured": bool(cleaned_email),
+        "config_path": email_path,
+    }

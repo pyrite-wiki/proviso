@@ -40,6 +40,7 @@ from ..core.results import (
     VerifiedAbsence,
     verified_absence,
 )
+from ..core.session import SourceSession
 from ..core.source import RecognizedEmpty, run_source
 from ..core.store import Store, open_store
 
@@ -639,22 +640,27 @@ def _search_one_registry(
 
     bucket = f"{SOURCE}_{reg}"
 
+    tx = active_transport()
+    req_fn = fetch if (tx is None or tx is DEFAULT_TRANSPORT) else tx.get
+    sess = SourceSession(
+        SOURCE,
+        norm_name,
+        store=store,
+        limiter=limiter,
+        use_cache=False,
+        fetch_fn=req_fn,
+    )
+
     def _guarded_get(req_url: str, *, source: str, query: str = "", headers: dict | None = None):
-        allowed, retry, why = limiter.reserve(bucket)
-        if not allowed:
-            return None, RateLimited(
-                query=query,
-                coverage=Coverage(queried=[source], rate_limited=[source]),
-                source=source,
-                retry_after_s=math.ceil(retry) if retry else None,
-                detail=why,
-            )
-        tx = active_transport()
-        req_fn = fetch if (tx is None or tx is DEFAULT_TRANSPORT) else tx.get
-        body, err = req_fn(req_url, source=source, query=query, headers=headers)
-        # Never charge 404/NOT_FOUND as a rate-limit error streak on registry existence checks
-        note_err = None if (err is not None and getattr(err, "mechanism", None) == Blocker.NOT_FOUND) else err
-        limiter.note_outcome(bucket, note_err)
+        step = sess.get(
+            req_url,
+            bucket=bucket,
+            http_source=source,
+            headers=headers or {},
+            ignore_mechanisms=frozenset({Blocker.NOT_FOUND}),
+            query_label=query,
+        )
+        body, err = step.body, step.outcome
 
         # Large npm packuments (e.g. @types/node) can hit byte caps; retry once with corgi Accept header
         if (
@@ -662,19 +668,17 @@ def _search_one_registry(
             and err is not None
             and "safety cap" in str(getattr(err, "detail", "")).lower()
         ):
-            ok2, retry2, why2 = limiter.reserve(bucket, wait_spacing=True)
-            if not ok2:
-                return None, RateLimited(
-                    query=query,
-                    coverage=Coverage(queried=[source], rate_limited=[source]),
-                    source=source,
-                    retry_after_s=math.ceil(retry2) if retry2 else None,
-                    detail=why2,
-                )
             corgi_hdrs = _headers(accept="application/vnd.npm.install-v1+json")
-            body, err = req_fn(req_url, source=source, query=query, headers=corgi_hdrs)
-            note_err2 = None if (err is not None and getattr(err, "mechanism", None) == Blocker.NOT_FOUND) else err
-            limiter.note_outcome(bucket, note_err2)
+            step2 = sess.get(
+                req_url,
+                bucket=bucket,
+                http_source=source,
+                headers=corgi_hdrs,
+                wait_spacing=True,
+                ignore_mechanisms=frozenset({Blocker.NOT_FOUND}),
+                query_label=query,
+            )
+            body, err = step2.body, step2.outcome
             if err is None and body is not None:
                 corgi_used["flag"] = True
         return body, err

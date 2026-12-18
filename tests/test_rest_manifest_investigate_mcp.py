@@ -323,6 +323,8 @@ def test_mcp_server_jsonrpc_and_cli_tools(tmp_path, monkeypatch, capsys):
         "proviso_extract",
         "proviso_record",
         "proviso_limits",
+        "proviso_bulk",
+        "proviso_hosts",
         "proviso_gate_list",
         "proviso_gate_get",
         "proviso_gate_cancel",

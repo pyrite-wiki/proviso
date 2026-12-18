@@ -262,6 +262,8 @@ def build_builtin_specs(
                 ),
             ),
             run=_r._run_courtlistener,
+            investigate_default=True,
+            provides_ids=("dockets",),
             conformance_probes=(
                 _P("courtlistener.search", "probe"),
                 _P("courtlistener.docket", "", options={"docket": "dcd:1:26-cv-01352"}),
@@ -395,6 +397,8 @@ def build_builtin_specs(
                 _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
             ),
             run=_r._run_usaspending,
+            investigate_default=True,
+            provides_ids=("uei", "award_ids"),
             conformance_probes=(
                 _P("usaspending.search", "Probe LLC"),
                 _P("usaspending.counts", "Probe LLC", options={"count": True}),
@@ -481,6 +485,7 @@ def build_builtin_specs(
                 ),
             ),
             run=_r._run_fedreg,
+            investigate_default=True,
             conformance_probes=(_P("federal_register.search", "probe"),),
         ),
         _spec(
@@ -530,6 +535,8 @@ def build_builtin_specs(
                 ),
             ),
             run=_r._run_lda,
+            investigate_default=True,
+            provides_ids=("ein",),
             conformance_probes=(_P("lda.search", "", options={"client": "Probe LLC"}),),
         ),
         _spec(
@@ -657,6 +664,8 @@ def build_builtin_specs(
                 _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
             ),
             run=_r._run_samgov,
+            investigate_default=True,
+            provides_ids=("uei", "award_ids"),
             conformance_probes=(_P("samgov.search", "probe"),),
         ),
         _spec(
@@ -724,6 +733,8 @@ def build_builtin_specs(
                 _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
             ),
             run=_r._run_exclusions,
+            provides_ids=("uei",),
+            accepts_pivots=("uei",),
             conformance_probes=(
                 _P("exclusions.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/exclusions"}),
             ),
@@ -761,6 +772,9 @@ def build_builtin_specs(
                 _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
             ),
             run=_r._run_nonprofit,
+            investigate_default=True,
+            provides_ids=("ein",),
+            accepts_pivots=("ein",),
             conformance_probes=(_P("nonprofit.search", "Probe Foundation"),),
         ),
         _spec(
@@ -818,6 +832,9 @@ def build_builtin_specs(
                 _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
             ),
             run=_r._run_sec,
+            investigate_default=True,
+            provides_ids=("cik",),
+            accepts_pivots=("cik",),
             conformance_probes=(
                 _P("sec.fulltext", '"Probe Corp"', env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@proviso-research.dev"}),
                 _P("sec.submissions", "", options={"company": "0001070985"}, env={"PROVISO_CONTACT_EMAIL": "proviso-conformance@proviso-research.dev"}),
@@ -895,6 +912,9 @@ def build_builtin_specs(
                 _A("--page", type=int, default=1, option_help="int page number (default: 1)"),
             ),
             run=_r._run_gleif,
+            investigate_default=True,
+            provides_ids=("lei", "domains"),
+            accepts_pivots=("lei",),
             conformance_probes=(
                 _P("gleif.search", "Probe Corp"),
                 _P("gleif.hierarchy", "", options={"lei": "549300PROBESUB000139"}),
@@ -946,6 +966,7 @@ def build_builtin_specs(
                 _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
             ),
             run=_r._run_sanctions,
+            investigate_default=True,
             conformance_probes=(
                 _P("sanctions.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/sanctions"}),
             ),
@@ -986,6 +1007,8 @@ def build_builtin_specs(
                 _A("--cache-dir", cli_only=True, help="local FARA bulk SQLite cache directory"),
             ),
             run=_r._run_fara,
+            investigate_default=True,
+            provides_ids=("fara_reg_numbers", "domains"),
             conformance_probes=(
                 _P("fara.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/fara"}),
             ),
@@ -1029,6 +1052,7 @@ def build_builtin_specs(
                 ),
             ),
             run=_r._run_wayback,
+            provides_ids=("domains",),
             conformance_probes=(_P("wayback.search", "https://example.gov/contract"),),
         ),
         _spec(
@@ -1187,6 +1211,8 @@ def build_builtin_specs(
                 _A("--nvd", action="store_true", help="query NIST NVD CVE 2.0 API instead of CISA KEV catalog"),
             ),
             run=_r._run_kev,
+            provides_ids=("cve",),
+            accepts_pivots=("cve",),
             conformance_probes=(_P("kev.search", "probe"),),
         ),
         _spec(
@@ -1210,6 +1236,8 @@ def build_builtin_specs(
             trim_emit_limit=True,
             args=(_A("--active-only", action="store_true", help="exclude expired certificates"),),
             run=_r._run_crtsh,
+            provides_ids=("domains",),
+            accepts_pivots=("domains",),
             conformance_probes=(_P("crtsh.search", "probe.example.gov"),),
         ),
         _spec(
@@ -1237,6 +1265,7 @@ def build_builtin_specs(
                 _A("--violators-only", action="store_true", help="only facilities currently in non-compliance"),
             ),
             run=_r._run_epa,
+            investigate_default=True,
             conformance_probes=(_P("epa.search", "Probe"),),
         ),
         _spec(
@@ -1296,6 +1325,7 @@ def build_builtin_specs(
                 _A("--state", help="two-letter state filter", option_help="2-letter U.S. state filter"),
             ),
             run=_r._run_cfpb,
+            investigate_default=True,
             conformance_probes=(_P("cfpb.search", "Probe"),),
         ),
         _spec(
@@ -1335,6 +1365,7 @@ def build_builtin_specs(
                 _A("--cache-dir", cli_only=True, help="local bulk index cache directory"),
             ),
             run=_r._run_icij,
+            investigate_default=True,
             conformance_probes=(
                 _P("icij.search", "Probe Entity", options={"cache_dir": "{tmp_dir}/icij"}),
             ),
@@ -1510,6 +1541,8 @@ def build_builtin_specs(
                 ),
             ),
             run=_r._run_osv,
+            provides_ids=("cve", "ghsa"),
+            accepts_pivots=("cve", "ghsa"),
             conformance_probes=(
                 _P("osv.search", "jinja2", options={"ecosystem": "PyPI", "version": "2.4.1"}),
                 _P("osv.by_id", "GHSA-jfh8-c2jp-5v3q"),

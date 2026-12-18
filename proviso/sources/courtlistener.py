@@ -28,6 +28,7 @@ from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe,
                             RateLimited, Result, VerifiedAbsence, absence_meta,
                             replay_cached, verified_absence)
+from ..core.session import SourceSession
 from ..core.source import (
     RecognizedEmpty,
     ensure_exact_phrase,
@@ -643,21 +644,27 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 if replayed is not None:
                     return replayed
 
-        allowed, retry, why = limiter.reserve(SOURCE)
-        if not allowed:
-            return RateLimited(query=query, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                               source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
-
+        session = SourceSession(
+            SOURCE,
+            query,
+            store=store,
+            limiter=limiter,
+            use_cache=use_cache,
+            fetch_fn=fetch,
+        )
         t0 = time.time()
         quoted_docket = f'"{docket_num}"'
         search_url = f"{API}/search/?q={quote(quoted_docket)}&type=r&court={quote(court_id)}"
         hdrs = _headers()
-        body, blocked = fetch(search_url, source=SOURCE, query=query, headers=hdrs)
-        limiter.note_outcome(SOURCE, blocked)
-        if blocked:
+        step1 = session.get(search_url, bucket=SOURCE, headers=hdrs, query_label=query)
+        if not step1.ok:
+            blocked = step1.outcome
+            if isinstance(blocked, RateLimited):
+                return blocked
             blocked.coverage = Coverage(queried=[SOURCE], errored={SOURCE: "blocked"},
                                         elapsed_ms=int((time.time() - t0) * 1000))
             return _annotate_auth_blocker(blocked, has_token=bool(hdrs))
+        body = step1.body
 
         try:
             data = json.loads(body)
@@ -791,12 +798,21 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
         page_url = ""
         if docket_url:
             page_url = docket_url + ("&" if "?" in docket_url else "?") + "order_by=desc"
-            page_allowed, page_retry, page_why = limiter.reserve("host:courtlistener.com")
-            if page_allowed:
-                page_html, page_blocked = fetch(page_url, source="host:courtlistener.com", query=query)
-                limiter.note_outcome("host:courtlistener.com", page_blocked, count_failure=False)
-            else:
+            step2 = session.get(
+                page_url,
+                bucket="host:courtlistener.com",
+                count_failure=False,
+                query_label=query,
+            )
+            if isinstance(step2.outcome, RateLimited):
+                page_allowed = False
+                page_retry = step2.outcome.retry_after_s
+                page_why = step2.outcome.detail
                 page_html, page_blocked = None, None
+            elif step2.outcome is not None:
+                page_html, page_blocked = None, step2.outcome
+            else:
+                page_html, page_blocked = step2.body, None
             if page_html and not page_blocked:
                 parsed_html = _parse_docket_html(page_html)
                 last_updated = parsed_html["last_updated"] or last_updated
@@ -1027,6 +1043,13 @@ def docket(spec: str, *, since: str | None = None, grep_pattern: str | None = No
                 meta=common_meta,
             ))
 
+        if docket_id:
+            session.record_provenance(
+                f"{SOURCE}:docket:{docket_id}",
+                dict(primary),
+                query=query,
+                url=page_url or docket_url or search_url,
+            )
         if use_cache:
             try:
                 store.put(

@@ -43,9 +43,9 @@ def load_config() -> dict[str, Any]:
     Never creates directories or files.
     """
     path = config_path()
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}

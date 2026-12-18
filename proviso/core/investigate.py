@@ -53,6 +53,15 @@ DEFAULT_SOURCES: tuple[str, ...] = (
     "courtlistener",
     "fedreg",
 )
+_DEFAULT_ORDER_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(DEFAULT_SOURCES)}
+
+
+def default_investigate_sources() -> list[str]:
+    """Return default `investigate` sources derived from `SourceSpec.investigate_default`."""
+    flagged = [sp.name for sp in all_specs() if getattr(sp, "investigate_default", False)]
+    if not flagged:
+        return list(DEFAULT_SOURCES)
+    return sorted(flagged, key=lambda name: (_DEFAULT_ORDER_INDEX.get(name, len(DEFAULT_SOURCES)), name))
 
 _EIN_RE = re.compile(_extract.IDENTIFIERS["ein"])
 _CIK_URL_RE = re.compile(r"(?:CIK=|/edgar/browse/\?CIK=)(\d{4,10})", re.I)
@@ -747,6 +756,35 @@ def _outcome_dict(o: Outcome, limit: int, verbose: bool) -> dict[str, Any]:
     return d
 
 
+_KEY_ENV_RE = re.compile(r"\b[A-Z][A-Z0-9_]{3,}\b")
+
+
+def _source_ready_status(src: str, sp: Any, *, cl_token_ok: bool, sec_contact_ok: bool, bulk_status_fn: Any, fmt_duration_fn: Any) -> tuple[bool, str, str]:
+    """Return `(is_ready, skip_kind, detail)` for one source inside `run_investigation`.
+
+    `skip_kind` is `""` when ready, `"unconfigured"` for missing credentials/contact,
+    or `"cold_bulk"` for un-warmed/stale bulk indexes.
+    """
+    if src == "courtlistener" and not cl_token_ok:
+        return False, "unconfigured", "CourtListener token not configured"
+    if src == "sec" and not sec_contact_ok:
+        return False, "unconfigured", "SEC contact email not configured (`proviso config set contact-email <email>` or PROVISO_CONTACT_EMAIL)"
+    if sp is not None:
+        req = (getattr(sp, "requires_key", None) or "").strip()
+        if req and "optional" not in req.lower() and src not in ("courtlistener", "sec"):
+            env_vars = [tok for tok in _KEY_ENV_RE.findall(req) if "_" in tok]
+            if env_vars and not any((env_get(v) or "").strip() for v in env_vars):
+                return False, "unconfigured", f"Required key {', '.join(env_vars)} not configured"
+        if sp.driver == "bulk":
+            st = bulk_status_fn(src)
+            if not st["bulk_ready"]:
+                return False, "cold_bulk", COLD_BULK_DETAIL
+            if st.get("stale"):
+                age = f" of {fmt_duration_fn(st['max_age_s'])}" if st.get("max_age_s") else ""
+                return False, "cold_bulk", STALE_BULK_DETAIL.format(age=age)
+    return True, "", ""
+
+
 def run_investigation(
     query: str,
     *,
@@ -758,32 +796,49 @@ def run_investigation(
     use_cache: bool = True,
     max_workers: int = 4,
     include_cold_bulk: bool = False,
+    ready_only: bool = False,
     progress_cb: Callable[[int, int, str], None] | None = None,
     verbose: bool = False,
 ) -> dict[str, Any]:
     """Run a coordinated multi-source sweep and automatic secondary identifier pivots."""
     from .bulk import fmt_duration, inspect_bulk_status
+    from .http import sec_contact_configured
     from ..sources import courtlistener as _courtlistener
 
     with open_store(store) as active_store:
         active_limiter = limiter or Limiter(active_store)
 
-        requested = list(sources) if sources else list(DEFAULT_SOURCES)
+        requested = list(sources) if sources else default_investigate_sources()
         use_exact_entity = _needs_entity_phrase_exact(query)
         cl_token_ok = _courtlistener.token_configured()
+        sec_contact_ok = sec_contact_configured()
 
         active_sources: list[str] = []
         skipped_cold_bulk: list[str] = []
         skipped_unconfigured: list[str] = []
+        skipped_ready: list[tuple[str, str]] = []
         # A stale index is skipped like a cold one: the first query against it
         # would trigger an inline refresh (a ~500 MB download for ICIJ) in the
         # middle of the sweep (#48).
         skip_detail: dict[str, str] = {}
         for src in requested:
+            sp = get_spec(src)
+            if ready_only:
+                is_ready, kind, reason = _source_ready_status(
+                    src,
+                    sp,
+                    cl_token_ok=cl_token_ok,
+                    sec_contact_ok=sec_contact_ok,
+                    bulk_status_fn=inspect_bulk_status,
+                    fmt_duration_fn=fmt_duration,
+                )
+                if not is_ready:
+                    if not (include_cold_bulk and kind == "cold_bulk"):
+                        skipped_ready.append((src, f"{reason} (skipped by --ready)"))
+                        continue
             if src == "courtlistener" and not cl_token_ok:
                 skipped_unconfigured.append(src)
                 continue
-            sp = get_spec(src)
             if not include_cold_bulk and sp is not None and sp.driver == "bulk":
                 st = inspect_bulk_status(src)
                 if not st["bulk_ready"]:
@@ -862,33 +917,13 @@ def run_investigation(
 
         from ..sources import crtsh, exclusions, gleif, kev, nonprofit, osv, sec
 
+        specs_by_name = {sp.name: sp for sp in all_specs()}
+        pivot_capable: dict[str, list[Any]] = {}
+        for sp in specs_by_name.values():
+            for p_kind in getattr(sp, "accepts_pivots", ()) or ():
+                pivot_capable.setdefault(p_kind, []).append(sp)
+
         pivot_tasks: list[tuple[str, Callable[[Store, Limiter], Outcome]]] = []
-        for ein in pivots["ein"][:3]:
-            pivot_tasks.append((
-                f"nonprofit:ein:{ein}",
-                lambda s, l, ein=ein: nonprofit.by_ein(
-                    ein, store=s, limiter=l, use_cache=use_cache
-                ),
-            ))
-        for cik in pivots["cik"][:3]:
-            pivot_tasks.append((
-                f"sec:cik:{cik}",
-                lambda s, l, cik=cik: sec.submissions(
-                    cik, limit=limit, store=s, limiter=l, use_cache=use_cache
-                ),
-            ))
-        if pivots["uei"] and (
-            (lambda st: st["bulk_ready"] and not st.get("stale"))(inspect_bulk_status("exclusions"))
-            or bool((env_get("SAM_API_KEY") or "").strip())
-        ):
-            for uei in pivots["uei"][:3]:
-                if exclusions.is_valid_uei(uei):
-                    pivot_tasks.append((
-                        f"exclusions:uei:{uei}",
-                        lambda s, l, uei=uei: exclusions.by_uei(
-                            uei, store=s, limiter=l, use_cache=use_cache
-                        ),
-                    ))
         already_hierarchy_leis: set[str] = set()
         for out in outcomes.values():
             if not isinstance(out, Hit):
@@ -897,49 +932,109 @@ def run_investigation(
                 meta = res.meta or {}
                 if meta.get("hierarchy_resolved") and meta.get("lei"):
                     already_hierarchy_leis.add(str(meta["lei"]).strip().upper())
-        for lei in pivots["lei"][:2]:
-            if lei not in already_hierarchy_leis:
-                pivot_tasks.append((
-                    f"gleif:hierarchy:{lei}",
-                    lambda s, l, lei=lei: gleif.hierarchy(
-                        lei, store=s, limiter=l, use_cache=use_cache
-                    ),
-                ))
         already_domains = {clean_domain} if "crtsh" in outcomes and clean_domain else set()
-        for dom in pivots["domains"][:2]:
-            if dom not in already_domains:
-                pivot_tasks.append((
-                    f"crtsh:domain:{dom}",
-                    lambda s, l, dom=dom: crtsh.search(
-                        dom, limit=limit, store=s, limiter=l, use_cache=use_cache
-                    ),
-                ))
         already_osv_ids: set[str] = set()
         if "osv" in outcomes and isinstance(outcomes["osv"], Hit):
             for r in outcomes["osv"].results:
                 if (r.meta or {}).get("id"):
                     already_osv_ids.add(str(r.meta["id"]).upper())
-        for adv_id in (pivots["cve"] + pivots["ghsa"])[:3]:
-            if adv_id.upper() not in already_osv_ids:
-                pivot_tasks.append((
-                    f"osv:id:{adv_id}",
-                    lambda s, l, adv_id=adv_id: osv.by_id(
-                        adv_id, store=s, limiter=l, use_cache=use_cache
-                    ),
-                ))
         already_kev_cves: set[str] = set()
         if "kev" in outcomes and isinstance(outcomes["kev"], Hit):
             for r in outcomes["kev"].results:
                 if (r.meta or {}).get("cve_id"):
                     already_kev_cves.add(str(r.meta["cve_id"]).upper())
-        for cve_id in pivots["cve"][:3]:
-            if cve_id.upper() not in already_kev_cves:
-                pivot_tasks.append((
-                    f"kev:cve:{cve_id}",
-                    lambda s, l, cve_id=cve_id: kev.search(
-                        cve_id=cve_id, limit=limit, store=s, limiter=l, use_cache=use_cache
+
+        seen_pivot_keys: set[str] = set()
+
+        def _add_pivot(pkey: str, fn: Callable[[Store, Limiter], Outcome]) -> None:
+            if pkey not in seen_pivot_keys:
+                seen_pivot_keys.add(pkey)
+                pivot_tasks.append((pkey, fn))
+
+        if any(sp.name == "nonprofit" for sp in pivot_capable.get("ein", ())):
+            for ein in pivots["ein"][:3]:
+                _add_pivot(
+                    f"nonprofit:ein:{ein}",
+                    lambda s, l, ein=ein: nonprofit.by_ein(
+                        ein, store=s, limiter=l, use_cache=use_cache
                     ),
-                ))
+                )
+        if any(sp.name == "sec" for sp in pivot_capable.get("cik", ())) and not (ready_only and not sec_contact_ok):
+            for cik in pivots["cik"][:3]:
+                _add_pivot(
+                    f"sec:cik:{cik}",
+                    lambda s, l, cik=cik: sec.submissions(
+                        cik, limit=limit, store=s, limiter=l, use_cache=use_cache
+                    ),
+                )
+        if (
+            any(sp.name == "exclusions" for sp in pivot_capable.get("uei", ()))
+            and pivots["uei"]
+            and (
+                (lambda st: st["bulk_ready"] and not st.get("stale"))(inspect_bulk_status("exclusions"))
+                or bool((env_get("SAM_API_KEY") or "").strip())
+            )
+        ):
+            for uei in pivots["uei"][:3]:
+                if exclusions.is_valid_uei(uei):
+                    _add_pivot(
+                        f"exclusions:uei:{uei}",
+                        lambda s, l, uei=uei: exclusions.by_uei(
+                            uei, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
+        if any(sp.name == "gleif" for sp in pivot_capable.get("lei", ())):
+            for lei in pivots["lei"][:2]:
+                if lei not in already_hierarchy_leis:
+                    _add_pivot(
+                        f"gleif:hierarchy:{lei}",
+                        lambda s, l, lei=lei: gleif.hierarchy(
+                            lei, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
+        if any(sp.name == "crtsh" for sp in pivot_capable.get("domains", ())):
+            for dom in pivots["domains"][:2]:
+                if dom not in already_domains:
+                    _add_pivot(
+                        f"crtsh:domain:{dom}",
+                        lambda s, l, dom=dom: crtsh.search(
+                            dom, limit=limit, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
+        if any(sp.name == "osv" for sp in (pivot_capable.get("cve", ()) + pivot_capable.get("ghsa", ()))):
+            for adv_id in (pivots["cve"] + pivots["ghsa"])[:3]:
+                if adv_id.upper() not in already_osv_ids:
+                    _add_pivot(
+                        f"osv:id:{adv_id}",
+                        lambda s, l, adv_id=adv_id: osv.by_id(
+                            adv_id, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
+        if any(sp.name == "kev" for sp in pivot_capable.get("cve", ())):
+            for cve_id in pivots["cve"][:3]:
+                if cve_id.upper() not in already_kev_cves:
+                    _add_pivot(
+                        f"kev:cve:{cve_id}",
+                        lambda s, l, cve_id=cve_id: kev.search(
+                            cve_id=cve_id, limit=limit, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
+        # Capability-driven pivot dispatch for any custom/plugin SourceSpec declaring accepts_pivots
+        _builtin_pivot_names = {"nonprofit", "sec", "exclusions", "gleif", "crtsh", "osv", "kev"}
+        for p_kind, cap_specs in pivot_capable.items():
+            vals = pivots.get(p_kind) or []
+            if not vals:
+                continue
+            for sp in cap_specs:
+                if sp.name in _builtin_pivot_names or sp.run is None:
+                    continue
+                for val in vals[:2]:
+                    _add_pivot(
+                        f"{sp.name}:{p_kind}:{val}",
+                        lambda s, l, sp=sp, val=val: invoke_source_spec(
+                            sp, str(val), limit=limit, store=s, limiter=l, use_cache=use_cache
+                        ),
+                    )
 
         total_all = len(primary_tasks) + len(pivot_tasks)
 
@@ -963,6 +1058,10 @@ def run_investigation(
     queried_primary = set(outcomes.keys())
     not_queried: list[dict[str, str]] = []
     seen_nq: set[str] = set()
+    for src, reason in skipped_ready:
+        if src not in queried_primary and src not in seen_nq:
+            not_queried.append({"source": src, "reason": reason})
+            seen_nq.add(src)
     for src in skipped_cold_bulk:
         if src not in queried_primary and src not in seen_nq:
             not_queried.append({
@@ -1017,11 +1116,16 @@ def run_investigation(
             weak_only_sources.append(k)
 
     absence_sources = [k for k, o in all_outcomes.items() if isinstance(o, VerifiedAbsence)]
-    incomplete_sources: dict[str, dict[str, str]] = {
-        k: {"type": type(o).__name__, "detail": getattr(o, "detail", "") or getattr(o, "reason", "")}
-        for k, o in all_outcomes.items()
-        if isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman, Held))
-    }
+    incomplete_sources: dict[str, dict[str, str]] = {}
+    for k, o in all_outcomes.items():
+        if not isinstance(o, (AccessBlocker, RateLimited, AwaitingHuman, Held)):
+            continue
+        detail = getattr(o, "detail", "") or getattr(o, "reason", "") or getattr(o, "instructions", "")
+        entry_inc: dict[str, str] = {"type": type(o).__name__, "detail": detail}
+        tok = getattr(o, "resume_token", "")
+        if tok:
+            entry_inc["resume_token"] = str(tok)
+        incomplete_sources[k] = entry_inc
     for src in skipped_cold_bulk:
         incomplete_sources[src] = {
             "type": "ColdBulkSkipped",
@@ -1054,6 +1158,8 @@ def run_investigation(
     if only_weak_matches:
         report["only_weak_matches"] = True
         report["outcome_note"] = "only weak matches"
+    if ready_only:
+        report["ready_only"] = True
     report.update({
         "hits_by_quality": hits_by_quality,
         "domain": clean_domain or None,
@@ -1134,6 +1240,10 @@ def summarize_investigation_outcome(
         and raw_counts.get("VerifiedAbsence", 0) == len(outcomes_by_source)
     ):
         summary_outcome = "VerifiedAbsence"
+    elif raw_counts.get("Held", 0) > 0:
+        summary_outcome = "Held"
+    elif raw_counts.get("AwaitingHuman", 0) > 0:
+        summary_outcome = "AwaitingHuman"
     elif raw_counts.get("RateLimited", 0) > 0:
         summary_outcome = "RateLimited"
     else:
@@ -1285,7 +1395,8 @@ def format_investigation_report(report: dict[str, Any]) -> str:
     if summ["incomplete_sources"]:
         lines.append("\nIncomplete / blocked sources (DO NOT claim negative):")
         for src, info in summ["incomplete_sources"].items():
-            lines.append(f"  [{src}] {info['type']}: {info['detail']}")
+            tok_note = f" (resume_token={info['resume_token']})" if info.get("resume_token") else ""
+            lines.append(f"  [{src}] {info['type']}: {info['detail']}{tok_note}")
 
     not_queried = report.get("not_queried") or []
     if not_queried:
@@ -1389,3 +1500,269 @@ def compact_investigation_report(report: dict[str, Any], *, verbose: bool = Fals
         "results_by_source": compact_outcomes,
     })
     return compact
+
+
+def _collect_hit_rows_by_source(report: dict[str, Any]) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[tuple[str, list[dict[str, Any]]]]]:
+    summ = report.get("summary") or {}
+    candidate_hit_srcs: list[str] = list(summ.get("hit_sources") or [])
+    for src in summ.get("weak_match_sources") or []:
+        if src not in candidate_hit_srcs:
+            candidate_hit_srcs.append(src)
+    for bucket in ("outcomes", "pivot_outcomes"):
+        for src, out_d in (report.get(bucket) or {}).items():
+            if isinstance(out_d, dict) and out_d.get("outcome") == "Hit" and src not in candidate_hit_srcs:
+                candidate_hit_srcs.append(src)
+
+    strong_rows: list[tuple[str, list[dict[str, Any]]]] = []
+    weak_rows: list[tuple[str, list[dict[str, Any]]]] = []
+    seen: set[str] = set()
+    for src in candidate_hit_srcs:
+        if src in seen:
+            continue
+        seen.add(src)
+        out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+        res = out_d.get("results") or []
+        strong_items: list[dict[str, Any]] = []
+        weak_items: list[dict[str, Any]] = []
+        for item in res:
+            if not isinstance(item, dict):
+                continue
+            q = (item.get("meta") or {}).get("match_quality")
+            if q == "weak":
+                weak_items.append(item)
+            else:
+                strong_items.append(item)
+        if strong_items:
+            strong_rows.append((src, strong_items))
+        elif not res and src in (summ.get("hit_sources") or []):
+            strong_rows.append((src, []))
+        if weak_items:
+            weak_rows.append((src, weak_items))
+    return strong_rows, weak_rows
+
+
+def format_investigation_markdown(report: dict[str, Any]) -> str:
+    """Render an investigation report as a shareable Markdown evidence brief."""
+    summary_outcome, outcome_counts = ensure_investigation_outcome(report)
+    summ = report.get("summary") or {}
+    lines: list[str] = [
+        f"# Proviso Investigation: {report.get('query', '')}",
+        "",
+        f"- **Outcome:** `{summary_outcome}`",
+        f"- **Complete sweep (`is_complete`):** `{bool(summ.get('is_complete'))}`",
+        f"- **Sources queried:** {', '.join(f'`{s}`' for s in (report.get('sources_queried') or [])) or '(none)'}",
+    ]
+    if report.get("domain"):
+        lines.append(f"- **Domain:** `{report['domain']}`")
+    if outcome_counts:
+        counts_txt = ", ".join(f"{k}: {v}" for k, v in outcome_counts.items())
+        lines.append(f"- **Outcome counts:** {counts_txt}")
+    if report.get("only_weak_matches"):
+        lines.append("- **Note:** Only weak matches (no exact/strong hits; not a verified absence).")
+
+    non_empty_pivots = {k: v for k, v in (report.get("pivots") or {}).items() if v}
+    if non_empty_pivots:
+        lines.extend(["", "## Discovered Identifier Pivots", ""])
+        for k, vals in non_empty_pivots.items():
+            lines.append(f"- **{k}:** {', '.join(f'`{v}`' for v in vals[:10])}")
+
+    strong_rows, weak_rows = _collect_hit_rows_by_source(report)
+    if strong_rows:
+        lines.extend(["", "## Hits", ""])
+        for src, items in strong_rows:
+            out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+            tot = out_d.get("total_matches")
+            tot_txt = f" (total_matches={tot})" if tot is not None else ""
+            lines.append(f"### `{src}` — {len(items)} shown{tot_txt}")
+            lines.append("")
+            for item in items[:10]:
+                title = str(item.get("title") or item.get("url") or "Result").strip()
+                url = str(item.get("url") or "").strip()
+                meta = item.get("meta") or {}
+                qual = meta.get("match_quality")
+                rid = meta.get("record_id")
+                badge = f" [{qual}]" if qual else ""
+                rid_txt = f" (`{rid}`)" if rid else ""
+                link = f"[{title}]({url})" if url else title
+                lines.append(f"- {link}{badge}{rid_txt}")
+                snip = " ".join(str(item.get("snippet") or "").split())
+                if snip:
+                    lines.append(f"  > {snip[:240]}")
+            lines.append("")
+
+    if weak_rows:
+        lines.extend(["", "## Possible (Weak) Matches", ""])
+        for src, items in weak_rows:
+            lines.append(f"### `{src}` — {len(items)} weak match(es)")
+            lines.append("")
+            for item in items[:5]:
+                title = str(item.get("title") or item.get("url") or "Result").strip()
+                url = str(item.get("url") or "").strip()
+                link = f"[{title}]({url})" if url else title
+                lines.append(f"- {link}")
+            lines.append("")
+
+    abs_srcs = summ.get("verified_absence_sources") or []
+    if abs_srcs:
+        lines.extend(["## Bounded Verified Absences", ""])
+        for src in abs_srcs:
+            out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+            ns = ", ".join(out_d.get("not_searched") or [])
+            cav = " ".join(out_d.get("caveats") or [])
+            detail_bits = [b for b in (f"not_searched: {ns}" if ns else "", f"caveats: {cav}" if cav else "") if b]
+            suffix = f" — {'; '.join(detail_bits)}" if detail_bits else ""
+            lines.append(f"- **`{src}`:** 0 matches{suffix}")
+        lines.append("")
+
+    inc = summ.get("incomplete_sources") or {}
+    if inc:
+        lines.extend(["## Incomplete / Blocked Sources (DO NOT Claim Negative)", ""])
+        for src, info in inc.items():
+            tok = f" (resume_token=`{info['resume_token']}`)" if info.get("resume_token") else ""
+            lines.append(f"- **`{src}` ({info.get('type', 'Incomplete')}):** {info.get('detail', '')}{tok}")
+        lines.append("")
+
+    not_queried = report.get("not_queried") or []
+    if not_queried:
+        lines.extend(["## Not Queried", ""])
+        for entry in not_queried:
+            if isinstance(entry, dict) and entry.get("source"):
+                lines.append(f"- **`{entry['source']}`:** {entry.get('reason', 'not queried')}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_investigation_html(report: dict[str, Any]) -> str:
+    """Render an investigation report as a self-contained HTML brief using gate_page typography."""
+    import html as _html
+    from .gate_page import CSS as _GATE_CSS, _safe_url
+
+    summary_outcome, outcome_counts = ensure_investigation_outcome(report)
+    summ = report.get("summary") or {}
+    query = str(report.get("query") or "")
+    strong_rows, weak_rows = _collect_hit_rows_by_source(report)
+
+    extra_css = """
+.badge{display:inline-block;padding:2px 8px;border:1px solid var(--rule);
+       font-family:"IBM Plex Mono",monospace;font-size:11px;letter-spacing:.08em;
+       text-transform:uppercase;background:var(--paper);color:var(--ink)}
+.badge.ok{border-color:var(--verified);color:var(--verified)}
+.badge.warn{border-color:var(--stamp);color:var(--stamp)}
+.brief-section{margin:0 0 24px}
+.brief-section h2{font-size:22px;margin:0 0 12px;border-bottom:1px solid var(--rule);padding-bottom:6px;font-weight:600}
+.brief-card{background:var(--card);border:1px solid var(--rule);border-left:4px solid var(--ink);
+            box-shadow:var(--shadow);padding:16px 20px;margin:0 0 14px}
+.brief-card.hit{border-left-color:var(--verified)}
+.brief-card.warn{border-left-color:var(--stamp)}
+.brief-card h3{margin:0 0 8px;font-size:18px;font-weight:600}
+.brief-list{margin:8px 0 0;padding-left:20px}
+.brief-list li{margin:6px 0}
+.snip{color:var(--muted);font-size:14.5px;margin-top:2px}
+"""
+
+    parts: list[str] = [
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+        f"<title>Proviso Investigation — {_html.escape(query)}</title>",
+        f"<style>{_GATE_CSS}{extra_css}</style></head><body>",
+        "<header>",
+        "<p class='kicker'>Proviso Evidence Brief</p>",
+        f"<h1>{_html.escape(query)}</h1>",
+        "<p class='standfirst'>",
+        f"<span class='badge {'ok' if summ.get('is_complete') else 'warn'}'>{_html.escape(summary_outcome)}</span> ",
+        f"<span class='mono'>is_complete={str(bool(summ.get('is_complete'))).lower()}</span>",
+    ]
+    if outcome_counts:
+        counts_str = " · ".join(f"{k}: {v}" for k, v in outcome_counts.items())
+        parts.append(f" · <span class='mono'>{_html.escape(counts_str)}</span>")
+    parts.append("</p></header><main>")
+
+    if report.get("sources_queried"):
+        src_badges = " ".join(f"<span class='badge'>{_html.escape(str(s))}</span>" for s in report["sources_queried"])
+        parts.append(f"<section class='brief-section'><h2>Sources Queried</h2><p>{src_badges}</p></section>")
+
+    non_empty_pivots = {k: v for k, v in (report.get("pivots") or {}).items() if v}
+    if non_empty_pivots:
+        parts.append("<section class='brief-section'><h2>Discovered Identifier Pivots</h2><dl class='meta'>")
+        for k, vals in non_empty_pivots.items():
+            parts.append(
+                f"<div><dt>{_html.escape(str(k))}</dt>"
+                f"<dd class='mono'>{_html.escape(', '.join(str(v) for v in vals[:10]))}</dd></div>"
+            )
+        parts.append("</dl></section>")
+
+    if strong_rows:
+        parts.append("<section class='brief-section'><h2>Hits</h2>")
+        for src, items in strong_rows:
+            out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+            tot = out_d.get("total_matches")
+            tot_txt = f" · total_matches={tot}" if tot is not None else ""
+            parts.append(f"<article class='brief-card hit'><h3>{_html.escape(src)} <span class='age'>({len(items)} shown{_html.escape(tot_txt)})</span></h3><ul class='brief-list'>")
+            for item in items[:10]:
+                title = str(item.get("title") or item.get("url") or "Result")
+                url = str(item.get("url") or "")
+                meta = item.get("meta") or {}
+                qual = str(meta.get("match_quality") or "")
+                rid = str(meta.get("record_id") or "")
+                snip = " ".join(str(item.get("snippet") or "").split())[:240]
+                link_html = (
+                    f"<a href='{_html.escape(_safe_url(url), quote=True)}'>{_html.escape(title)}</a>"
+                    if url else _html.escape(title)
+                )
+                extra = " ".join(b for b in (
+                    f"<span class='badge'>{_html.escape(qual)}</span>" if qual else "",
+                    f"<span class='mono'>{_html.escape(rid)}</span>" if rid else "",
+                ) if b)
+                snip_html = f"<div class='snip'>{_html.escape(snip)}</div>" if snip else ""
+                parts.append(f"<li>{link_html} {extra}{snip_html}</li>")
+            parts.append("</ul></article>")
+        parts.append("</section>")
+
+    if weak_rows:
+        parts.append("<section class='brief-section'><h2>Possible (Weak) Matches</h2>")
+        for src, items in weak_rows:
+            parts.append(f"<article class='brief-card'><h3>{_html.escape(src)} <span class='age'>({len(items)} weak)</span></h3><ul class='brief-list'>")
+            for item in items[:5]:
+                title = str(item.get("title") or item.get("url") or "Result")
+                url = str(item.get("url") or "")
+                link_html = (
+                    f"<a href='{_html.escape(_safe_url(url), quote=True)}'>{_html.escape(title)}</a>"
+                    if url else _html.escape(title)
+                )
+                parts.append(f"<li>{link_html}</li>")
+            parts.append("</ul></article>")
+        parts.append("</section>")
+
+    abs_srcs = summ.get("verified_absence_sources") or []
+    if abs_srcs:
+        parts.append("<section class='brief-section'><h2>Bounded Verified Absences</h2><article class='brief-card hit'><ul class='brief-list'>")
+        for src in abs_srcs:
+            out_d = (report.get("outcomes") or {}).get(src) or (report.get("pivot_outcomes") or {}).get(src) or {}
+            ns = ", ".join(out_d.get("not_searched") or [])
+            cav = " ".join(out_d.get("caveats") or [])
+            meta_txt = " — ".join(b for b in (f"not_searched: {ns}" if ns else "", f"caveats: {cav}" if cav else "") if b)
+            parts.append(f"<li><strong>{_html.escape(src)}</strong>: 0 matches" + (f" <span class='snip'>({_html.escape(meta_txt)})</span>" if meta_txt else "") + "</li>")
+        parts.append("</ul></article></section>")
+
+    inc = summ.get("incomplete_sources") or {}
+    if inc:
+        parts.append("<section class='brief-section'><h2>Incomplete / Blocked Sources (DO NOT Claim Negative)</h2>")
+        for src, info in inc.items():
+            tok = f" · resume_token={info['resume_token']}" if info.get("resume_token") else ""
+            parts.append(
+                f"<article class='brief-card warn'><h3>{_html.escape(src)} · {_html.escape(str(info.get('type', 'Incomplete')))}</h3>"
+                f"<p class='snip'>{_html.escape(str(info.get('detail', '')) + tok)}</p></article>"
+            )
+        parts.append("</section>")
+
+    not_queried = report.get("not_queried") or []
+    if not_queried:
+        parts.append("<section class='brief-section'><h2>Not Queried</h2><ul class='brief-list'>")
+        for entry in not_queried:
+            if isinstance(entry, dict) and entry.get("source"):
+                parts.append(f"<li><strong>{_html.escape(str(entry['source']))}</strong>: {_html.escape(str(entry.get('reason', 'not queried')))}</li>")
+        parts.append("</ul></section>")
+
+    parts.append("</main><footer>Generated by <code>proviso investigate --format html</code>.</footer></body></html>")
+    return "\n".join(parts)

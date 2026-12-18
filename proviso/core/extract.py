@@ -770,41 +770,78 @@ def _extract_target_impl(
                 payload["returned_chars"] = total_chars
             payload["total_chars"] = total_chars
         ret_chars = int(payload.get("returned_chars") or 0)
+        raw_info = arch_ref.get("raw") if isinstance(arch_ref.get("raw"), dict) else {}
+        raw_sha256 = str(
+            raw_info.get("sha256")
+            or arch_ref.get("sha256")
+            or jp.get("raw_sha256")
+            or ""
+        )
+        if not raw_sha256:
+            raw_sha256 = hashlib.sha256(clean_doc.encode("utf-8", errors="replace")).hexdigest()
+        raw_bytes_count = int(
+            raw_info.get("bytes")
+            or arch_ref.get("bytes")
+            or jp.get("raw_bytes")
+            or 0
+        )
+        raw_chars_count = int(jp.get("raw_chars") or len(clean_doc))
+        resumed_is_html = bool(jp.get("is_html"))
+        resumed_pdf_prov = jp.get("pdf_provenance") if isinstance(jp.get("pdf_provenance"), dict) else None
+        if "verbatim_text_layer" in jp:
+            verbatim_layer = jp.get("verbatim_text_layer")
+        elif isinstance(job, dict) and "verbatim_text_layer" in job:
+            verbatim_layer = job.get("verbatim_text_layer")
+        elif resumed_pdf_prov is not None:
+            verbatim_layer = not (resumed_pdf_prov.get("source") == "ocr" or bool(resumed_pdf_prov.get("ocr")))
+        else:
+            verbatim_layer = None
+
+        hidden_chars_count = int(red_flags.get("hidden_chars", 0) or 0)
         payload["mechanical_checks"] = red_flags
         payload["what_was_cut"] = {
-            "raw_bytes": int(((arch_ref.get("raw") or {}) if isinstance(arch_ref.get("raw"), dict) else {}).get("bytes", 0) or 0),
-            "raw_chars": len(clean_doc),
+            "raw_bytes": raw_bytes_count,
+            "raw_chars": raw_chars_count,
             "visible_chars": len(clean_doc),
             "returned_chars": ret_chars,
-            "omitted_chrome_chars": 0,
-            "stripped_hidden_chars": int(red_flags.get("hidden_chars", 0) or 0),
+            "omitted_chrome_chars": (
+                max(0, raw_chars_count - len(clean_doc) - hidden_chars_count)
+                if resumed_is_html
+                else 0
+            ),
+            "stripped_hidden_chars": hidden_chars_count,
             "stripped_hidden_spans": int(red_flags.get("hidden_span_count", 0) or 0),
             "truncated_chars": max(0, len(clean_doc) - ret_chars) if payload.get("truncated") else 0,
             "truncated": bool(payload.get("truncated", False)),
         }
-        payload["provenance"] = {
-            # The held job does not record how the text was obtained; say "unknown"
-            # (None) rather than claim a verbatim text layer for what may be OCR.
-            "verbatim_text_layer": job.get("verbatim_text_layer") if isinstance(job, dict) else None,
+        resumed_prov: dict[str, Any] = {}
+        if resumed_pdf_prov is not None:
+            resumed_prov.update(resumed_pdf_prov)
+        elif verbatim_layer is not None:
+            resumed_prov["source"] = "html" if resumed_is_html else "text"
+            resumed_prov["ocr"] = False
+        resumed_prov.update({
+            "verbatim_text_layer": verbatim_layer,
             # Deprecated (kept for one release for backward compatibility).
             "human_verified": False,
             "human_safety_verified": True,
             "safety_calibration_token": job["token"],
             "safety_decided_at": jres.get("decided_at"),
             "safety_operator_note": jres.get("note") or "",
-        }
-        raw_info = arch_ref.get("raw") if isinstance(arch_ref.get("raw"), dict) else {}
-        raw_sha256 = str(raw_info.get("sha256") or "") or hashlib.sha256(
-            clean_doc.encode("utf-8", errors="replace")
-        ).hexdigest()
+        })
+        payload["provenance"] = resumed_prov
         has_grep_matches = bool(
             "matches" in payload
             and any(m.get("pattern") != "__truncated__" for m in payload["matches"])
+        )
+        is_ocr_resumed = bool(
+            resumed_pdf_prov is not None and resumed_pdf_prov.get("source") == "ocr"
         )
         grep_absence = (
             bool(grep_patterns)
             and not has_grep_matches
             and not (want_text or want_ids or want_tables)
+            and not is_ocr_resumed
         )
         return {
             "outcome": None,
@@ -813,9 +850,9 @@ def _extract_target_impl(
             "raw_sha256": raw_sha256,
             "grep_patterns": list(grep_patterns or []),
             "grep_absence": grep_absence,
-            "is_html": False,
+            "is_html": resumed_is_html,
             "visible": len(clean_doc),
-            "pdf_provenance": None,
+            "pdf_provenance": resumed_pdf_prov,
             "render_backend": None,
             "archived": arch_ref or None,
             "stats": savings(clean_doc, json.dumps(payload, default=str)),
@@ -1079,6 +1116,9 @@ def _extract_target_impl(
             if decision.should_hold:
                 if archived_rec is None:
                     archived_rec = _archive_current(fallback_minimal=True)
+                is_ocr_hold = bool(
+                    pdf_provenance and (pdf_provenance.get("source") == "ocr" or pdf_provenance.get("ocr"))
+                )
                 held = _gates.open_safety_gate(
                     store,
                     source="extract",
@@ -1090,6 +1130,12 @@ def _extract_target_impl(
                     redacted_mechanical_flags=decision.redacted_mechanical_flags,
                     classifier_trace=decision.classifier_trace,
                     extracted_preview=clean_doc,
+                    raw_sha256=raw_sha256,
+                    verbatim_text_layer=not is_ocr_hold,
+                    raw_bytes=len(raw_bytes) if is_url else len(raw_bytes or raw.encode("utf-8", errors="replace")),
+                    raw_chars=len(raw),
+                    is_html=is_html,
+                    pdf_provenance=pdf_provenance,
                 )
                 return {"outcome": held}
 
@@ -1263,7 +1309,64 @@ extract_target.__name__ = "extract_target"
 extract_target.__qualname__ = "extract_target"
 
 
-def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, Any]:
+def format_extract_citation(target: str, res: dict[str, Any]) -> str:
+    """Format an evidentiary Markdown citation block for an `extract_target` result."""
+    import time
+
+    payload = res.get("payload") or {}
+    archived = res.get("archived") or {}
+    sha = str(res.get("raw_sha256") or archived.get("sha256") or "").strip()
+    cap = str(archived.get("capture_id") or "").strip()
+    retrieved = str(archived.get("retrieved") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    pdf_prov = res.get("pdf_provenance")
+    prov = payload.get("provenance") or {}
+    if pdf_prov:
+        if pdf_prov.get("source") == "ocr" or pdf_prov.get("ocr"):
+            text_kind = f"OCR ({pdf_prov.get('pages_ocred', '?')}p, NOT verbatim)"
+        else:
+            text_kind = "PDF text-layer (verbatim)"
+    elif res.get("is_html"):
+        text_kind = "HTML (chrome stripped)"
+    else:
+        text_kind = "plain-text"
+    if prov.get("human_safety_verified"):
+        tok = prov.get("safety_calibration_token") or ""
+        text_kind += f"; human safety-reviewed ({tok})" if tok else "; human safety-reviewed"
+
+    quotes: list[str] = []
+    for m in payload.get("matches") or []:
+        if not isinstance(m, dict) or m.get("pattern") == "__truncated__":
+            continue
+        ctx = " ".join(str(m.get("context") or "").split())
+        if not ctx:
+            continue
+        pg = f" (p. {m['page']})" if "page" in m else ""
+        quotes.append(f'> "{ctx}"{pg}')
+        if len(quotes) >= 5:
+            break
+    if not quotes and payload.get("text"):
+        excerpt = " ".join(str(payload["text"]).split())[:300]
+        if excerpt:
+            quotes.append(f'> "{excerpt}"')
+
+    meta_parts = [f"retrieved {retrieved}", text_kind]
+    if sha:
+        meta_parts.append(f"sha256:{sha[:16]}")
+    if cap:
+        meta_parts.append(f"capture:{cap}")
+    src_line = f"- Source: `{target}` ({'; '.join(meta_parts)})"
+    if res.get("grep_absence"):
+        pats = ", ".join(repr(p) for p in (res.get("grep_patterns") or []))
+        return "\n".join([
+            f"- Absence claim: 0 matches for {pats} in `{target}` ({'; '.join(meta_parts)}).",
+            src_line,
+        ])
+    if quotes:
+        return "\n".join([*quotes, src_line])
+    return src_line
+
+
+def build_extract_json_payload(target: str, res: dict[str, Any], *, cite: bool = False) -> dict[str, Any]:
     """Build the typed-outcome JSON/MCP payload for a completed `extract_target` call.
 
     Always places `"outcome"` first (`"VerifiedAbsence"` when `--grep` matched nothing
@@ -1318,4 +1421,6 @@ def build_extract_json_payload(target: str, res: dict[str, Any]) -> dict[str, An
         }
     if archived:
         out["archived"] = archived
+    if cite:
+        out["citation"] = format_extract_citation(target, res)
     return out

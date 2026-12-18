@@ -862,19 +862,27 @@ def inspect_bulk_status(source: str, cache_dir: Path | None = None) -> dict[str,
     """
     root = resolve_bulk_dir(source, cache_dir)
     db_path = root / "index.db"
+    try:
+        dir_exists = root.is_dir()
+        db_exists = db_path.is_file()
+        index_bytes = db_path.stat().st_size if db_exists else 0
+    except OSError:
+        dir_exists = False
+        db_exists = False
+        index_bytes = 0
     base: dict[str, Any] = {
         "source": source,
         "cache_dir": str(root),
-        "dir_exists": root.is_dir(),
-        "index_db_exists": db_path.is_file(),
-        "index_bytes": db_path.stat().st_size if db_path.is_file() else 0,
+        "dir_exists": dir_exists,
+        "index_db_exists": db_exists,
+        "index_bytes": index_bytes,
         "bulk_ready": False,
         "bulk_indexed_at": None,
         "stale": False,
         "max_age_s": source_max_age_s(source),
         "datasets": {},
     }
-    if not db_path.is_file():
+    if not db_exists:
         return base
 
     uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -1077,14 +1085,15 @@ def warm_bulk_source(
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Download and index the local SQLite database for a single bulk source."""
-    from .store import open_store
+    from .session import SourceSession
 
     src = (source or "").strip().lower()
     if src not in ALL_BULK_SOURCES:
         raise ValueError(f"Unknown bulk source {source!r}; expected one of {', '.join(ALL_BULK_SOURCES)}.")
 
-    with open_store(store) as active_store:
-        active_limiter = limiter or Limiter(active_store)
+    with SourceSession(src, f"warm:{src}", store=store, limiter=limiter, use_cache=False) as sess:
+        active_limiter = sess.limiter
+        assert active_limiter is not None
         root = resolve_bulk_dir(src, cache_dir)
         if progress_cb:
             progress_cb(f"[{src}] checking local bulk index at {root}...")
@@ -1163,6 +1172,19 @@ def warm_bulk_source(
                 conn.close()
 
     status = inspect_bulk_status(src, cache_dir=cache_dir)
+    if status.get("bulk_ready"):
+        with SourceSession(src, f"warm:{src}", store=store, limiter=limiter, use_cache=False) as sess:
+            sess.record_provenance(
+                f"{src}:bulk_index",
+                {
+                    "source": src,
+                    "cache_dir": status["cache_dir"],
+                    "bulk_indexed_at": status.get("bulk_indexed_at"),
+                    "datasets": status.get("datasets"),
+                },
+                query=f"warm:{src}",
+                url=str(status["cache_dir"]),
+            )
     res: dict[str, Any] = {**status, "ok": err is None and bool(status["bulk_ready"])}
     if err is not None:
         res["outcome"] = err.to_dict() if hasattr(err, "to_dict") else str(err)

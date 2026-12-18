@@ -4,6 +4,23 @@
 
 Bare search APIs return `[]` whether **nothing exists**, **your request was blocked (403/WAF)**, or **you hit a rate limit**. Writing up an empty array from a broken query produces a false negative. `proviso` replaces ambiguous empty lists with six typed outcomes (`Hit`, `VerifiedAbsence`, `AccessBlocker`, `RateLimited`, `AwaitingHuman`, `Held`) enforced structurally in Python, CLI exit codes (`10`–`15`), and MCP JSON responses — so every positive finding carries its source hash and every negative states the exact proviso (`ASKED`, `not_searched`, and `caveats`) under which it holds.
 
+### Two 15-Second Workflows
+
+1. **Coding-Agent Supply-Chain & Docs Grounding** — verify package existence against slopsquatting (`packages`), check pinned lockfiles + EPSS risk (`osv`), and cite upstream docs verbatim with SHA-256 provenance (`extract --cite`):
+
+```bash
+proviso packages httpx --registry pypi
+proviso osv --lockfile requirements.txt
+proviso extract https://packaging.python.org/en/latest/specifications/simple-repository-api/ --grep "PEP 503" --cite
+```
+
+2. **OSINT, Due Diligence & Public-Records Capture** — run a keyless-ready cross-source sweep (`investigate --ready`), inspect federal awards (`usaspending`), and export a self-contained HTML/Markdown brief (`--format html|md`):
+
+```bash
+proviso investigate "CoreCivic" --ready --format html
+proviso usaspending "CoreCivic" --count
+```
+
 ```text
 $ proviso usaspending "CoreCivic" --count
 == Hit ==
@@ -48,7 +65,7 @@ BOUNDED NEGATIVE -- citable AS SCOPED, not as an absolute:
 
 New here? See the [first five minutes](docs/first-five-minutes.md) walkthrough.
 
-Proviso is alpha and installs straight from GitHub with `uv` (recommended) or `pipx` (Python `>=3.10`; zero API keys required for most sources). It is not on PyPI yet. It installs the commands `proviso` and `proviso-mcp`, and works as a CLI and as an MCP server for Claude Code, Codex, Cursor, and Antigravity:
+Proviso (`proviso-research` in `pyproject.toml` / `server.json`, staged for PyPI release) installs from GitHub with `uv` (recommended) or `pipx` (Python `>=3.10`; zero API keys required for keyless sources). It installs the commands `proviso`, `proviso-research`, and `proviso-mcp`, and works as a CLI and MCP server for Claude Code, Codex, Cursor, Antigravity, and Pi:
 
 ```bash
 uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0     # or: pipx install git+https://github.com/pyrite-wiki/proviso@v0.2.0
@@ -56,20 +73,22 @@ uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0     # or: pipx
 uv tool install git+https://github.com/pyrite-wiki/proviso
 ```
 
-Run the one-time setup, check readiness, and try your first queries:
+Configure your coding agent in one command (`proviso init`), run the guided setup if you want optional SEC/CourtListener/bulk watchlists, or run a keyless-ready sweep immediately:
 
 ```bash
-proviso setup        # contact email, CourtListener token, watchlists, web key
+proviso init --client claude    # also: cursor, codex, antigravity, pi
+proviso setup                   # optional: contact email, CourtListener token, watchlists, web key
 proviso doctor
 proviso web "detention contract"
 proviso usaspending "GEO Group" --agency ICE --count
+proviso investigate "CoreCivic" --ready --format md
 # CourtListener requires a free account token (COURTLISTENER_TOKEN or ~/.config/courtlistener/token):
 proviso courtlistener '"CoreCivic"' --type r
 # SEC EDGAR requires a real contact email (no placeholder default):
 proviso config set contact-email <your-email>
 proviso sec '"CoreCivic"' --forms 10-K,10-Q,8-K
 proviso investigate "CoreCivic" --domain corecivic.com
-proviso extract https://www.oig.dhs.gov/sites/default/files/assets/2018-10/OIG-18-86-Sep18.pdf --grep "noose|detention standards" --ids
+proviso extract https://www.oig.dhs.gov/sites/default/files/assets/2018-10/OIG-18-86-Sep18.pdf --grep "noose|detention standards" --ids --cite
 ```
 
 State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved files in `~/.proviso/archive` (`$PROVISO_ARCHIVE`). Zero telemetry is ever sent.
@@ -80,7 +99,7 @@ State is stored locally in `~/.proviso/store.db` (`$PROVISO_DB`) and retrieved f
 
 ### 1. MCP Server (`proviso-mcp`)
 
-Run it straight from GitHub via `uvx` (no separate install step) or point to a `proviso-mcp` installed with `uv tool install` in Claude Desktop, Claude Code, Cursor, or Codex (`protocolVersion` `2025-03-26`, exposing 13 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 10 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_pack_manage`, and `proviso_feedback` change local state):
+Run `proviso init --client claude|cursor|codex|antigravity|pi` for one-command setup, run straight from GitHub via `uvx`, or point to `proviso-mcp` installed with `uv tool install` (`protocolVersion` `2025-03-26`, exposing 15 tools: `proviso_sources`, `proviso_search`, `proviso_investigate`, `proviso_extract`, `proviso_record`, `proviso_limits`, `proviso_bulk`, `proviso_hosts`, `proviso_gate_list`, `proviso_gate_get`, `proviso_gate_cancel`, `proviso_archive_verify`, `proviso_doctor`, `proviso_feedback`, `proviso_pack_manage` — 11 read-only, while `proviso_gate_cancel` (`destructiveHint: true`), `proviso_bulk` (`action="warm"`), `proviso_pack_manage`, and `proviso_feedback` change local state):
 
 ```json
 {

@@ -22,6 +22,7 @@ from .limits import Limiter
 from .results import (AccessBlocker, Blocker, Coverage, Hit, Outcome, Probe,
                       RateLimited, Result, absence_meta, replay_cached,
                       verified_absence)
+from .session import FetchPlan, FetchStep, SourceSession, StepResult
 from .store import CachePoisoned, Store, cache_key, open_store
 
 
@@ -505,8 +506,8 @@ def _finalize_parsed_body(
     eff_archive = on_valid_capture() if on_valid_capture is not None else archive_rec
     if archive_as and on_valid_capture is None and isinstance(body, (str, bytes, bytearray)):
         from .archive import archive as _archive
-        _archive(body.encode() if isinstance(body, str) else body,
-                 archive_as, url, f"proviso:{source}")
+        eff_archive = _archive(body.encode() if isinstance(body, str) else body,
+                               archive_as, url, f"proviso:{source}")
 
     cov = Coverage(queried=eff_queried, responsive=[source], indexes=[index_origin],
                    elapsed_ms=elapsed_ms)
@@ -548,6 +549,20 @@ def _finalize_parsed_body(
             if r.meta is None:
                 r.meta = {}
             r.meta["humanomation"] = dict(hm_info)
+
+    if eff_archive and results:
+        arch_sha = str(eff_archive.get("sha256") or "")
+        for r in results:
+            rid = (r.meta or {}).get("record_id") if isinstance(r.meta, dict) else None
+            if rid:
+                try:
+                    store.put_record_provenance(
+                        str(rid),
+                        source,
+                        {"url": url, "archive_ref": eff_archive, "raw_sha256": arch_sha, "method": f"proviso:{source}"},
+                    )
+                except Exception:
+                    pass
 
     hit_probes = _mk_probes(len(results))
     if use_cache:

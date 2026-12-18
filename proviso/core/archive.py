@@ -22,9 +22,9 @@ except ImportError:          # not POSIX: no advisory lock, link() still refuses
 
 #: Where retrieved documents land. Override with PROVISO_ARCHIVE. A legacy
 #: evidence-search archive is used in place when it is the only one; see
-#: store.resolve_location.
-_INITIAL_DEFAULT_ARCHIVE = _resolve("PROVISO_ARCHIVE", "archive")
-DEFAULT_ARCHIVE = _INITIAL_DEFAULT_ARCHIVE
+#: store.resolve_location. Resolved lazily so import never touches $HOME.
+_INITIAL_DEFAULT_ARCHIVE: Path | None = None
+DEFAULT_ARCHIVE: Path | None = _INITIAL_DEFAULT_ARCHIVE
 MANIFEST = "MANIFEST-proviso.txt"
 LEGACY_MANIFEST = "MANIFEST-evidence-search.txt"
 
@@ -34,7 +34,7 @@ def archive_location():
     from .store import Location
     if os.environ.get("PROVISO_ARCHIVE"):
         return resolve_location("PROVISO_ARCHIVE", "archive")
-    if DEFAULT_ARCHIVE != _INITIAL_DEFAULT_ARCHIVE:
+    if DEFAULT_ARCHIVE is not None and DEFAULT_ARCHIVE != _INITIAL_DEFAULT_ARCHIVE:
         return Location(Path(DEFAULT_ARCHIVE), "DEFAULT_ARCHIVE override")
     return resolve_location("PROVISO_ARCHIVE", "archive")
 

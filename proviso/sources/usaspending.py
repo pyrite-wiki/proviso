@@ -39,6 +39,7 @@ from typing import Any
 from ..core.limits import Limiter
 from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe, RateLimited,
                             Result, verified_absence)
+from ..core.session import SourceSession
 from ..core.source import RecognizedEmpty, Unanswerable, json_rows, run_source
 from ..core.store import Store, cache_key, open_store
 
@@ -399,18 +400,15 @@ def counts(query: str, by_recipient: bool = True, award_types: list[str] | None 
 def detail(record_id: str, store: Store | None = None, limiter: Limiter | None = None,
            transport=None):
     """Full FPDS detail for one award: PSC, NAICS, the contracting officer's own words."""
-    with open_store(store) as store:
-        limiter = limiter or Limiter(store)
-        num = str(record_id).split(":")[-1].strip()
-
-        allowed, retry, why = limiter.reserve(SOURCE)
+    num = str(record_id).split(":")[-1].strip()
+    url = f"{API}/awards/{quote(num, safe='')}/"
+    with SourceSession(SOURCE, num, store=store, limiter=limiter, use_cache=False, transport=transport) as sess:
+        allowed, rl_out = sess.reserve(SOURCE)
         if not allowed:
-            return RateLimited(query=num, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                               source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
+            return rl_out
 
         from ..core.http import DEFAULT_TRANSPORT, active_transport, fetch as _http_fetch
 
-        url = f"{API}/awards/{quote(num, safe='')}/"
         eff_tx = transport if transport is not None else active_transport()
         if eff_tx is not None and eff_tx is not DEFAULT_TRANSPORT:
             body, err = eff_tx.get(
@@ -429,7 +427,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                 timeout=45.0,
             )
         if isinstance(err, RateLimited):
-            limiter.note_outcome(SOURCE, err)
+            sess.note_outcome(SOURCE, err)
             return err
         if isinstance(err, AccessBlocker):
             if err.mechanism is Blocker.NOT_FOUND:
@@ -443,7 +441,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                                 "the award may well exist. Look it up by name or keyword first "
                                 "(`proviso usaspending \"<recipient>\"`), then pass the "
                                 "numeric id from that result's meta.record_id."))
-                limiter.note_outcome(SOURCE, None)
+                sess.note_outcome(SOURCE, None)
                 return verified_absence(
                     num, Coverage(queried=[SOURCE], responsive=[SOURCE], indexes=["n/a"]),
                     f"usaspending award detail for numeric award id {num}",
@@ -453,7 +451,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                     caveats=["Rests on an HTTP 404 for this internal numeric id. It says "
                              "nothing about an award known by a PIID or a recipient name."])
             if err.mechanism is Blocker.TIMEOUT:
-                limiter.note_outcome(SOURCE, err)
+                sess.note_outcome(SOURCE, err)
                 return AccessBlocker(
                     query=num,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "timeout"}),
@@ -462,7 +460,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                     detail=err.detail,
                 )
             if err.mechanism is Blocker.NETWORK:
-                limiter.note_outcome(SOURCE, err)
+                sess.note_outcome(SOURCE, err)
                 return AccessBlocker(
                     query=num,
                     coverage=Coverage(queried=[SOURCE], errored={SOURCE: "network"}),
@@ -471,9 +469,9 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                     detail=err.detail,
                 )
             if (err.detail or "").startswith("HTTP 5"):
-                limiter.note_outcome(SOURCE, ("status", err.detail))
+                sess.note_outcome(SOURCE, ("status", err.detail))
             else:
-                limiter.note_outcome(SOURCE, ("http", err.detail))
+                sess.note_outcome(SOURCE, ("http", err.detail))
             return AccessBlocker(
                 query=num,
                 coverage=Coverage(queried=[SOURCE], errored={SOURCE: "status" if (err.detail or "").startswith("HTTP ") else "http"}),
@@ -483,7 +481,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                         "result's meta.record_id -- a constructed "
                         "CONT_AWD_... string 404s here.") if (err.detail or "").startswith("HTTP ") else err.detail,
             )
-        limiter.note_outcome(SOURCE, None)
+        sess.note_outcome(SOURCE, None)
         try:
             d = json.loads(body or "")
         except json.JSONDecodeError as e:
@@ -494,7 +492,7 @@ def detail(record_id: str, store: Store | None = None, limiter: Limiter | None =
                 url=url,
                 detail=f"USAspending award detail returned non-JSON: {e}",
             )
-        store.try_put_record(f"{SOURCE}:detail:{num}", SOURCE, num, d)
+        sess.record_provenance(f"{SOURCE}:detail:{num}", d, query=num, url=url)
 
         c = d.get("latest_transaction_contract_data") or {}
         rec = d.get("recipient") or {}
@@ -568,8 +566,10 @@ def dollar_sum(query: str, by_recipient: bool = True, award_types: list[str] | N
     blocked = _solicitation_blocker(query, f"{API}/search/spending_by_award/")
     if blocked:
         return blocked
-    with open_store(store) as store:
-        limiter = limiter or Limiter(store)
+    with SourceSession(SOURCE, query, store=store, limiter=limiter, use_cache=use_cache, transport=transport) as sess:
+        assert sess.store is not None and sess.limiter is not None
+        store = sess.store
+        limiter = sess.limiter
         types = list(award_types or CONTRACT_TYPES)
         inst = _piid_instrument(query)
         if inst in _IDV_INSTRUMENTS and award_types is None:

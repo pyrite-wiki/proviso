@@ -33,6 +33,7 @@ from ..core.results import (
     Result,
     verified_absence,
 )
+from ..core.session import SourceSession
 from ..core.source import RecognizedEmpty, require_row_fields, run_source
 from ..core.store import Store, cache_key, open_store
 from .packages import normalize_pypi_name
@@ -516,35 +517,25 @@ def fetch_epss(
     any_error = False
     tx = active_transport()
     get_fn = fetch if (tx is None or tx is DEFAULT_TRANSPORT) else tx.get
+    sess = SourceSession("epss", ",".join(unique), store=store, limiter=limiter, use_cache=use_cache, fetch_fn=get_fn)
 
     for start in range(0, len(unique), 100):
         chunk = unique[start : start + 100]
         ck = cache_key("epss", ",".join(chunk))
-        body: str | None = None
-        if use_cache:
-            cached = store.get_entry(ck)
-            if cached is not None:
-                body = cached[0] if isinstance(cached[0], str) else json.dumps(cached[0])
-
-        if body is None:
-            ok, _wait, _why = limiter.reserve("epss", wait_spacing=(start > 0))
-            if not ok:
-                any_error = True
-                continue
-            url = f"{EPSS_API_URL}?{urlencode({'cve': ','.join(chunk)})}"
-            raw_body, err = get_fn(
-                url,
-                source=SOURCE,
-                query=",".join(chunk),
-                headers={"Accept": "application/json"},
-            )
-            limiter.note_outcome("epss", err)
-            if err is not None or not raw_body:
-                any_error = True
-                continue
-            body = raw_body
-            if use_cache:
-                store.put(ck, "epss", body, is_metadata=True)
+        url = f"{EPSS_API_URL}?{urlencode({'cve': ','.join(chunk)})}"
+        step = sess.get(
+            url,
+            bucket="epss",
+            headers={"Accept": "application/json"},
+            wait_spacing=(start > 0),
+            cache_key=ck,
+            cache_is_metadata=True,
+            query_label=",".join(chunk),
+        )
+        if not step.ok or not step.body:
+            any_error = True
+            continue
+        body = step.body if isinstance(step.body, str) else json.dumps(step.body)
 
         try:
             doc = json.loads(body)

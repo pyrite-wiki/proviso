@@ -196,13 +196,19 @@ def open_safety_gate(
     classifier_trace: dict[str, Any] | None = None,
     extracted_preview: str = "",
     requested_by: str | None = None,
+    raw_sha256: str = "",
+    verbatim_text_layer: bool | None = None,
+    raw_bytes: int | None = None,
+    raw_chars: int | None = None,
+    is_html: bool | None = None,
+    pdf_provenance: dict[str, Any] | None = None,
 ) -> Held:
     """Quarantine a captured document behind a `SAFETY_REVIEW` human gate and return `Held`."""
     req = (requested_by if requested_by is not None else env_get("PROVISO_TASK") or "").strip()
     raw_info = archive_ref.get("raw") if isinstance(archive_ref.get("raw"), dict) else archive_ref
     ext_info = archive_ref.get("extracted") if isinstance(archive_ref.get("extracted"), dict) else {}
     capture_id = str(archive_ref.get("capture_id") or "")
-    raw_sha = str((raw_info or {}).get("sha256") or "")
+    raw_sha = str(raw_sha256 or (raw_info or {}).get("sha256") or archive_ref.get("sha256") or "")
     ext_sha = str((ext_info or {}).get("sha256") or "")
 
     payload: dict[str, Any] = {
@@ -220,6 +226,16 @@ def open_safety_gate(
         "extracted_preview": (extracted_preview or "")[:4000],
         "capture": ["human safety verdict (approve stripped text or reject as adversarial)"],
     }
+    if verbatim_text_layer is not None:
+        payload["verbatim_text_layer"] = bool(verbatim_text_layer)
+    if raw_bytes is not None:
+        payload["raw_bytes"] = int(raw_bytes)
+    if raw_chars is not None:
+        payload["raw_chars"] = int(raw_chars)
+    if is_html is not None:
+        payload["is_html"] = bool(is_html)
+    if pdf_provenance is not None:
+        payload["pdf_provenance"] = dict(pdf_provenance)
     if req:
         payload["requested_by"] = req
     token = store.create_job(source, "awaiting_human", payload)

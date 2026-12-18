@@ -119,6 +119,9 @@ class SourceSpec:
     limit_help: str = "max results shown (the header still reports the true total)"
     trim_emit_limit: bool = True
     conformance_probes: tuple[ConformanceProbe, ...] = field(default_factory=tuple)
+    investigate_default: bool = False
+    provides_ids: tuple[str, ...] = field(default_factory=tuple)
+    accepts_pivots: tuple[str, ...] = field(default_factory=tuple)
 
     def resolved_options(self) -> dict[str, str]:
         """Return documented source options derived from `args` merged with any legacy/driver options."""
@@ -216,6 +219,9 @@ class SourceSpec:
             "tier": self.tier,
             "driver": self.driver,
             "origin": self.origin,
+            "investigate_default": self.investigate_default,
+            "provides_ids": list(self.provides_ids),
+            "accepts_pivots": list(self.accepts_pivots),
             "options": self.resolved_options(),
             "limits": {
                 "windows": list(pol.windows),
@@ -275,13 +281,13 @@ def enabled_packs() -> set[str]:
             if slug:
                 packs.add(slug)
     cfg = enabled_packs_path()
-    if not cfg.is_file() and not (os.environ.get(ENABLED_PACKS_FILE_ENV) or "").strip():
-        # evidence-search called this file enabled-beats.json; still read it
-        # when it is all there is. Writing always uses the new name.
-        legacy_cfg = cfg.with_name("enabled-beats.json")
-        if legacy_cfg.is_file():
-            cfg = legacy_cfg
     try:
+        if not cfg.is_file() and not (os.environ.get(ENABLED_PACKS_FILE_ENV) or "").strip():
+            # evidence-search called this file enabled-beats.json; still read it
+            # when it is all there is. Writing always uses the new name.
+            legacy_cfg = cfg.with_name("enabled-beats.json")
+            if legacy_cfg.is_file():
+                cfg = legacy_cfg
         if cfg.is_file():
             data = json.loads(cfg.read_text())
             if isinstance(data, list):
@@ -502,6 +508,10 @@ def validate_spec(spec: SourceSpec) -> list[str]:
             spec.manifest["empty_array_is_absence"], bool
         ):
             errors.append("`empty_array_is_absence` must be a boolean")
+    for cap_field in ("provides_ids", "accepts_pivots"):
+        vals = getattr(spec, cap_field, ())
+        if vals and any(not isinstance(x, str) or not x.strip() for x in vals):
+            errors.append(f"`{cap_field}` entries must be non-empty strings")
     return errors
 
 
@@ -689,6 +699,9 @@ def spec_from_manifest(raw: dict, *, origin: str = "manifest", default_pack: str
         manifest=dict(raw),
         conformance_fixtures=conformance_fixtures,
         canary_query=canary_query,
+        investigate_default=bool(raw.get("investigate_default", False)),
+        provides_ids=tuple(str(x).strip() for x in (raw.get("provides_ids") or []) if str(x).strip()),
+        accepts_pivots=tuple(str(x).strip() for x in (raw.get("accepts_pivots") or []) if str(x).strip()),
     )
 
 

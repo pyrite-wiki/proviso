@@ -34,6 +34,7 @@ from ..core.http import (
 )
 from ..core.limits import Limiter
 from ..core.results import AccessBlocker, Blocker, Coverage, Result
+from ..core.session import SourceSession
 from ..core.source import (
     RecognizedEmpty,
     Unanswerable,
@@ -248,18 +249,13 @@ def _resolve_company_to_ciks(company: str, store: Store, limiter: Limiter):
         return [(direct, "", f"CIK {direct}")], None
 
     key = cache_key(f"{SOURCE}:tickers:v1", "all")
+    session = SourceSession(SOURCE, company, store=store, limiter=limiter, use_cache=True, fetch_fn=fetch)
     roster = store.get(key)
     if not isinstance(roster, list) or not roster or len(roster) < MIN_ROSTER_ROWS:
-        ok, retry, why = limiter.reserve(SOURCE)
-        if not ok:
-            from ..core.results import RateLimited
-            return None, RateLimited(
-                query=company, coverage=Coverage(queried=[SOURCE], rate_limited=[SOURCE]),
-                source=SOURCE, retry_after_s=int(retry) if retry else None, detail=why)
-        body, blocked = fetch(TICKERS_URL, source=SOURCE, query=company, headers=_headers())
-        limiter.note_outcome(SOURCE, blocked)
-        if blocked:
-            return None, blocked
+        step = session.get(TICKERS_URL, bucket=SOURCE, headers=_headers(), query_label=company)
+        if not step.ok:
+            return None, step.outcome
+        body = step.body
         try:
             raw = json.loads(body)
             if not isinstance(raw, (dict, list)):
