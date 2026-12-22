@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .gates import cancel, list_gates, resolve_gate_parser, review_safety_gate
+from .gates import cancel, detect_unsolved_challenge, list_gates, resolve_gate_parser, review_safety_gate
 from .results import AccessBlocker, Hit
 from .source import ingest_captured_body
 from .store import Store, open_store
@@ -126,6 +127,10 @@ def validate(job: dict, body: str) -> tuple[bool, str]:
     if not body or len(body.strip()) < 200:
         return False, "That looks empty — under 200 characters. Copy the whole page."
 
+    chal_err = detect_unsolved_challenge(body)
+    if chal_err is not None:
+        return False, chal_err
+
     low = body.lower()
     if any(s in low for s in ("verify you are human", "just a moment",
                              "cf-browser-verification", "challenge-platform")):
@@ -171,6 +176,8 @@ def _handler(db_path=None):
     from .gate_page import render
 
     class H(BaseHTTPRequestHandler):
+        timeout = 15
+
         @property
         def store(self) -> Store:
             if not hasattr(self, "_store"):
@@ -184,7 +191,7 @@ def _handler(db_path=None):
             if st is not None:
                 st.close()
 
-        def _local_only(self) -> bool:
+        def _local_only(self, *, require_json: bool = True) -> bool:
             """Reject requests that did not originate from this machine's own UI.
 
             The page writes an archive record with a SHA-256 and closes a gate
@@ -201,9 +208,10 @@ def _handler(db_path=None):
             host = urlparse(f"//{self.headers.get('Host') or ''}").hostname or ""
             if host not in _LOOPBACK:
                 return False
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype != "application/json":
-                return False
+            if require_json:
+                ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ctype != "application/json":
+                    return False
             origin = self.headers.get("Origin")
             if origin:
                 if (urlparse(origin).hostname or "") not in _LOOPBACK:
@@ -224,6 +232,12 @@ def _handler(db_path=None):
             self.wfile.write(b)
 
         def do_GET(self):
+            if not self._local_only(require_json=False):
+                return self._send(
+                    403,
+                    "Refused: request did not target the local gate page.",
+                    "text/plain",
+                )
             if urlparse(self.path).path != "/":
                 return self._send(404, "not found", "text/plain")
             self._send(200, render(collect(self.store)))
@@ -245,7 +259,13 @@ def _handler(db_path=None):
                 return self._send(413, json.dumps({"ok": False, "message": "Payload exceeds 25 MB limit."}),
                                   "application/json")
             try:
-                data = json.loads(self.rfile.read(n) or b"{}")
+                raw_payload = self.rfile.read(n)
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                return self._send(408, json.dumps({"ok": False, "message": "Request timed out."}),
+                                  "application/json")
+            try:
+                data = json.loads(raw_payload or b"{}")
             except json.JSONDecodeError:
                 return self._send(400, json.dumps({"ok": False, "message": "Unreadable request."}),
                                   "application/json")

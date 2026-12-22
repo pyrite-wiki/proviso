@@ -51,11 +51,26 @@ from .core.store import Store, db_location
 
 _MCP_SENSITIVE_PARTS = frozenset({
     ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
+    ".zsh_history", ".bash_history",
 })
 _MCP_SENSITIVE_NAMES = frozenset({
     "id_rsa", "id_ed25519", "id_ecdsa", "credentials",
     "store.db", "store.db-wal", "store.db-shm", "store.db-journal",
+    ".zsh_history", ".bash_history",
 })
+_MCP_SENSITIVE_SUBPATHS: tuple[tuple[str, ...], ...] = (
+    (".config", "courtlistener"),
+)
+
+
+def _has_sensitive_subpath(parts_low: tuple[str, ...]) -> bool:
+    for sub in _MCP_SENSITIVE_SUBPATHS:
+        n = len(sub)
+        if n <= len(parts_low):
+            for i in range(len(parts_low) - n + 1):
+                if parts_low[i : i + n] == sub:
+                    return True
+    return False
 
 
 def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
@@ -64,12 +79,32 @@ def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
         resolved = Path(target).expanduser().resolve()
     except OSError as e:
         return False, f"Invalid local path: {e}"
-    parts_low = {part.lower() for part in resolved.parts}
-    if parts_low & _MCP_SENSITIVE_PARTS or resolved.name.lower() in _MCP_SENSITIVE_NAMES or resolved.name.lower().startswith(".env."):
+    archive_root = default_archive_path().resolve()
+    try:
+        rel_to_archive = resolved.relative_to(archive_root)
+        in_archive = True
+    except ValueError:
+        rel_to_archive = None
+        in_archive = False
+
+    parts_low_tuple = tuple(part.lower() for part in resolved.parts)
+    parts_low = set(parts_low_tuple)
+    proviso_blocked = ".proviso" in parts_low and not in_archive
+    if in_archive and rel_to_archive is not None:
+        if any(part.lower() == ".proviso" for part in rel_to_archive.parts):
+            proviso_blocked = True
+
+    if (
+        proviso_blocked
+        or (parts_low & _MCP_SENSITIVE_PARTS)
+        or _has_sensitive_subpath(parts_low_tuple)
+        or resolved.name.lower() in _MCP_SENSITIVE_NAMES
+        or resolved.name.lower().startswith(".env.")
+    ):
         return False, f"Refused: {target!r} points to a sensitive credential or ledger file."
     roots = [
         Path.cwd().resolve(),
-        default_archive_path().resolve(),
+        archive_root,
         Path(tempfile.gettempdir()).resolve(),
     ]
     extra_roots = (env_get("PROVISO_MCP_EXTRACT_ROOTS") or "").strip()
@@ -263,6 +298,12 @@ def list_mcp_tools() -> list[dict[str, Any]]:
                     },
                     "browser": {"type": "boolean", "default": False},
                     "no_ocr": {"type": "boolean", "default": False},
+                    "ocr_pages": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 50,
+                        "description": "Maximum PDF pages to OCR when OCR fallback is used (default: 50; 0 for unlimited).",
+                    },
                     "archive": {
                         "type": "boolean",
                         "default": False,
@@ -805,13 +846,27 @@ def _tool_record(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
 
 
 def _tool_limits(args: dict[str, Any], *, limiter: Limiter) -> dict[str, Any]:
-    from .core.limits import effective_policy
+    from .core.limits import HOST_PREFIX, bucket_for_url, effective_policy
 
-    names = [str(args["source"])] if args.get("source") else sorted(POLICIES)
+    raw_src = args.get("source")
+    if raw_src is not None and str(raw_src).strip():
+        cand = str(raw_src).strip()
+        if cand.startswith(("http://", "https://")):
+            resolved = bucket_for_url(cand)
+        elif cand in POLICIES or cand.startswith(HOST_PREFIX):
+            resolved = cand
+        else:
+            sp = get_spec(cand, include_optional=True)
+            if sp is not None and sp.policy_name in POLICIES:
+                resolved = sp.policy_name
+            else:
+                return _text_result({"error": f"Unknown policy source {cand!r}"}, is_error=True)
+        names = [resolved]
+    else:
+        names = sorted(POLICIES) + limiter.store.active_sources(HOST_PREFIX)
+
     rows = []
     for name in names:
-        if name not in POLICIES:
-            return _text_result({"error": f"Unknown policy source {name!r}"}, is_error=True)
         pol, _ = effective_policy(name)
         st = limiter.status(name)
         rows.append({"source": name, "cacheable": pol.cacheable, **st})
@@ -891,7 +946,14 @@ def _tool_gate_cancel(args: dict[str, Any], *, store: Store) -> dict[str, Any]:
 
 def _tool_archive_verify(args: dict[str, Any]) -> dict[str, Any]:
     raw_dir = args.get("archive_dir")
-    target = Path(str(raw_dir)) if raw_dir else default_archive_path()
+    if raw_dir is not None and str(raw_dir).strip():
+        raw_str = str(raw_dir).strip()
+        ok_path, path_err = _mcp_local_path_allowed(raw_str)
+        if not ok_path:
+            return _text_result({"error": path_err}, is_error=True)
+        target = Path(raw_str).expanduser()
+    else:
+        target = default_archive_path()
     rep = _archive.verify(target)
     return _text_result({**rep, "clean": not rep["missing"] and not rep["mismatched"]})
 
@@ -1237,14 +1299,7 @@ def handle_jsonrpc_message(
     }
 
 
-_STORE_TOOLS: frozenset[str] = frozenset({
-    "proviso_search",
-    "proviso_investigate",
-    "proviso_extract",
-    "proviso_record",
-    "proviso_limits",
-    "proviso_gate_cancel",
-})
+_STORE_TOOLS: frozenset[str] = _STORE_TOOL_NAMES
 
 
 def _req_key(req_id: Any) -> tuple[type, Any] | None:

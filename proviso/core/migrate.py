@@ -28,7 +28,16 @@ from typing import Any
 
 from .store import LEGACY_ROOTS, find_legacy
 
-_TABLES = ("cache", "calls", "records", "failures", "blocks", "jobs", "safety_calibrations")
+_TABLES = (
+    "cache",
+    "calls",
+    "records",
+    "record_provenance",
+    "failures",
+    "blocks",
+    "jobs",
+    "safety_calibrations",
+)
 _DB_SIDECARS = ("-wal", "-shm")
 
 

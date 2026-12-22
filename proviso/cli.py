@@ -2691,6 +2691,11 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             name = a.source or ""
             if name.startswith(("http://", "https://")):
                 name = bucket_for_url(name)
+            if name and name not in POLICIES and not name.startswith(HOST_PREFIX):
+                from .core.registry import get_spec as _get_spec
+                sp = _get_spec(name, include_optional=True)
+                if sp is not None and sp.policy_name in POLICIES:
+                    name = sp.policy_name
             if name not in POLICIES and not name.startswith(HOST_PREFIX):
                 from .core.investigate import _close_matches
                 return _emit_cli_error(

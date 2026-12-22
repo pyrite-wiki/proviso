@@ -1083,11 +1083,19 @@ class Store:
             (now,),
         ).rowcount
         c_records = 0
+        c_prov = 0
         if records_max_age_s is not None:
             c_records = self.conn.execute(
                 "DELETE FROM records WHERE fetched_at <= ?",
                 (now - max(0.0, float(records_max_age_s)),),
             ).rowcount
+            try:
+                c_prov = self.conn.execute(
+                    "DELETE FROM record_provenance "
+                    "WHERE record_id NOT IN (SELECT record_id FROM records)"
+                ).rowcount
+            except sqlite3.OperationalError:
+                c_prov = 0
         if vacuum:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self.conn.execute("VACUUM")
@@ -1096,6 +1104,7 @@ class Store:
             "old_calls_deleted": max(0, int(c_calls or 0)),
             "expired_blocks_deleted": max(0, int(c_blocks or 0)),
             "old_records_deleted": max(0, int(c_records or 0)),
+            "orphaned_record_provenance_deleted": max(0, int(c_prov or 0)),
         }
 
 

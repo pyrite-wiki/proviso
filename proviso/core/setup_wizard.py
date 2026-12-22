@@ -218,10 +218,16 @@ def install_skill_files(
 
 
 def _resolve_mcp_command() -> tuple[str, list[str]]:
+    from pathlib import Path
     import shutil as _shutil
 
     if _shutil.which("proviso-mcp"):
         return "proviso-mcp", []
+    exe_path = Path(sys.executable)
+    for cand_name in ("proviso-mcp", "proviso-mcp.exe"):
+        venv_mcp = exe_path.with_name(cand_name)
+        if venv_mcp.is_file() and os.access(venv_mcp, os.X_OK):
+            return str(venv_mcp), []
     if _shutil.which("uvx"):
         return "uvx", ["proviso-research", "mcp"]
     return sys.executable, ["-m", "proviso.mcp_server"]

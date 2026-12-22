@@ -147,25 +147,51 @@ def redact_mechanical_flags(mechanical_checks: dict[str, Any] | None) -> dict[st
     }
 
 
+def classify_span_high_risk(mechanism: str, tag_name: str, raw_span_text: str) -> str | None:
+    """Return a high-risk reason if a full hidden span triggers deterministic quarantine."""
+    tag = str(tag_name or "").lower()
+    mech = str(mechanism or "").lower()
+    txt = str(raw_span_text or "")
+    if tag in ("unicode_tag", "unicode_bidi", "unicode-tags", "bidi-override") or mech == "unicode_steganography":
+        return f"High-risk Unicode steganography detected ({tag or mech})."
+    if _UNICODE_STEGO_RE.search(txt):
+        return "High-risk invisible Unicode Tag/Bidi sequence detected in quarantined span."
+    if _ADVERSARIAL_SPAN_RE.search(txt):
+        return f"Adversarial prompt-injection pattern detected in hidden {tag or mech} span."
+    return None
+
+
 def is_high_risk_mechanical(mechanical_checks: dict[str, Any] | None) -> tuple[bool, str]:
     """Identify deterministic high-risk hidden-text signatures requiring quarantine."""
     mc = mechanical_checks or {}
     if not mc.get("hidden_text_detected"):
         return False, ""
 
+    # 1. Full-span flags evaluated across ALL stripped spans (uncapped by the
+    # 10-span / 160-char telemetry preview limits in `quarantined_spans`).
+    hr_reasons = mc.get("high_risk_reasons") or []
+    if isinstance(hr_reasons, list) and hr_reasons:
+        return True, str(hr_reasons[0])
+    if mc.get("has_high_risk_span"):
+        return True, "High-risk hidden-text signature detected in stripped span."
+
+    # 2. Direct mechanism check (covers callers passing hand-built dicts).
+    mechs = {str(m).lower() for m in (mc.get("mechanisms") or [])}
+    if "unicode_steganography" in mechs:
+        return True, "High-risk Unicode steganography detected (unicode_steganography)."
+
+    # 3. Fallback scan over `quarantined_spans` previews (hand-built dicts).
     spans = mc.get("quarantined_spans") or []
     for sp in spans:
         if not isinstance(sp, dict):
             continue
-        tag = str(sp.get("tag") or "").lower()
-        mech = str(sp.get("mechanism") or "").lower()
-        preview = str(sp.get("preview") or "")
-        if tag in ("unicode_tag", "unicode_bidi") or mech == "unicode_steganography":
-            return True, f"High-risk Unicode steganography detected ({tag or mech})."
-        if _UNICODE_STEGO_RE.search(preview):
-            return True, "High-risk invisible Unicode Tag/Bidi sequence detected in quarantined span."
-        if _ADVERSARIAL_SPAN_RE.search(preview):
-            return True, f"Adversarial prompt-injection pattern detected in hidden {tag or mech} span."
+        reason = classify_span_high_risk(
+            str(sp.get("mechanism") or ""),
+            str(sp.get("tag") or ""),
+            str(sp.get("preview") or ""),
+        )
+        if reason:
+            return True, reason
 
     hidden_chars = int(mc.get("hidden_chars", 0) or 0)
     ratio = float(mc.get("hidden_to_visible_ratio", 0.0) or 0.0)

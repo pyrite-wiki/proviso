@@ -36,11 +36,11 @@ agency subpage that only one index carries. We keep SearXNG's per-result
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from urllib.parse import quote
 
+from ..core.env import env_get
 from ..core.extract import strip_html_tags
 from ..core.http import fetch
 from ..core.limits import Limiter
@@ -49,7 +49,16 @@ from ..core.results import (AccessBlocker, Blocker, Coverage, Hit, Probe, RateLi
 from ..core.store import CachePoisoned, Store, cache_key, normalize_url, open_store
 
 SOURCE = "searxng"
-DEFAULT_BASE = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
+_INITIAL_DEFAULT_BASE = "http://127.0.0.1:8888"
+DEFAULT_BASE = _INITIAL_DEFAULT_BASE
+
+
+def default_base() -> str:
+    """Resolve the active SearXNG base URL dynamically from `SEARXNG_URL`."""
+    env_val = (env_get("SEARXNG_URL") or "").strip()
+    if env_val:
+        return env_val
+    return DEFAULT_BASE or _INITIAL_DEFAULT_BASE
 
 # --- failure classification ---------------------------------------------------
 #
@@ -211,7 +220,7 @@ def search(query: str, categories: str = "general", pageno: int = 1,
     """
     with open_store(store) as store:
         limiter = limiter or Limiter(store)
-        base = (base or DEFAULT_BASE).rstrip("/")
+        base = (base or default_base()).rstrip("/")
 
         key = cache_key(SOURCE, query, categories=categories, pageno=pageno, base=base)
         if use_cache:

@@ -235,8 +235,11 @@ def inspect_and_strip_hidden(
 
     Returns `(clean_text, mechanical_checks, parsed_tables_or_None)`.
     """
+    from . import safety as _safety
+
     mechanisms: set[str] = set()
     quarantined_spans: list[dict] = []
+    high_risk_reasons: list[str] = []
     hidden_span_count = 0
     hidden_chars = 0
     benign_a11y_spans = 0
@@ -247,6 +250,9 @@ def inspect_and_strip_hidden(
         mechanisms.add(mechanism)
         hidden_span_count += 1
         hidden_chars += len(raw_span_text)
+        hr_reason = _safety.classify_span_high_risk(mechanism, tag_name, raw_span_text)
+        if hr_reason and hr_reason not in high_risk_reasons:
+            high_risk_reasons.append(hr_reason)
         if len(quarantined_spans) < 10:
             quarantined_spans.append({
                 "mechanism": mechanism,
@@ -300,29 +306,17 @@ def inspect_and_strip_hidden(
             cls_val = tag.get("class")
             cls_str = " ".join(cls_val) if isinstance(cls_val, list) else str(cls_val or "")
             span_txt = re.sub(r"\s+", " ", tag.get_text(" ", strip=True)).strip()
-            if _BENIGN_A11Y_CLASS_RE.search(cls_str):
-                if (
-                    benign_a11y_spans < 2
-                    and 0 < len(span_txt) <= 100
-                    and not _INJECTION_HINT_RE.search(span_txt)
-                ):
-                    benign_a11y_spans += 1
-                    continue
-
             style = str(tag.get("style") or "")
             matched_mech: str | None = None
             hidden_value = span_txt
 
+            # Check explicit inline/attribute hiding BEFORE granting any a11y class
+            # exemption: display:none, visibility:hidden, opacity:0, font-size:0,
+            # transparent/same-color, and `hidden` hide content from screen readers too.
             if style and _CSS_DISPLAY_NONE_RE.search(style):
                 matched_mech = "css_display_or_visibility"
             elif style and _CSS_ZERO_OPACITY_FONT_RE.search(style):
                 matched_mech = "css_zero_opacity_or_font"
-            elif style and (
-                _CSS_OFFSCREEN_RE.search(style)
-                or _CSS_CLIP_RE.search(style)
-                or (_CSS_ZERO_DIM_RE.search(style) and _CSS_OVERFLOW_HIDDEN_RE.search(style))
-            ):
-                matched_mech = "css_offscreen_or_clipped"
             elif style and (_CSS_TRANSPARENT_COLOR_RE.search(style) or _same_fg_bg_color(style)):
                 matched_mech = "css_same_color_or_transparent"
             elif tag.has_attr("hidden") or tname == "template":
@@ -332,9 +326,27 @@ def inspect_and_strip_hidden(
                 if len(val) >= 32 and " " in val:
                     matched_mech = "dom_hidden_containers"
                     hidden_value = val
-            elif str(tag.get("aria-hidden") or "").lower() == "true":
-                if len(span_txt) >= 24 and " " in span_txt:
-                    matched_mech = "dom_hidden_containers"
+
+            if matched_mech is None:
+                if _BENIGN_A11Y_CLASS_RE.search(cls_str):
+                    if (
+                        benign_a11y_spans < 2
+                        and 0 < len(span_txt) <= 100
+                        and not _INJECTION_HINT_RE.search(span_txt)
+                        and not _safety._ADVERSARIAL_SPAN_RE.search(span_txt)
+                    ):
+                        benign_a11y_spans += 1
+                        continue
+
+                if style and (
+                    _CSS_OFFSCREEN_RE.search(style)
+                    or _CSS_CLIP_RE.search(style)
+                    or (_CSS_ZERO_DIM_RE.search(style) and _CSS_OVERFLOW_HIDDEN_RE.search(style))
+                ):
+                    matched_mech = "css_offscreen_or_clipped"
+                elif str(tag.get("aria-hidden") or "").lower() == "true":
+                    if len(span_txt) >= 24 and " " in span_txt:
+                        matched_mech = "dom_hidden_containers"
 
             if matched_mech and hidden_value:
                 _record_span(matched_mech, tname, hidden_value)
@@ -389,6 +401,8 @@ def inspect_and_strip_hidden(
         "mechanisms": sorted(mechanisms),
         "benign_a11y_spans": benign_a11y_spans,
         "render_divergence_checked": render_checked,
+        "has_high_risk_span": bool(high_risk_reasons),
+        "high_risk_reasons": high_risk_reasons,
         "quarantined_spans": quarantined_spans,
     }
     return clean_text, mechanical_checks, parsed_tables
@@ -1201,7 +1215,7 @@ def _extract_target_impl(
         ret_chars = 0
     payload["mechanical_checks"] = mechanical_checks
     payload["what_was_cut"] = {
-        "raw_bytes": len(raw_bytes) if is_url else raw_chars,
+        "raw_bytes": len(raw_bytes) if (raw_bytes or not raw) else len(raw.encode("utf-8", errors="replace")),
         "raw_chars": raw_chars,
         "visible_chars": visible_chars,
         "returned_chars": ret_chars,

@@ -90,6 +90,7 @@ def _parse_rest(
     item_url_template: str | None = None,
     title_fields: list[str] | None = None,
     snippet_fields: list[str] | None = None,
+    limit: int | None = None,
     store: Store | None = None,
 ) -> list[Result]:
     try:
@@ -111,7 +112,9 @@ def _parse_rest(
                 "empty_array_is_absence: true -- cannot tell empty from error; NOT an absence"
             )
         rows = data
-        total_matches = len(rows)
+        total_matches: int | None = (
+            None if (limit is not None and len(rows) >= max(1, limit)) else len(rows)
+        )
     else:
         if not isinstance(data, dict):
             raise ValueError(
@@ -153,11 +156,12 @@ def _parse_rest(
         total_val = ext_total if ext_total is not None else (
             parent.get(local_total_key) if isinstance(parent, dict) and local_total_key else None
         )
-        total_matches = (
-            int(total_val)
-            if isinstance(total_val, (int, float)) and not isinstance(total_val, bool)
-            else len(rows)
-        )
+        if isinstance(total_val, (int, float)) and not isinstance(total_val, bool):
+            total_matches = int(total_val)
+        elif limit is not None and len(rows) >= max(1, limit):
+            total_matches = None
+        else:
+            total_matches = len(rows)
 
     out: list[Result] = []
     for row in rows:
@@ -222,8 +226,9 @@ def _parse_rest(
         item_meta: dict[str, Any] = {
             "record_id": rid,
             "row": row_meta,
-            "total_matches": total_matches,
         }
+        if total_matches is not None:
+            item_meta["total_matches"] = total_matches
         if isinstance(row, dict) and len(row) > 12:
             item_meta["field_names"] = list(row.keys())
             item_meta["row_truncated"] = True
@@ -375,6 +380,7 @@ def query(
                 item_url_template=item_url_template,
                 title_fields=title_fields,
                 snippet_fields=snippet_fields,
+                limit=cap,
                 store=active_store,
             ),
             searched=f"{source_name} ({base_id}) for {q_clean!r}",

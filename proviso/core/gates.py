@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .env import env_get
 from .archive import archive
-from .results import AccessBlocker, AwaitingHuman, GateType, Held, Hit, Result, Coverage
+from .results import AccessBlocker, AwaitingHuman, Blocker, GateType, Held, Hit, Result, Coverage
 from .source import ingest_captured_body
 from .store import Store, cache_key
 
@@ -369,6 +369,45 @@ def cancel(store: Store, token: str | None = None, *,
     return cancelled, None
 
 
+_UNSOLVED_CHALLENGE_BLOCKERS = frozenset({
+    Blocker.TURNSTILE,
+    Blocker.CLOUDFLARE,
+    Blocker.RECAPTCHA,
+    Blocker.DATADOME,
+    Blocker.AWS_WAF,
+    Blocker.IMPERVA,
+    Blocker.AKAMAI,
+})
+_AWS_WAF_CHALLENGE_BODY_RE = re.compile(
+    r"(?:captcha\.awswaf\.com|token\.awswaf\.com|aws-waf-captcha|awswaf\.com/[^\"'>\s]*challenge)",
+    re.I,
+)
+
+
+def detect_unsolved_challenge(body: str) -> str | None:
+    """Return a refusal message if `body` is still an unsolved challenge/block page."""
+    from . import browser as _browser, http as _http
+
+    if not body:
+        return None
+    blk = _http.detect_blocker(200, body)
+    if blk is not None and blk in _UNSOLVED_CHALLENGE_BLOCKERS:
+        return (
+            f"This is still a challenge/block page ({blk.value}). "
+            "Pass it first, then capture."
+        )
+    head = body[:20000]
+    if _browser._HUMAN_GATE.search(head) or _browser._GATE_TITLE.search(head[:4000]):
+        return "This is still the challenge page. Pass it first, then capture."
+    snippet = body[:8000]
+    if _http._visible_len(snippet) <= _http._CHALLENGE_PROSE_MAX and _AWS_WAF_CHALLENGE_BODY_RE.search(snippet):
+        return (
+            f"This is still a challenge/block page ({Blocker.AWS_WAF.value}). "
+            "Pass it first, then capture."
+        )
+    return None
+
+
 def resume(store: Store, token: str, files: list[str] | None = None,
            do_archive: bool = True):
     """Resume a gated job with artifacts the human brought back.
@@ -428,6 +467,14 @@ def resume(store: Store, token: str, files: list[str] | None = None,
         store.set_job(token, "done", res_payload)
         _close_same_url_duplicates(store, token, job, res_payload)
         return outcome, None
+
+    for p in file_paths:
+        raw_bytes = p.read_bytes()
+        if raw_bytes.lstrip()[:5].startswith(b"%PDF") or b"\x00" in raw_bytes[:1024]:
+            continue
+        chal_err = detect_unsolved_challenge(raw_bytes.decode("utf-8", errors="replace"))
+        if chal_err is not None:
+            return None, chal_err
 
     records = []
     for p in file_paths:

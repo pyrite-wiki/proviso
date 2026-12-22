@@ -1415,6 +1415,50 @@ def format_investigation_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _compact_coverage(raw_cov: Any) -> dict[str, Any] | None:
+    """Build a compact, provenance-preserving coverage dict from a serialized Coverage."""
+    if not isinstance(raw_cov, dict) or not raw_cov:
+        return None
+    queried = list(raw_cov.get("queried") or [])
+    responsive = list(raw_cov.get("responsive") or [])
+    rate_limited = list(raw_cov.get("rate_limited") or [])
+    errored = dict(raw_cov.get("errored") or {})
+    indexes = list(raw_cov.get("indexes") or [])
+    cache_hits = int(raw_cov.get("cache_hits") or 0)
+    cache_age_s = raw_cov.get("cache_age_s")
+    elapsed_ms = int(raw_cov.get("elapsed_ms") or 0)
+    is_clean = (
+        bool(raw_cov["is_clean"])
+        if "is_clean" in raw_cov
+        else (bool(queried) and not rate_limited and not errored)
+    )
+    summary = raw_cov.get("summary")
+    if not isinstance(summary, str) or not summary:
+        summary = Coverage(
+            queried=queried,
+            responsive=responsive,
+            rate_limited=rate_limited,
+            errored=errored,
+            indexes=indexes,
+            cache_hits=cache_hits,
+            cache_age_s=cache_age_s,
+            elapsed_ms=elapsed_ms,
+        ).summary()
+    compact_cov: dict[str, Any] = {
+        "is_clean": is_clean,
+        "summary": summary,
+    }
+    if cache_hits:
+        compact_cov["cache_hits"] = cache_hits
+    if cache_age_s is not None:
+        compact_cov["cache_age_s"] = cache_age_s
+    if rate_limited:
+        compact_cov["rate_limited"] = rate_limited
+    if errored:
+        compact_cov["errored"] = errored
+    return compact_cov
+
+
 def compact_investigation_report(report: dict[str, Any], *, verbose: bool = False) -> dict[str, Any]:
     """Summarize nested investigate outcomes to save agent context tokens while keeping provenance."""
     compact_outcomes: dict[str, Any] = {}
@@ -1422,7 +1466,7 @@ def compact_investigation_report(report: dict[str, Any], *, verbose: bool = Fals
         for src, out_d in (report.get(bucket) or {}).items():
             entry: dict[str, Any] = {
                 "outcome": out_d.get("outcome"),
-                "coverage": (out_d.get("coverage") or {}).get("summary"),
+                "coverage": _compact_coverage(out_d.get("coverage")),
             }
             if out_d.get("asked"):
                 entry["asked"] = out_d["asked"]
