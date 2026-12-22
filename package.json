@@ -17,6 +17,9 @@
   "pi": {
     "skills": [
       "./skills"
+    ],
+    "extensions": [
+      "./extensions/proviso.ts"
     ]
   }
 }
