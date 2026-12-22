@@ -142,7 +142,8 @@ Shell callers branch directly on exit code without parsing output:
 | `Hit` | `10` | Matches found (`total_matches` reported when source is countable) |
 | `VerifiedAbsence` | `11` | Clean sweep (`coverage.is_clean == True`), citable **as scoped by `ASKED` / `NOT SEARCHED`** |
 | `AccessBlocker` | `12` | Blocked (403, Cloudflare, Turnstile, JS-only SPA, wrong ID format) — **never an absence** |
-| `AccessBlocker` (`usage-error`) | `2` | Caller mistake (unknown source, option, or choice; `mechanism: usage-error`); nothing was searched |
+| `UsageError` | `2` | CLI argument, flag, or subcommand error (`mechanism: usage-error`); nothing was searched |
+| `AccessBlocker` (`usage-error`) | `2` | Source/MCP caller mistake (unknown source option or invalid filter value; `mechanism: usage-error`); nothing was searched |
 | `AccessBlocker` (`not-configured`) | `2` | Setup needed (SEC contact email, CourtListener token); nothing was searched. Run `proviso setup` |
 | `RateLimited` | `13` | Shared budget, spacing, 429 block, or dirty coverage — retry later |
 | `AwaitingHuman` | `14` | Public-records gate queued with `resume_token` (`proviso gate ui`) |

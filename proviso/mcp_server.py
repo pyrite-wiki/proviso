@@ -1173,7 +1173,7 @@ def call_mcp_tool(
         except Exception as e:
             return _text_result({"error": f"{type(e).__name__}: {e}"}, is_error=True)
 
-    if name == "proviso_bulk" and str(args.get("action") or "status").strip().lower() == "status":
+    if name == "proviso_bulk" and str(args.get("action") or "status").strip().lower() != "warm":
         try:
             return _tool_bulk(args)
         except Exception as e:

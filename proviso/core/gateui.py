@@ -397,7 +397,8 @@ def serve(store: Store | None = None, open_browser: bool = True,
     with open_store(store) as store:
         n = len(collect(store))
         httpd = HTTPServer((host, port), _handler(store.path))
-        url = f"http://{host}:{port}/"
+        bound_port = httpd.server_address[1]
+        url = f"http://{host}:{bound_port}/"
         print(f"Gate worklist: {url}")
         print(f"{n} gate(s) awaiting a human." if n else "No gates are open — the page will say so.")
         print("Ctrl-C when you are done.")

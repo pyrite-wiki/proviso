@@ -19,11 +19,13 @@ parts that matter.
 from __future__ import annotations
 
 import bisect
+import csv
 import functools
 import hashlib
 import html as _html
 import importlib.util
 import inspect
+import io
 import re
 from typing import Any
 import warnings
@@ -619,6 +621,97 @@ def tables(html: str, min_rows: int = 2, *, html_parser: str | None = None) -> l
     return _tables_from_soup(make_html_soup(html, parser=html_parser), min_rows=min_rows)
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def _split_md_row(line: str) -> list[str]:
+    """Split a Markdown pipe-table row into stripped cells, respecting escaped pipes."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s) and s[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if s[i] == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(s[i])
+        i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _tables_from_markdown(text: str, min_rows: int = 2) -> list[list[list[str]]]:
+    """Extract GFM/Markdown pipe tables as rows of cells."""
+    lines = text.splitlines()
+    out: list[list[list[str]]] = []
+    i = 0
+    n = len(lines)
+    while i + 1 < n:
+        header_line = lines[i]
+        sep_line = lines[i + 1]
+        if "|" in header_line and "|" in sep_line and _MD_TABLE_SEP_RE.match(sep_line):
+            header = _split_md_row(header_line)
+            sep_cells = _split_md_row(sep_line)
+            if len(header) >= 2 and len(sep_cells) == len(header):
+                rows: list[list[str]] = [header]
+                i += 2
+                while i < n:
+                    row_line = lines[i]
+                    if not row_line.strip() or "|" not in row_line:
+                        break
+                    cells = _split_md_row(row_line)
+                    if len(cells) < len(header):
+                        cells.extend([""] * (len(header) - len(cells)))
+                    elif len(cells) > len(header):
+                        cells = cells[: len(header)]
+                    if any(cells):
+                        rows.append(cells)
+                    i += 1
+                if len(rows) >= min_rows:
+                    out.append(rows)
+                continue
+        i += 1
+    return out
+
+
+def _tables_from_csv(text: str, *, delimiter: str = ",", min_rows: int = 2) -> list[list[list[str]]]:
+    """Extract CSV/TSV rows as a single table of stripped string cells."""
+    rows: list[list[str]] = []
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    for raw_row in reader:
+        cells = [c.strip() for c in raw_row]
+        if any(cells):
+            rows.append(cells)
+    if len(rows) >= min_rows:
+        return [rows]
+    return []
+
+
+def _extract_non_html_tables(target: str, text: str, *, min_rows: int = 2) -> tuple[list[list[list[str]]], str | None]:
+    """Extract tables from CSV/TSV or Markdown pipe tables in non-HTML documents."""
+    clean_target = target.split("?", 1)[0].split("#", 1)[0].lower()
+    if clean_target.endswith(".csv"):
+        found = _tables_from_csv(text, delimiter=",", min_rows=min_rows)
+        return found, (None if found else "No multi-row CSV table found.")
+    if clean_target.endswith(".tsv"):
+        found = _tables_from_csv(text, delimiter="\t", min_rows=min_rows)
+        return found, (None if found else "No multi-row TSV table found.")
+    found = _tables_from_markdown(text, min_rows=min_rows)
+    if found:
+        return found, None
+    return [], "No HTML tables, Markdown pipe tables, or CSV/TSV rows detected in source."
+
+
 def savings(raw: str, extracted: str) -> dict:
     """Report honestly what the filtering saved -- including when it saved nothing.
 
@@ -1187,7 +1280,13 @@ def _extract_target_impl(
     if want_ids:
         payload["identifiers"] = identifiers(clean_doc, is_html=False)
     if want_tables:
-        payload["tables"] = parsed_tables if (is_html and parsed_tables is not None) else []
+        if is_html:
+            payload["tables"] = parsed_tables if parsed_tables is not None else []
+        else:
+            non_html_tables, tables_note = _extract_non_html_tables(target, clean_doc)
+            payload["tables"] = non_html_tables
+            if tables_note:
+                payload["tables_note"] = tables_note
     if want_text or not payload:
         full_text = clean_doc
         total_chars = len(full_text)
@@ -1358,7 +1457,47 @@ def format_extract_citation(target: str, res: dict[str, Any]) -> str:
         quotes.append(f'> "{ctx}"{pg}')
         if len(quotes) >= 5:
             break
-    if not quotes and payload.get("text"):
+
+    extra_blocks: list[str] = []
+    extracted_tables = payload.get("tables") or []
+    if extracted_tables:
+        for t_idx, tbl in enumerate(extracted_tables[:3], start=1):
+            if not tbl:
+                continue
+            header = [str(c).replace("|", r"\|") for c in tbl[0]]
+            sep = ["---"] * len(header)
+            t_lines = [
+                f"| {' | '.join(header)} |",
+                f"| {' | '.join(sep)} |",
+            ]
+            max_data_rows = 10
+            data_rows = tbl[1:]
+            for row in data_rows[:max_data_rows]:
+                cells = [str(c).replace("|", r"\|") for c in row]
+                if len(cells) < len(header):
+                    cells.extend([""] * (len(header) - len(cells)))
+                elif len(cells) > len(header):
+                    cells = cells[: len(header)]
+                t_lines.append(f"| {' | '.join(cells)} |")
+            if len(data_rows) > max_data_rows:
+                t_lines.append(f"*(table {t_idx}: +{len(data_rows) - max_data_rows} more rows)*")
+            extra_blocks.append("\n".join(t_lines))
+        if len(extracted_tables) > 3:
+            extra_blocks.append(f"*(+{len(extracted_tables) - 3} more tables omitted)*")
+
+    extracted_ids = payload.get("identifiers") or {}
+    if isinstance(extracted_ids, dict) and extracted_ids:
+        id_lines: list[str] = []
+        for kind, vals in sorted(extracted_ids.items()):
+            if not vals:
+                continue
+            shown = ", ".join(f"`{v}`" for v in vals[:10])
+            suffix = f" (+{len(vals) - 10} more)" if len(vals) > 10 else ""
+            id_lines.append(f"- Identifiers ({kind}): {shown}{suffix}")
+        if id_lines:
+            extra_blocks.append("\n".join(id_lines))
+
+    if not quotes and not extra_blocks and payload.get("text"):
         excerpt = " ".join(str(payload["text"]).split())[:300]
         if excerpt:
             quotes.append(f'> "{excerpt}"')
@@ -1375,8 +1514,9 @@ def format_extract_citation(target: str, res: dict[str, Any]) -> str:
             f"- Absence claim: 0 matches for {pats} in `{target}` ({'; '.join(meta_parts)}).",
             src_line,
         ])
-    if quotes:
-        return "\n".join([*quotes, src_line])
+    body_blocks = [*quotes, *extra_blocks]
+    if body_blocks:
+        return "\n".join([*body_blocks, src_line])
     return src_line
 
 
