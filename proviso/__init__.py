@@ -5,7 +5,7 @@ import importlib.metadata
 import json
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 def build_commit() -> str | None:

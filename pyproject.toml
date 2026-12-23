@@ -1,6 +1,6 @@
 [project]
 name = "proviso-research"
-version = "0.2.0"
+version = "0.3.0"
 description = "Federated primary-record search and verbatim extraction for researchers and AI agents: typed Hit, VerifiedAbsence, AccessBlocker, RateLimited, AwaitingHuman, and Held outcomes across 30+ public, legal, regulatory, corporate, and scholarly sources."
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -69,7 +69,7 @@ proviso-research = "proviso.cli:cli"
 proviso-mcp = "proviso.mcp_server:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

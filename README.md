@@ -1,4 +1,4 @@
-# Proviso *(v0.2.0, beta)*
+# Proviso *(v0.3.0, beta)*
 
 **Verifiable primary-record search, verbatim document extraction, and typed epistemic outcomes for researchers and AI agents.**
 
@@ -68,7 +68,7 @@ New here? See the [first five minutes](docs/first-five-minutes.md) walkthrough.
 Proviso (`proviso-research` in `pyproject.toml` / `server.json`, staged for PyPI release) installs from GitHub with `uv` (recommended) or `pipx` (Python `>=3.10`; zero API keys required for keyless sources). It installs the commands `proviso`, `proviso-research`, and `proviso-mcp`, and works as a CLI and MCP server for Claude Code, Codex, Cursor, Antigravity, and Pi:
 
 ```bash
-uv tool install git+https://github.com/pyrite-wiki/proviso@v0.2.0     # or: pipx install git+https://github.com/pyrite-wiki/proviso@v0.2.0
+uv tool install git+https://github.com/pyrite-wiki/proviso@v0.3.0     # or: pipx install git+https://github.com/pyrite-wiki/proviso@v0.3.0
 # latest main (unreleased):
 uv tool install git+https://github.com/pyrite-wiki/proviso
 ```
@@ -106,7 +106,7 @@ Run `proviso init --client claude|cursor|codex|antigravity|pi` for one-command s
   "mcpServers": {
     "proviso": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/pyrite-wiki/proviso@v0.2.0", "proviso-mcp"],
+      "args": ["--from", "git+https://github.com/pyrite-wiki/proviso@v0.3.0", "proviso-mcp"],
       "env": {
         "PROVISO_CONTACT_EMAIL": "<your-email>"
       }
@@ -115,7 +115,7 @@ Run `proviso init --client claude|cursor|codex|antigravity|pi` for one-command s
 }
 ```
 
-If you installed with `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically. Claude Code: `claude mcp add proviso -- uvx --from git+https://github.com/pyrite-wiki/proviso@v0.2.0 proviso-mcp`.
+If you installed with `uv tool install`, `"command": "proviso-mcp"` with `"args": []` runs identically. Claude Code: `claude mcp add proviso -- uvx --from git+https://github.com/pyrite-wiki/proviso@v0.3.0 proviso-mcp`.
 
 ### 2. Install the Agent Skill (`SKILL.md` + `references/`)
 
@@ -129,7 +129,9 @@ proviso skill install --target antigravity
 proviso skill install --target pi
 ```
 
-For Pi (`pi.dev`), you can also install the skill directly as a zero-dependency Pi package via `pi install git:github.com/pyrite-wiki/proviso`.
+For Pi (`pi.dev`), you can also install the skill and zero-dependency extension (`extensions/proviso.ts`, providing `/proviso-audit`, `/proviso-cite`, and `/proviso-gates`) directly as a Pi package via `pi install git:github.com/pyrite-wiki/proviso`.
+
+> **0.3.0 note:** This release is CLI-first for the new coder-verification surface (`proviso recheck` and `extract --lines`). MCP parity for those two features is queued for **0.3.1**.
 
 ---
 
@@ -199,6 +201,8 @@ proviso record --list --source courtlistener
 proviso limits
 proviso hosts
 proviso archive verify
+proviso recheck evidence/                # offline drift check for saved evidence JSON
+proviso extract README.md --lines 1-20   # 1-based line range (also: path:L1-L20)
 proviso store prune --calls-older-than 7d --vacuum
 ```
 
@@ -227,7 +231,7 @@ proviso plugin check --all-optional
 - **Optional API Keys:** `BRAVE_API_KEY`, `SERPER_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_URL` (for broader `web` results), `SOCRATA_APP_TOKEN`.
 - **Local Bulk Archives:** First queries to `fec`, `fara`, `sanctions`, `exclusions`, `icij`, and `brokers` download official bulk CSV/ZIP/XML feeds (~5 MB to ~300+ MB) once into `~/.proviso/*_bulk/` and index them into local SQLite for fast repeatable offline queries (`--refresh` forces re-download).
 - **Optional System Binaries:** PDF text extraction uses `pdftotext` (`poppler`); scanned-PDF OCR fallback uses `pdftoppm` + `tesseract`. macOS: `brew install poppler tesseract`. Debian/Ubuntu: `sudo apt-get install poppler-utils tesseract-ocr`.
-- **Optional Browser Escalation:** `uv tool install "proviso-research[browser] @ git+https://github.com/pyrite-wiki/proviso@v0.2.0" && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
+- **Optional Browser Escalation:** `uv tool install "proviso-research[browser] @ git+https://github.com/pyrite-wiki/proviso@v0.3.0" && playwright install chromium` (or `PROVISO_BROWSER_CDP`) for allow-listed public-records portals (`proviso hosts`).
 
 ---
 

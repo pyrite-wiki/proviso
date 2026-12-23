@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+CLI-first release adding local coder verification primitives, Evidence Contract v1, the Pi extension, and Wave A hardening. MCP parity for `recheck` and `extract --lines` is queued for **0.3.1**.
+
+### Added
+- **Offline coder recheck (`proviso recheck <path>`).** Re-verifies saved evidence JSON files (or directories of them) offline against the referenced local files and line ranges, reporting drift without making network calls (`proviso/core/recheck.py`).
+- **Line-range extraction (`extract --lines` and `path:L1-L20`).** Extracts 1-based inclusive line ranges from local files via `--lines 1-20` / `--lines L1-L20` / `--lines 5` or inline `path:L1-L20` locators.
+- **Core path policy (`proviso/core/path_policy.py`).** Centralised path validation and boundary enforcement shared by CLI and MCP handlers.
+- **Zero-dependency Pi extension (`extensions/proviso.ts`).** Adds `/proviso-audit`, `/proviso-cite`, and `/proviso-gates` slash commands for the Pi coding agent, declared in `package.json`.
+- **Evidence Contract v1 & Pi ergonomics.** Emits `coverage.is_clean` and `extract` `raw_sha256` (`docs/evidence-contract.md`); adds `--target pi`, `--exit-zero`, `--out`, and opt-in `--archive` for local file extractions.
+- **SourceSession kernel & CLI/MCP workflows.** Adds `proviso/core/session.py`, `proviso init`, `investigate --ready`, `--format html|md`, `--cite`, and MCP `proviso_bulk` / `proviso_hosts` tooling.
+
+### Fixed & Hardened
+- **Wave A hardening.** Compact coverage reporting, stricter MCP guards, `gate ui` `Host` header validation and timeouts, `extract` safety checks, and accurate REST manifest counts.
+- **Hallway UX fixes.** Markdown/CSV `extract --tables` support, `--cite` output for tables and identifiers, `gate ui --port 0`, MCP bulk no-store handling, and README `UsageError` documentation.
+
+### Packaging
+- Bumped `[build-system]` requirement to `setuptools>=77.0.3` for PEP 639 `license-files` compatibility.
+
 ## [0.2.0] - 2026-12-10
 
 ### Distribution
