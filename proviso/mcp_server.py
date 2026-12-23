@@ -37,6 +37,13 @@ from .core import investigate as _investigate
 from .core import pdf as _pdf
 from .core.preflight import validate_source_options
 from .core.limits import Limiter, POLICIES
+from .core.path_policy import (
+    SENSITIVE_NAMES as _MCP_SENSITIVE_NAMES,
+    SENSITIVE_PARTS as _MCP_SENSITIVE_PARTS,
+    SENSITIVE_SUBPATHS as _MCP_SENSITIVE_SUBPATHS,
+    has_sensitive_subpath as _has_sensitive_subpath,
+    local_path_allowed as _local_path_allowed,
+)
 from .core.registry import (
     all_specs,
     available_optional_plugins,
@@ -49,80 +56,9 @@ from .core.registry import (
 from .core.results import Hit
 from .core.store import Store, db_location
 
-_MCP_SENSITIVE_PARTS = frozenset({
-    ".ssh", ".aws", ".gnupg", ".kube", ".env", ".netrc", ".npmrc", ".pypirc",
-    ".zsh_history", ".bash_history",
-})
-_MCP_SENSITIVE_NAMES = frozenset({
-    "id_rsa", "id_ed25519", "id_ecdsa", "credentials",
-    "store.db", "store.db-wal", "store.db-shm", "store.db-journal",
-    ".zsh_history", ".bash_history",
-})
-_MCP_SENSITIVE_SUBPATHS: tuple[tuple[str, ...], ...] = (
-    (".config", "courtlistener"),
-)
-
-
-def _has_sensitive_subpath(parts_low: tuple[str, ...]) -> bool:
-    for sub in _MCP_SENSITIVE_SUBPATHS:
-        n = len(sub)
-        if n <= len(parts_low):
-            for i in range(len(parts_low) - n + 1):
-                if parts_low[i : i + n] == sub:
-                    return True
-    return False
-
-
 def _mcp_local_path_allowed(target: str) -> tuple[bool, str]:
     """Restrict MCP local file extraction to safe roots and non-credential files."""
-    try:
-        resolved = Path(target).expanduser().resolve()
-    except OSError as e:
-        return False, f"Invalid local path: {e}"
-    archive_root = default_archive_path().resolve()
-    try:
-        rel_to_archive = resolved.relative_to(archive_root)
-        in_archive = True
-    except ValueError:
-        rel_to_archive = None
-        in_archive = False
-
-    parts_low_tuple = tuple(part.lower() for part in resolved.parts)
-    parts_low = set(parts_low_tuple)
-    proviso_blocked = ".proviso" in parts_low and not in_archive
-    if in_archive and rel_to_archive is not None:
-        if any(part.lower() == ".proviso" for part in rel_to_archive.parts):
-            proviso_blocked = True
-
-    if (
-        proviso_blocked
-        or (parts_low & _MCP_SENSITIVE_PARTS)
-        or _has_sensitive_subpath(parts_low_tuple)
-        or resolved.name.lower() in _MCP_SENSITIVE_NAMES
-        or resolved.name.lower().startswith(".env.")
-    ):
-        return False, f"Refused: {target!r} points to a sensitive credential or ledger file."
-    roots = [
-        Path.cwd().resolve(),
-        archive_root,
-        Path(tempfile.gettempdir()).resolve(),
-    ]
-    extra_roots = (env_get("PROVISO_MCP_EXTRACT_ROOTS") or "").strip()
-    if extra_roots:
-        for raw_r in extra_roots.split(os.pathsep):
-            if raw_r.strip():
-                roots.append(Path(raw_r.strip()).expanduser().resolve())
-    for root in roots:
-        try:
-            resolved.relative_to(root)
-            return True, ""
-        except ValueError:
-            continue
-    return (
-        False,
-        "Refused: MCP local file access is restricted to HTTP(S) URLs or local files inside "
-        "the workspace, archive, or temp directory (extend via PROVISO_MCP_EXTRACT_ROOTS).",
-    )
+    return _local_path_allowed(target)
 
 PROTOCOL_VERSION = "2025-03-26"
 

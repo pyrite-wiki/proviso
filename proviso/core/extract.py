@@ -435,10 +435,90 @@ def _page_at(page_breaks: list[int], offset: int) -> int:
     return bisect.bisect_left(page_breaks, offset) + 1
 
 
+_LINE_RANGE_SUFFIX_RE = re.compile(r"^(?P<path>.+?):L(?P<start>\d+)(?:-L?(?P<end>\d+))?$")
+_LINE_RANGE_SPEC_RE = re.compile(r"^L?(?P<start>\d+)(?:-L?(?P<end>\d+))?$")
+
+
+def parse_line_range_spec(spec: str) -> tuple[int, int]:
+    """Parse a 1-based inclusive line range like `'10-20'`, `'L10-L20'`, or `'5'`."""
+    m = _LINE_RANGE_SPEC_RE.fullmatch((spec or "").strip())
+    if not m:
+        raise ValueError(f"Invalid line range {spec!r}; expected N, N-M, or LN-LM.")
+    start = int(m.group("start"))
+    end = int(m.group("end")) if m.group("end") is not None else start
+    if start < 1 or end < start:
+        raise ValueError(f"Invalid line range {spec!r}; start must be >= 1 and end >= start.")
+    return start, end
+
+
+def parse_target_line_range(target: str) -> tuple[str, tuple[int, int] | None]:
+    """Split a local target like `path/to/file.py:L10-L20` into `(path, (10, 20))`.
+
+    Leaves URLs and paths that literally exist on disk untouched.
+    """
+    if not target or target.startswith(("http://", "https://")):
+        return target, None
+    from pathlib import Path
+    if Path(target).expanduser().exists():
+        return target, None
+    m = _LINE_RANGE_SUFFIX_RE.fullmatch(target)
+    if not m:
+        return target, None
+    start = int(m.group("start"))
+    end = int(m.group("end")) if m.group("end") is not None else start
+    if start < 1 or end < start:
+        return target, None
+    return m.group("path"), (start, end)
+
+
+def _line_offsets(text: str) -> list[int]:
+    """Return sorted character offsets of every newline (`\\n`)."""
+    breaks: list[int] = []
+    pos = text.find("\n")
+    while pos != -1:
+        breaks.append(pos)
+        pos = text.find("\n", pos + 1)
+    return breaks
+
+
+def _line_at(line_breaks: list[int], offset: int) -> int:
+    """Return 1-based line number for `offset` given sorted `\\n` positions."""
+    return bisect.bisect_left(line_breaks, offset) + 1
+
+
+def _format_line_range(start_line: int, end_line: int) -> str:
+    return f"L{start_line}" if start_line == end_line else f"L{start_line}-L{end_line}"
+
+
+def _slice_lines(text: str, start_line: int, end_line: int) -> tuple[str, int, int, int, str]:
+    """Slice 1-based inclusive `[start_line, end_line]` from `text`.
+
+    Returns `(slice_text, start_line, clamped_end_line, total_lines, line_sha256)`.
+    Raises `ValueError` if `start_line` is outside `[1, total_lines]` or `end_line < start_line`.
+    """
+    lines = text.splitlines(keepends=True)
+    total_lines = len(lines)
+    if total_lines == 0:
+        raise ValueError("Cannot select a line range from an empty file.")
+    if start_line < 1 or end_line < start_line:
+        raise ValueError(
+            f"Invalid line range L{start_line}-L{end_line}: start must be >= 1 and end >= start."
+        )
+    if start_line > total_lines:
+        raise ValueError(
+            f"Line range L{start_line}-L{end_line} out of bounds for file with {total_lines} line(s)."
+        )
+    clamped_end = min(end_line, total_lines)
+    slice_text = "".join(lines[start_line - 1 : clamped_end])
+    line_sha = hashlib.sha256(slice_text.encode("utf-8")).hexdigest()
+    return slice_text, start_line, clamped_end, total_lines, line_sha
+
+
 def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
          is_html: bool = True, max_hits: int = 40,
          *, html_parser: str | None = None,
          track_pages: bool = False,
+         line_offset: int = 0,
          warnings_out: list[str] | None = None) -> list[dict]:
     """Return matching passages. `max_hits` is PER PATTERN, not global.
 
@@ -447,10 +527,14 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
     Overlapping or touching context windows for the same pattern are merged
     into a single match whose `spans` list records every hit. When
     `track_pages=True` (PDF extraction), each match and span carries a 1-based
-    `page` computed from `\\f` boundaries in the searched text.
+    `page` computed from `\\f` boundaries in the searched text. Every match and
+    span also carries 1-based `start_line`/`end_line` computed from `\\n`
+    boundaries (shifted by `line_offset` when searching a line-range slice).
     """
     text = page_text(html_or_text, html_parser=html_parser) if is_html else html_or_text
     page_breaks = _page_break_offsets(text) if track_pages else None
+    line_breaks = _line_offsets(text)
+    all_lines = text.splitlines(keepends=True)
     out: list[dict] = []
     # Per-pattern accounting. The cap used to be global with an early `return`,
     # so a first pattern with 40 matches meant later patterns were NEVER
@@ -475,22 +559,30 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
                 continue          # keep counting; stop collecting
             a = max(0, m.start() - context_chars)
             b = min(len(text), m.end() + context_chars)
+            end_pos = max(m.start(), m.end() - 1) if m.end() > m.start() else m.start()
+            s_line = _line_at(line_breaks, m.start()) + line_offset
+            e_line = _line_at(line_breaks, end_pos) + line_offset
             span: dict[str, Any] = {
                 "match": m.group(0),
                 "start_char": m.start(),
                 "end_char": m.end(),
+                "start_line": s_line,
+                "end_line": e_line,
             }
             if page_breaks is not None:
                 span["page"] = _page_at(page_breaks, m.start())
             if windows and a <= windows[-1]["context_end_char"]:
                 windows[-1]["context_end_char"] = max(windows[-1]["context_end_char"], b)
                 windows[-1]["spans"].append(span)
+                windows[-1]["end_line"] = max(windows[-1]["end_line"], e_line)
             else:
                 entry: dict[str, Any] = {
                     "pattern": pat,
                     "match": span["match"],
                     "start_char": span["start_char"],
                     "end_char": span["end_char"],
+                    "start_line": s_line,
+                    "end_line": e_line,
                     "spans": [span],
                     "context_start_char": a,
                     "context_end_char": b,
@@ -502,6 +594,11 @@ def grep(html_or_text: str, patterns: list[str], context_chars: int = 160,
             a = entry["context_start_char"]
             b = entry["context_end_char"]
             entry["context"] = re.sub(r"\s+", " ", text[a:b]).strip()
+            rel_s = entry["start_line"] - line_offset
+            rel_e = entry["end_line"] - line_offset
+            if all_lines and 1 <= rel_s <= len(all_lines):
+                entry_slice = "".join(all_lines[rel_s - 1 : min(rel_e, len(all_lines))])
+                entry["line_sha256"] = hashlib.sha256(entry_slice.encode("utf-8")).hexdigest()
             out.append(entry)
         if n > max_hits:
             truncated[pat] = n
@@ -751,6 +848,8 @@ def _extract_target_impl(
     safety_policy: str = "auto",
     resume_token: str | None = None,
     classifier: Any = None,
+    line_range: tuple[int, int] | None = None,
+    allow_unsafe_paths: bool = False,
 ) -> dict:
     """Fetch a URL or read a local file and extract fields/grep/tables/text.
 
@@ -1119,9 +1218,36 @@ def _extract_target_impl(
                 raw = raw or ""
                 raw_bytes = raw.encode("utf-8", errors="replace")
     else:
+        raw_target, parsed_range = parse_target_line_range(target)
+        if line_range is None and parsed_range is not None:
+            line_range = parsed_range
+        target = raw_target
+        if not allow_unsafe_paths:
+            from .path_policy import local_path_allowed
+            ok_path, path_err = local_path_allowed(target)
+            if not ok_path:
+                return {
+                    "outcome": AccessBlocker(
+                        query=target,
+                        coverage=Coverage(queried=["extract"], errored={"extract": "path-policy-refused"}),
+                        mechanism=Blocker.USAGE_ERROR,
+                        url=target,
+                        detail=path_err,
+                    )
+                }
         p = Path(target).expanduser()
         if not p.exists():
             return {"file_not_found": target}
+        if p.is_dir():
+            return {
+                "outcome": AccessBlocker(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "target-is-directory"}),
+                    mechanism=Blocker.USAGE_ERROR,
+                    url=target,
+                    detail=f"Target {target!r} is a directory; pass a file path or URL.",
+                )
+            }
         try:
             raw_bytes = p.read_bytes()
         except OSError:
@@ -1157,6 +1283,35 @@ def _extract_target_impl(
 
     raw_sha256 = hashlib.sha256(raw_bytes or raw.encode("utf-8", errors="replace")).hexdigest()
     is_pdf = bool(is_remote_pdf or pdf_provenance)
+    locator: dict[str, Any] | None = None
+    line_offset = 0
+    search_doc = clean_doc
+    if line_range is not None:
+        try:
+            slice_text, s_line, e_line, total_lines, line_sha = _slice_lines(
+                clean_doc, line_range[0], line_range[1]
+            )
+        except ValueError as exc:
+            return {
+                "outcome": AccessBlocker(
+                    query=target,
+                    coverage=Coverage(queried=["extract"], errored={"extract": "invalid-line-range"}),
+                    mechanism=Blocker.USAGE_ERROR,
+                    url=target,
+                    detail=str(exc),
+                )
+            }
+        search_doc = slice_text
+        line_offset = s_line - 1
+        locator = {
+            "path": target,
+            "start_line": s_line,
+            "end_line": e_line,
+            "range": _format_line_range(s_line, e_line),
+            "line_sha256": line_sha,
+            "file_sha256": raw_sha256,
+            "total_lines": total_lines,
+        }
 
     def _archive_current(*, fallback_minimal: bool = False) -> dict | None:
         payload_bytes = raw_bytes if raw_bytes else raw.encode("utf-8", errors="replace")
@@ -1249,15 +1404,29 @@ def _extract_target_impl(
     if grep_patterns:
         pat_warnings: list[str] = []
         payload["matches"] = grep(
-            clean_doc,
+            search_doc,
             list(grep_patterns),
             is_html=False,
             track_pages=bool(pdf_provenance),
+            line_offset=line_offset,
             warnings_out=pat_warnings,
         )
         if pat_warnings:
             payload["pattern_warnings"] = pat_warnings
         found = [m for m in payload["matches"] if m["pattern"] != "__truncated__"]
+        if found and locator is None and not is_url:
+            m0 = found[0]
+            if "start_line" in m0 and "end_line" in m0:
+                total_lines = len(clean_doc.splitlines())
+                locator = {
+                    "path": target,
+                    "start_line": m0["start_line"],
+                    "end_line": m0["end_line"],
+                    "range": _format_line_range(m0["start_line"], m0["end_line"]),
+                    **({"line_sha256": m0["line_sha256"]} if m0.get("line_sha256") else {}),
+                    "file_sha256": raw_sha256,
+                    "total_lines": total_lines,
+                }
         if not found and is_html and visible < min_visible_chars:
             return {
                 "outcome": AccessBlocker(
@@ -1288,7 +1457,7 @@ def _extract_target_impl(
             if tables_note:
                 payload["tables_note"] = tables_note
     if want_text or not payload:
-        full_text = clean_doc
+        full_text = search_doc
         total_chars = len(full_text)
         if max_chars and total_chars > max_chars:
             payload["text"] = full_text[:max_chars]
@@ -1299,6 +1468,8 @@ def _extract_target_impl(
             payload["truncated"] = False
             payload["returned_chars"] = total_chars
         payload["total_chars"] = total_chars
+    if locator is not None:
+        payload["locator"] = locator
 
     raw_chars = len(raw)
     visible_chars = len(clean_doc)
@@ -1454,7 +1625,10 @@ def format_extract_citation(target: str, res: dict[str, Any]) -> str:
         if not ctx:
             continue
         pg = f" (p. {m['page']})" if "page" in m else ""
-        quotes.append(f'> "{ctx}"{pg}')
+        ln = ""
+        if "start_line" in m and "end_line" in m and "page" not in m:
+            ln = f" ({_format_line_range(m['start_line'], m['end_line'])})"
+        quotes.append(f'> "{ctx}"{pg}{ln}')
         if len(quotes) >= 5:
             break
 
@@ -1502,12 +1676,18 @@ def format_extract_citation(target: str, res: dict[str, Any]) -> str:
         if excerpt:
             quotes.append(f'> "{excerpt}"')
 
+    loc = payload.get("locator") or {}
+    loc_range = loc.get("range")
+    src_target = str(loc.get("path") or target) if loc_range else target
+    loc_tag = f":{loc_range}" if loc_range else ""
     meta_parts = [f"retrieved {retrieved}", text_kind]
+    if loc.get("line_sha256"):
+        meta_parts.append(f"line_sha256:{str(loc['line_sha256'])[:16]}")
     if sha:
         meta_parts.append(f"sha256:{sha[:16]}")
     if cap:
         meta_parts.append(f"capture:{cap}")
-    src_line = f"- Source: `{target}` ({'; '.join(meta_parts)})"
+    src_line = f"- Source: `{src_target}{loc_tag}` ({'; '.join(meta_parts)})"
     if res.get("grep_absence"):
         pats = ", ".join(repr(p) for p in (res.get("grep_patterns") or []))
         return "\n".join([

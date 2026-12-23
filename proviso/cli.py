@@ -526,6 +526,7 @@ _ADMIN_CMDS = frozenset({
     "browser",
     "gate",
     "extract",
+    "recheck",
     "record",
     "limits",
     "hosts",
@@ -1209,6 +1210,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, object]]:
                     help="release human-verified stripped text from an approved SAFETY_REVIEW token")
     ex.add_argument("--cite", action="store_true",
                     help="format an evidentiary Markdown citation with retrieval timestamp, provenance, and SHA-256")
+    ex.add_argument("--lines", default=None,
+                    help="1-based inclusive line range for local files (e.g. 1-20, L1-L20, or 5); "
+                         "also supported via path:L1-L20")
+
+    rc = sub.add_parser(
+        "recheck",
+        help="re-hash quoted local source files/line ranges and report drift offline",
+    )
+    rc.add_argument("path", help="evidence JSON file or directory of evidence JSON files")
 
     rec = sub.add_parser("record", help="fetch the FULL upstream record behind a result")
     rec.add_argument("record_id", nargs="?",
@@ -2419,6 +2429,17 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
         display_cap: int | None = None if unlimited else (
             a.max_chars if a.max_chars is not None else _x.DEFAULT_EXTRACT_MAX_CHARS
         )
+        line_range = None
+        if getattr(a, "lines", None):
+            try:
+                line_range = _x.parse_line_range_spec(a.lines)
+            except ValueError as exc:
+                return _emit_cli_error(
+                    f"extract: {exc}",
+                    exit_code=EXIT_USAGE,
+                    as_json=a.json,
+                    out_path=a.out,
+                )
 
         res = _x.extract_target(
             a.target,
@@ -2439,6 +2460,7 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
             read_pdf_fn=_read_pdf,
             safety_policy=a.safety_policy,
             resume_token=a.resume_token,
+            line_range=line_range,
         )
         if res.get("file_not_found"):
             return _emit_cli_error(
@@ -2513,6 +2535,8 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                         _page_tag = f" p.{min(_span_pages)}-{max(_span_pages)}"
                     else:
                         _page_tag = f" p.{m['page']}"
+                elif not res.get("is_html") and "start_line" in m and "end_line" in m:
+                    _page_tag = f" {_x._format_line_range(m['start_line'], m['end_line'])}"
                 print(f"  [{m['pattern']}]{_page_tag} ...{m['context']}...")
             if payload.get("identifiers") and (_pdf_provenance or {}).get("ocr"):
                 print("  !! identifiers below came from OCR -- verify each against "
@@ -2566,7 +2590,57 @@ def _run_parsed(a, store: Store, limiter: Limiter, use_cache: bool, _dynamic_plu
                 f"\nsource: {a.target}  sha256: {_sha}  capture: {_cap}  "
                 f"retrieved: {_retrieved}  text: {_text_kind}"
             )
+            _loc = payload.get("locator") or {}
+            if _loc.get("range"):
+                _lsha = f"  line_sha256: {_loc['line_sha256']}" if _loc.get("line_sha256") else ""
+                print(f"locator: {_loc.get('path', a.target)}:{_loc['range']}{_lsha}")
         return EXIT_VERIFIED_ABSENCE if res.get("grep_absence") else EXIT_HIT
+
+    if a.cmd == "recheck":
+        from .core import recheck as _rc
+
+        try:
+            rep = _rc.recheck_evidence(a.path)
+        except FileNotFoundError as exc:
+            return _emit_cli_error(
+                f"recheck: {exc}",
+                exit_code=EXIT_NO_LOCAL_DATA,
+                as_json=a.json,
+                out_path=a.out,
+            )
+        except ValueError as exc:
+            return _emit_cli_error(
+                f"recheck: {exc}",
+                exit_code=EXIT_USAGE,
+                as_json=a.json,
+                out_path=a.out,
+            )
+
+        if a.out:
+            _write_json_out(rep, a.out)
+        if a.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(
+                f"== Recheck == {rep['outcome']} ({rep['status']}): "
+                f"{rep['checked']} checked, {rep['unchanged']} unchanged, "
+                f"{rep['drifted']} drifted, {rep['missing']} missing, "
+                f"{rep['blocked']} blocked, {rep['skipped']} skipped"
+            )
+            for item in rep["results"]:
+                tag = item["status"]
+                if item.get("drift_kind") and item["drift_kind"] != "none":
+                    tag = f"{tag}:{item['drift_kind']}"
+                loc_info = ""
+                if isinstance(item.get("expected_locator"), dict) and item["expected_locator"].get("range"):
+                    loc_info = f":{item['expected_locator']['range']}"
+                print(f"  [{tag}] {item.get('target', '')}{loc_info} -- {item.get('detail', '')}")
+
+        if rep["drifted"] > 0:
+            return EXIT_VERIFIED_ABSENCE
+        if rep["missing"] > 0 or rep["blocked"] > 0:
+            return EXIT_ACCESS_BLOCKER
+        return 0
 
     if a.cmd == "record":
         from .core.records import (

@@ -517,12 +517,14 @@ def test_extract_negative_max_chars_exits_usage(tmp_path):
     assert exc.value.code == 2
 
 
-def test_global_flags_are_accepted_after_the_subcommand():
+def test_global_flags_are_accepted_after_the_subcommand(tmp_path):
     """argparse's bare 'unrecognized arguments: --json' gave no hint which way
     to move the flag. A worker lost time to it; accept either order."""
     from proviso.cli import EXIT_HIT, main
-    assert main(["extract", "/etc/hosts", "--text", "--json"]) == EXIT_HIT
-    assert main(["--json", "extract", "/etc/hosts", "--text"]) == EXIT_HIT
+    sample = tmp_path / "hosts.txt"
+    sample.write_text("127.0.0.1 localhost\n")
+    assert main(["extract", str(sample), "--text", "--json"]) == EXIT_HIT
+    assert main(["--json", "extract", str(sample), "--text"]) == EXIT_HIT
 
 
 def test_grep_cap_is_per_pattern_and_never_skips_a_pattern():
